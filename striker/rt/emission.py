@@ -47,14 +47,17 @@ float64 to ~1e-6 relative on a GCM grid. With clouds the solve is always
 float64: the scattering solve in float32 lost several % on some columns.
 """
 import collections
+import concurrent.futures
 import copy
 import dataclasses
 import functools
 import hashlib
 import inspect
 import itertools
+import os
 import threading
 import time
+import types
 import weakref
 
 import jax
@@ -343,7 +346,8 @@ def _emitting_geometry(atmosphere,
                        doppler_kw=None,
                        dtype=np.float32,
                        need_radii=True,
-                       return_rays=False):
+                       return_rays=False,
+                       table_key=None):
     """Returns the radius Fp/Fs spreads the disc-averaged flux over.
 
     The phases are split up front into groups whose transmission models fit
@@ -397,6 +401,7 @@ def _emitting_geometry(atmosphere,
             reflected light). If not, the returned radii are the top of the
             grid, as placeholders.
         return_rays: For 'limb': also return every limb ray's intensity.
+        table_key: _table_fingerprint(opacity), if already computed.
 
     Returns:
         A tuple ((nphase, nw) radii [m], (nphase, nw) limb sums or None),
@@ -419,7 +424,8 @@ def _emitting_geometry(atmosphere,
     radii_too = need_radii or not limb
     # This call's models: kept together in the cache (_cached_model).
     cache_kw = dict(call=next(_MODEL_CALLS),
-                    table=_table_fingerprint(opacity))
+                    table=table_key if table_key is not None else
+                    _table_fingerprint(opacity))
     groups = _phase_groups(atmosphere,
                            r_planet,
                            phases,
@@ -483,10 +489,55 @@ _MODEL_CACHE_LOCK = threading.Lock()
 
 
 def clear_model_cache():
-    """Drops the transmission models emission() keeps between calls."""
+    """Drops the transmission models and the device copies of the opacity
+    table emission() keeps between calls."""
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE.clear()
         _MODEL_INFO.clear()
+        _TABLE_CACHE.clear()
+
+
+# The column solve's device copy of the opacity table, kept between calls
+# under the table's contents (_table_fingerprint) and dtype: copying a
+# production table (~170 MB) to the GPU took ~0.14 s per emission() call.
+# The last call's copy is kept, if MODEL_CACHE_SIZE > 0. It is made from a
+# private snapshot of the table, whose own fingerprint is its key: an edit
+# of the table during the copy cannot end up under the old key.
+_TABLE_CACHE = {}
+
+
+def _device_table(opacity, dtype, table):
+    """The opacity table's arrays on the device, as Setup.tab (cached).
+
+    Args:
+        opacity: The opacity.OpacityTable.
+        dtype: The arrays' dtype.
+        table: _table_fingerprint(opacity).
+    """
+    key = (table, np.dtype(dtype).str)
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            hit = _TABLE_CACHE.get(key)
+        if hit is not None:
+            return hit
+    snap = types.SimpleNamespace(**{
+        name: np.array(getattr(opacity, name), copy=True)
+        for name in _TABLE_ARRAYS
+    })
+    # (jnp.array copies: on a CPU jnp.asarray may share the snapshot's
+    # memory, which is harmless, but never the caller's.)
+    tab = [
+        jnp.array(x, dtype)
+        for x in (snap.temperatures, np.log10(snap.pressures), snap.lambdas,
+                  snap.log10_kappa)
+    ]
+    # As in _cached_model (NC-2): not cached if the table changed before
+    # the snapshot.
+    if MODEL_CACHE_SIZE > 0 and _table_fingerprint(snap) == table:
+        with _MODEL_CACHE_LOCK:
+            _TABLE_CACHE.clear()
+            _TABLE_CACHE[key] = tab
+    return tab
 
 
 def _model_gb(atmosphere, opacity, phases, tkw, dtype):
@@ -524,15 +575,57 @@ def _table_fingerprint(opacity):
     The cached models hold their own (padded) copy of the table, so the key
     must change when the table does, including an in-place edit
     (opac.log10_kappa[...] += 1) of the same object: the full arrays are
-    hashed (BLAKE2b, ~1 GB/s; a few ms for the tutorial tables), not the
-    object's identity.
+    hashed (SHA-256), not the object's identity. A large array is hashed
+    in parts on several threads (_parallel_digest).
     """
-    h = hashlib.blake2b(digest_size=20)
+    h = hashlib.sha256()
     for name in _TABLE_ARRAYS:
         a = np.asarray(getattr(opacity, name))
         h.update(f'{name}{a.shape}{a.dtype.str}'.encode())
-        _hash_array(h, a)
+        h.update(_parallel_digest(a))
     return h.hexdigest()
+
+
+# Arrays above this many bytes are hashed in parts of about this size, on
+# several threads. Fixed, so a table's key does not depend on the machine.
+PARALLEL_HASH_BYTES = 1 << 23
+
+
+def _parallel_digest(a):
+    """SHA-256 digest of array a's bytes, in parts on a thread pool.
+
+    hashlib releases the GIL, so the parts hash at once. On one core a
+    production table (~170 MB) took 0.2-0.5 s per emission() call; SHA-256
+    is ~2x faster than BLAKE2b where the CPU has SHA instructions (0.13 s
+    against 0.23 s on one core, 22 ms against 41 ms on eight). The parts
+    are slices of the leading axis; the result is the digest of their
+    digests (a hash tree of one level), so it still changes with any byte
+    of the array.
+    """
+    if a.ndim == 0 or a.nbytes <= PARALLEL_HASH_BYTES:
+        h = hashlib.sha256()
+        _hash_array(h, a)
+        return h.digest()
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except AttributeError:  # (not on macOS)
+        cores = os.cpu_count() or 1
+    nparts = min(a.shape[0], -(-a.nbytes // PARALLEL_HASH_BYTES))
+    bounds = np.linspace(0, a.shape[0], nparts + 1).astype(int)
+    parts = [a[i:j] for i, j in zip(bounds[:-1], bounds[1:])]
+
+    def digest(part):
+        h = hashlib.sha256()
+        _hash_array(h, part)
+        return h.digest()
+
+    with concurrent.futures.ThreadPoolExecutor(max(cores, 1)) as pool:
+        digests = list(pool.map(digest, parts))
+    h = hashlib.sha256()
+    h.update(f'{len(parts)}'.encode())
+    for d in digests:
+        h.update(d)
+    return h.digest()
 
 
 def _hash_array(h, a, block_bytes=1 << 25):
@@ -907,7 +1000,7 @@ def _cell_widths(z):
     return edges[:-1] - edges[1:]
 
 
-def _warn_thick_top(opacity, T, P, z, cols):
+def _warn_thick_top(opacity, T, P, z, cols, table):
     """Warns if the atmosphere above the grid's top would not be transparent.
 
     The columns stop at the top level; above it a real atmosphere continues
@@ -921,6 +1014,7 @@ def _warn_thick_top(opacity, T, P, z, cols):
         P: (nlat, nlon, ntau) pressure [Pa].
         z: (ntau,) level altitudes [m].
         cols: Visible column indices.
+        table: The table's log10 kappa on the device (Setup.tab[3]).
     """
     if z.size < 2:
         return
@@ -931,37 +1025,15 @@ def _warn_thick_top(opacity, T, P, z, cols):
     t0, p0, p1 = t0[pick], p0[pick], p1[pick]
     # Scale height at the top, from the top layer.
     h = (z[0] - z[1]) / np.log(np.maximum(p1 / p0, 1.0 + 1e-12))
-    temps = np.asarray(opacity.temperatures, float)
-    lp_nodes = np.asarray(opacity.pressures_log10, float)
-
-    def bracket(nodes, x):
-        i = np.clip(np.searchsorted(nodes, x) - 1, 0, nodes.size - 2)
-        f = np.clip((x - nodes[i]) / (nodes[i + 1] - nodes[i]), 0.0, 1.0)
-        return i, f
-
-    i, f = bracket(temps, t0)
-    k, g = bracket(lp_nodes, np.log10(p0))
-    # Below the table's lowest pressure kappa falls with P, as in the
-    # lookups themselves.
-    shift = np.asarray(
-        opacity_lookup.low_pressure_log10_shift(lp_nodes, np.log10(p0)),
-        float)
-    nw = np.size(opacity.lambdas)
-    thick = np.zeros(nw, bool)
-    worst = 0.0
-    for a in range(0, nw, 4096):
-        sl = slice(a, min(nw, a + 4096))
-        tab = np.asarray(opacity.log10_kappa[..., sl], float)
-        lk = (
-            (1 - f)[:, None] *
-            ((1 - g)[:, None] * tab[i, k] + g[:, None] * tab[i, k + 1]) +
-            f[:, None] *
-            ((1 - g)[:, None] * tab[i + 1, k] + g[:, None] * tab[i + 1, k + 1])
-        ) + shift[:, None]
-        tau = (10.0**lk * h[:, None]).max(axis=0)
-        thick[sl] = tau > 0.1
-        worst = max(worst, float(tau.max()))
+    tau = np.asarray(
+        _top_optical_depth(jnp.asarray(t0), jnp.asarray(np.log10(p0)),
+                           jnp.asarray(h),
+                           jnp.asarray(opacity.temperatures, jnp.float64),
+                           jnp.asarray(opacity.pressures_log10, jnp.float64),
+                           table))
+    thick = tau > 0.1
     if thick.any():
+        worst = float(tau.max())
         log.warn_once(_logger,
                       'emission: above the grid\'s top the atmosphere would '
                       'still have optical depth up to %.2g (more than 0.1 at '
@@ -970,9 +1042,46 @@ def _warn_thick_top(opacity, T, P, z, cols):
                       'it upward: atm.extend_top(scale_heights).',
                       worst,
                       int(thick.sum()),
-                      nw,
+                      tau.size,
                       key=('emission thick top', log.magnitude(worst),
                            log.magnitude(int(thick.sum()), 4.0)))
+
+
+@jax.jit
+def _top_optical_depth(t0, log_p0, h, temps, lp_nodes, table):
+    """The largest kappa(top) H over the sampled top cells, per wavelength.
+
+    On the device: the table is there already, and in NumPy this took
+    ~0.2 s per emission() call.
+
+    Args:
+        t0, log_p0, h: (ncell,) top cells' temperature [K], log10 pressure
+            and scale height [m].
+        temps, lp_nodes: The table's temperatures [K] and log10 pressures.
+        table: (nT, nP, nw) log10 kappa.
+
+    Returns:
+        (nw,) optical depth.
+    """
+
+    def bracket(nodes, x):
+        i = jnp.clip(jnp.searchsorted(nodes, x) - 1, 0, nodes.size - 2)
+        f = jnp.clip((x - nodes[i]) / (nodes[i + 1] - nodes[i]), 0.0, 1.0)
+        return i, f[:, None]
+
+    i, f = bracket(temps, t0)
+    k, g = bracket(lp_nodes, log_p0)
+    # Below the table's lowest pressure kappa falls with P, as in the
+    # lookups themselves.
+    shift = opacity_lookup.low_pressure_log10_shift(lp_nodes, log_p0)
+
+    def corner(ti, pi):
+        return table[ti, pi].astype(jnp.float64)
+
+    lk = ((1 - f) * ((1 - g) * corner(i, k) + g * corner(i, k + 1)) + f *
+          ((1 - g) * corner(i + 1, k) + g * corner(i + 1, k + 1))) + shift[:,
+                                                                          None]
+    return (10.0**lk * h[:, None]).max(axis=0)
 
 
 def _doppler_edge(opacity, u, v, r_top, rotation_period_days, doppler, wind,
@@ -1010,9 +1119,12 @@ def _r_emit(atmosphere,
             dtype,
             max_memory_gb=None,
             need_radii=True,
-            return_rays=False):
+            return_rays=False,
+            table_key=None):
     """Returns setup()'s ((nw,) emitting radius, (nw,) limb sums or None,
     the limb rays or None).
+
+    table_key: _table_fingerprint(opacity), if already computed.
 
     emitting_radius may also be a tuple (radii, limb[, rays]) computed
     beforehand (phase_curve does, for all phases at once).
@@ -1033,7 +1145,8 @@ def _r_emit(atmosphere,
                                  doppler_kw=doppler_kw,
                                  dtype=dtype,
                                  need_radii=need_radii,
-                                 return_rays=return_rays)
+                                 return_rays=return_rays,
+                                 table_key=table_key)
         radii, limb = res[0], res[1]
         return (radii[0], None if limb is None else limb[0],
                 res[2][0] if return_rays else None)
@@ -1157,7 +1270,11 @@ def setup(atmosphere,
                                        phase)
     weight, solid = flux.projected_area_weights(lat, lon, phase)
     vis, nvis = _padded_visible(weight)
-    _warn_thick_top(opacity, T, P, z, vis[:nvis])
+    table_key = None
+    if tab is None:
+        table_key = _table_fingerprint(opacity)
+        tab = _device_table(opacity, dtype, table_key)
+    _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
     # Each visible column's cells, where its ray crosses each level.
     ray = _RaySampler(lat, lon, vis, r_planet + z, r_planet, phase,
                       slant_sampling)
@@ -1225,7 +1342,8 @@ def setup(atmosphere,
         dtype,
         max_memory_gb=max_memory_gb,
         need_radii=orbital_distance is not None,
-        return_rays=return_columns)
+        return_rays=return_columns,
+        table_key=table_key)
     return Setup(
         r_planet=r_planet,
         rotation_period_days=rotation_period_days,
@@ -1249,11 +1367,7 @@ def setup(atmosphere,
         orb_sep=float(orbital_distance)
         if orbital_distance is not None else 1e30,
         wl=np.asarray(opacity.lambdas, float),
-        tab=tab if tab is not None else [
-            jnp.asarray(x, dtype)
-            for x in (opacity.temperatures, opacity.pressures_log10,
-                      opacity.lambdas, opacity.log10_kappa)
-        ],
+        tab=tab,
         T=jnp.asarray(T_cells, dtype),
         T_solve=jnp.asarray(T_cells, solve_dtype),
         # (Floored: a column cooled far below the table can reach 1e-43 Pa,
