@@ -24,7 +24,8 @@ Which kernel runs (choose_kernel):
       When: no clouds, no Doppler, every wavelength of the table.
       How: each cell's opacity interpolated in (T, P) once per block of 64
       wavelengths (rows of the table read together);
-      thermal_pure_absorption.
+      thermal_pure_absorption. On a GPU in float32, one kernel over every
+      wavelength instead (column_kernel), with the same results.
   'point'
       When: anything else: clouds, Doppler, full_solve, or a subset of the
       wavelengths.
@@ -67,6 +68,7 @@ import tqdm
 
 from striker.atmosphere import clouds as clouds_lib
 from striker.utils import constants
+from striker.rt import column_kernel
 from striker.rt import doppler as doppler_lib
 from striker.rt import fast_transit
 from striker.rt import flux
@@ -1782,6 +1784,15 @@ def _block_fluxes(starts, temperature, temperature_solve, pressure, dl, tab,
     return jax.lax.map(one, starts)
 
 
+@jax.jit
+def _kernel_fluxes(temperature, temperature_solve, pressure, dl, tab, disc):
+    """_block_fluxes over every wavelength with the GPU kernel
+    (column_kernel): (nw,) thermal flux."""
+    br = _pair_lookup(temperature, pressure, tab[0], tab[1])
+    return _visible_flux(
+        column_kernel.intensities(br, dl, temperature_solve, tab), *disc)
+
+
 def _visible_disc(st):
     """The disc-sum arguments of _visible_flux for a Setup's columns: each
     visible column's (nlat, ncol) weights, whether it is a real column (not
@@ -1963,6 +1974,13 @@ def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
         # Fixed-size blocks: the last one ends at the table's end.
         starts = np.arange(0, nw, n)
         s0s = np.minimum(starts, nw - n)
+        if by is None and column_kernel.supported(st.T_solve, st.tab[3]):
+            thermal = np.asarray(
+                _kernel_fluxes(st.T, st.T_solve, st.P, dl, st.tab,
+                               _visible_disc(st)))
+            if progress is not None:
+                progress.update(nw)
+            return thermal, np.zeros(nw), None, None
         if by is None:
             fluxes = np.asarray(
                 _block_fluxes(jnp.asarray(s0s),
