@@ -497,6 +497,9 @@ def clear_model_cache():
         _MODEL_CACHE.clear()
         _MODEL_INFO.clear()
         _TABLE_CACHE.clear()
+        _FINGERPRINT_MEMO.clear()
+        _GRID_CACHE.clear()
+        _STAR_CACHE.clear()
 
 
 # The column solve's device copy of the opacity table, kept between calls
@@ -571,6 +574,13 @@ def _quiet():
 _TABLE_ARRAYS = ('temperatures', 'pressures', 'lambdas', 'log10_kappa')
 
 
+# The last table fingerprinted while the model cache is on: a private copy
+# of its arrays and their fingerprint. A table equal to it byte for byte
+# gets that fingerprint without hashing: comparing a production table
+# (~170 MB) took ~7 ms on eight threads, hashing it ~55 ms.
+_FINGERPRINT_MEMO = {}
+
+
 def _table_fingerprint(opacity):
     """A hash of the opacity table's contents, for the model cache's key.
 
@@ -578,14 +588,62 @@ def _table_fingerprint(opacity):
     must change when the table does, including an in-place edit
     (opac.log10_kappa[...] += 1) of the same object: the full arrays are
     hashed (SHA-256), not the object's identity. A large array is hashed
-    in parts on several threads (_parallel_digest).
+    in parts on several threads (_parallel_digest). The last table's
+    arrays are kept (_FINGERPRINT_MEMO): an exact byte compare with them
+    stands in for the hash, and a table that differs is hashed afresh.
     """
+    arrays = [np.asarray(getattr(opacity, name)) for name in _TABLE_ARRAYS]
+    memo_ok = MODEL_CACHE_SIZE > 0 and all(
+        a.flags.c_contiguous and not a.dtype.hasobject for a in arrays)
+    if memo_ok:
+        with _MODEL_CACHE_LOCK:
+            memo = _FINGERPRINT_MEMO.get('last')
+        if memo is not None and _same_bytes(arrays, memo[0]):
+            return memo[1]
+        # Hash a private copy, so the memo's arrays are exactly what was
+        # hashed even if the table is edited meanwhile.
+        arrays = [a.copy() for a in arrays]
     h = hashlib.sha256()
-    for name in _TABLE_ARRAYS:
-        a = np.asarray(getattr(opacity, name))
+    for name, a in zip(_TABLE_ARRAYS, arrays):
         h.update(f'{name}{a.shape}{a.dtype.str}'.encode())
         h.update(_parallel_digest(a))
-    return h.hexdigest()
+    digest = h.hexdigest()
+    if memo_ok:
+        with _MODEL_CACHE_LOCK:
+            _FINGERPRINT_MEMO['last'] = (arrays, digest)
+    return digest
+
+
+def _same_bytes(arrays, kept):
+    """Whether C-contiguous arrays equal the kept ones byte for byte (shape
+    and dtype too), large ones compared in parts on a thread pool."""
+    if any(a.shape != b.shape or a.dtype != b.dtype
+           for a, b in zip(arrays, kept)):
+        return False
+    pairs = []
+    for a, b in zip(arrays, kept):
+        if a.size == 0:
+            continue
+        # Bytes as unsigned integers: NaN and -0.0 compare by their bits,
+        # as the hash sees them.
+        word = np.dtype(f'u{a.itemsize}') if a.itemsize in (1, 2, 4,
+                                                            8) else np.uint8
+        a, b = a.reshape(-1).view(word), b.reshape(-1).view(word)
+        n = max(1, -(-a.nbytes // PARALLEL_HASH_BYTES))
+        bounds = np.linspace(0, a.size, n + 1).astype(int)
+        pairs += [(a[i:j], b[i:j]) for i, j in zip(bounds[:-1], bounds[1:])]
+    if len(pairs) <= 1:
+        return all(np.array_equal(a, b) for a, b in pairs)
+    with concurrent.futures.ThreadPoolExecutor(_cores()) as pool:
+        return all(pool.map(lambda ab: np.array_equal(*ab), pairs))
+
+
+def _cores():
+    """The number of cores this process may run on."""
+    try:
+        return max(len(os.sched_getaffinity(0)), 1)
+    except AttributeError:  # (not on macOS)
+        return os.cpu_count() or 1
 
 
 # Arrays above this many bytes are hashed in parts of about this size, on
@@ -608,10 +666,7 @@ def _parallel_digest(a):
         h = hashlib.sha256()
         _hash_array(h, a)
         return h.digest()
-    try:
-        cores = len(os.sched_getaffinity(0))
-    except AttributeError:  # (not on macOS)
-        cores = os.cpu_count() or 1
+    cores = _cores()
     nparts = min(a.shape[0], -(-a.nbytes // PARALLEL_HASH_BYTES))
     bounds = np.linspace(0, a.shape[0], nparts + 1).astype(int)
     parts = [a[i:j] for i, j in zip(bounds[:-1], bounds[1:])]
@@ -621,7 +676,7 @@ def _parallel_digest(a):
         _hash_array(h, part)
         return h.digest()
 
-    with concurrent.futures.ThreadPoolExecutor(max(cores, 1)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(cores) as pool:
         digests = list(pool.map(digest, parts))
     h = hashlib.sha256()
     h.update(f'{len(parts)}'.encode())
@@ -946,16 +1001,27 @@ class _RaySampler:
             self.m0 = self.m1 = np.broadcast_to(
                 np.asarray(cols)[None, :, None], shape)
             self.g, self.f = np.zeros(shape), np.zeros(shape)
+        # The four corners as flat indices into a C-ordered field (one take
+        # each is several times faster than indexing by three arrays).
+        self._grid = (lat.size, lon.size, self.k.shape[-1])
+        self._corners = [
+            np.ravel_multi_index((i, m, self.k), self._grid)
+            for i, m in ((self.i0, self.m0), (self.i0, self.m1),
+                         (self.i1, self.m0), (self.i1, self.m1))
+        ]
+        self._f1, self._g1 = 1 - self.f, 1 - self.g
 
     def __call__(self, field, log_space=False):
         """(nlat, nlon, ntau) field -> (nlat, ncol, ntau) samples."""
         x = np.log(field) if log_space else np.asarray(field, float)
-        k = self.k
-        lo = (1 - self.f) * x[self.i0, self.m0, k] + self.f * x[self.i0,
-                                                                self.m1, k]
-        hi = (1 - self.f) * x[self.i1, self.m0, k] + self.f * x[self.i1,
-                                                                self.m1, k]
-        out = (1 - self.g) * lo + self.g * hi
+        if x.shape != self._grid:
+            raise ValueError(f'a field to sample must be {self._grid}, not '
+                             f'{x.shape}')
+        flat = x.reshape(-1)
+        c00, c01, c10, c11 = (flat.take(i) for i in self._corners)
+        lo = self._f1 * c00 + self.f * c01
+        hi = self._f1 * c10 + self.f * c11
+        out = self._g1 * lo + self.g * hi
         return np.exp(out) if log_space else out
 
     def nearest(self, field):
@@ -1257,8 +1323,7 @@ def setup(atmosphere,
     v = np.asarray(getattr(atmosphere, 'vel_ns', np.zeros_like(P)), float)
     if np.any(P <= 0):
         raise ValueError('atmosphere has P <= 0 cells')
-    ds = _cell_widths(z)
-    radius = r_planet + ds.sum()
+    radius = r_planet + _cell_widths(z).sum()
     incident_frac = _incident_frac_grid(incident_frac, lat.size, lon.size)
     _check_spectrum_inputs(r_star, t_star, r_planet, radius, phase,
                            orbital_distance, incident_frac)
@@ -1267,20 +1332,16 @@ def setup(atmosphere,
                          mask=getattr(atmosphere, 'native_mask', None),
                          verbose=verbose)
 
-    # (nlat, nlon, ntau)
-    dl = geometry.emission_path_length(ds, r_planet, lat[:, None], lon[None, :],
-                                       phase)
-    weight, solid = flux.projected_area_weights(lat, lon, phase)
-    vis, nvis = _padded_visible(weight)
+    grid = _grid_geometry(z, lat, lon, P, r_planet, phase, slant_sampling,
+                          dtype)
+    weight, solid, vis, nvis = grid.weight, grid.solid, grid.vis, grid.nvis
     table_key = None
     if tab is None:
         table_key = _table_fingerprint(opacity)
         tab = _device_table(opacity, dtype, table_key)
     _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
-    # Each visible column's cells, where its ray crosses each level.
-    ray = _RaySampler(lat, lon, vis, r_planet + z, r_planet, phase,
-                      slant_sampling)
-    T_cells, P_cells = ray(T), ray(P, log_space=True)
+    ray = grid.ray
+    T_cells = ray(T)
     v_los = None
     if doppler:
         # The ray's own angles at each level (the C code's theta_lat_solid /
@@ -1372,12 +1433,8 @@ def setup(atmosphere,
         tab=tab,
         T=jnp.asarray(T_cells, dtype),
         T_solve=jnp.asarray(T_cells, solve_dtype),
-        # (Floored: a column cooled far below the table can reach 1e-43 Pa,
-        # which underflows float32. Below the table's lowest pressure the
-        # lookups scale kappa in proportion to P, so the floor only matters
-        # where kappa is ~1e-25 of its value at the table's edge.)
-        P=jnp.asarray(np.maximum(P_cells, 1e-30), dtype),
-        dl=jnp.asarray(np.asarray(dl)[:, vis], dtype),
+        P=grid.P_cells,
+        dl=grid.dl,
         v_los=v_los,
         clouds=ray.clouds(cloud_arrays),
         dtype=dtype,
@@ -1388,6 +1445,67 @@ def setup(atmosphere,
                      reflected=orbital_distance is not None,
                      g0_weighting=asymmetry_weighting,
                      delta_eddington=bool(delta_eddington)))
+
+
+# The last call's geometry (_grid_geometry), kept with copies of what it was
+# computed from: in a retrieval only T changes between calls, and this part
+# took ~45 ms per call.
+_GRID_CACHE = {}
+
+
+def _grid_geometry(z, lat, lon, P, r_planet, phase, slant_sampling, dtype):
+    """setup()'s part that does not depend on T (cached for the last grid).
+
+    Args:
+        z: (ntau,) level altitudes [m].
+        lat, lon: The grid's latitudes and longitudes [deg].
+        P: (nlat, nlon, ntau) pressure [Pa].
+        r_planet: Radius of z = 0 [m].
+        phase: Orbital phase [deg].
+        slant_sampling: As setup's.
+        dtype: The solve's dtype.
+
+    Returns:
+        A namespace: the disc's weight and solid, its padded visible
+        columns vis and their number nvis, the _RaySampler ray, and on the
+        device the visible columns' pressures P_cells [Pa] and path lengths
+        dl [m], (nlat, len(vis), ntau).
+    """
+    key = (float(r_planet), float(phase), bool(slant_sampling),
+           np.dtype(dtype).str)
+    inputs = (z, lat, lon, P)
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            hit = _GRID_CACHE.get('last')
+        if hit is not None and hit[0] == key and _same_bytes(inputs, hit[1]):
+            return hit[2]
+        inputs = tuple(np.array(x, copy=True) for x in inputs)
+    z, lat, lon, P = inputs
+    ds = _cell_widths(z)
+    # (nlat, nlon, ntau)
+    dl = geometry.emission_path_length(ds, r_planet, lat[:, None], lon[None, :],
+                                       phase)
+    weight, solid = flux.projected_area_weights(lat, lon, phase)
+    vis, nvis = _padded_visible(weight)
+    # Each visible column's cells, where its ray crosses each level.
+    ray = _RaySampler(lat, lon, vis, r_planet + z, r_planet, phase,
+                      slant_sampling)
+    out = types.SimpleNamespace(
+        weight=weight,
+        solid=solid,
+        vis=vis,
+        nvis=nvis,
+        ray=ray,
+        # (Floored: a column cooled far below the table can reach 1e-43 Pa,
+        # which underflows float32. Below the table's lowest pressure the
+        # lookups scale kappa in proportion to P, so the floor only matters
+        # where kappa is ~1e-25 of its value at the table's edge.)
+        P_cells=jnp.asarray(np.maximum(ray(P, log_space=True), 1e-30), dtype),
+        dl=jnp.asarray(np.asarray(dl)[:, vis], dtype))
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            _GRID_CACHE['last'] = (key, inputs, out)
+    return out
 
 
 def visible_size(nlon):
@@ -2063,8 +2181,7 @@ def _fp_fs_ppm(thermal, reflected, st, wl, include_limb=True):
     The disc-averaged flux is spread over pi st.r_emit^2 (at wl, a subset
     of st.wl).
     """
-    f_star = np.pi * np.asarray(
-        two_stream.planck_nu(constants.C / wl, st.t_star))
+    f_star = _star_flux(wl, st.t_star)
     r_emit = np.interp(wl, st.wl, st.r_emit)
     if st.limb is None:
         return 1e6 * (thermal + reflected) / f_star * (r_emit / st.r_star)**2
@@ -2077,6 +2194,32 @@ def _fp_fs_ppm(thermal, reflected, st, wl, include_limb=True):
     limb = np.interp(wl, st.wl, st.limb)
     return 1e6 * (thermal * (st.r_planet / st.r_star)**2 + limb + reflected *
                   (r_emit / st.r_star)**2) / f_star
+
+
+# The last star's flux (_star_flux), with copies of its wavelengths and
+# temperature: ~10 ms of device work per call otherwise.
+_STAR_CACHE = {}
+
+
+def _star_flux(wl, t_star):
+    """pi B_nu(t_star) at wavelengths wl [m] (cached for the last ones).
+
+    Returns:
+        (nw,) [W m^-2 Hz^-1], read-only.
+    """
+    wl = np.asarray(wl)
+    hit = None
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            hit = _STAR_CACHE.get('last')
+    if hit is not None and hit[0] == t_star and _same_bytes([wl], [hit[1]]):
+        return hit[2]
+    f_star = np.pi * np.asarray(two_stream.planck_nu(constants.C / wl, t_star))
+    f_star.setflags(write=False)
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            _STAR_CACHE['last'] = (t_star, wl.copy(), f_star)
+    return f_star
 
 
 # ---------------------------------------------------------- user-facing

@@ -879,6 +879,11 @@ def _table_ln_kappa(tab, prep, start, n):
     return (c0 * (1 - wt) + c1 * wt) * LN10 + shift[..., None]
 
 
+def _prepare_still(T, P, m):
+    """Transit3D m's prepare(T, P) without Doppler, for a jit."""
+    return m.prepare(T, P)
+
+
 def _doppler_rows(rows, i0, f, pad, n):
     """Shifts each row of ln kappa by its own Doppler shift.
 
@@ -1286,6 +1291,7 @@ class Transit3D:
         # don't expose their references), leaking the model on every call.
         self._limb_geo = None
         self._limb_sweep_jits = {}
+        self._limb_prepare_jit = None
 
     def _crossing_layout(self, dtype):
         """Builds every phase's crossings (_crossing_rows) on the device.
@@ -2309,7 +2315,15 @@ class Transit3D:
         nb = -(-n // sub)
         sub = -(-n // nb)
         cp = None if clouds is None else self.cloud_pairs(clouds)
-        pre = self.prepare(T, P, u, v, arrs)
+        if self.doppler:
+            pre = self.prepare(T, P, u, v, arrs)
+        else:
+            # One compiled program instead of ~20 eager operations (~25 ms
+            # per call on a GPU).
+            if self._limb_prepare_jit is None:
+                self._limb_prepare_jit = jax.jit(
+                    functools.partial(_prepare_still, m=weakref.proxy(self)))
+            pre = self._limb_prepare_jit(T, P)
         deck_rel = None if deck is None else self._limb_deck_depth(P, deck)
         # Each crossing's temperature is the same weighted mean of its
         # cells' (linear in T), computed in the kernel.
