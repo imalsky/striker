@@ -1623,10 +1623,14 @@ def _block_kernel(start,
     Returns:
         Thermal intensity, (n, ...cells...).
     """
-    (opacity_temperatures, opacity_pressures_log10, opacity_lambdas,
-     opacity_log10_table) = tab
-    br = _pair_lookup(temperature, pressure, opacity_temperatures,
-                      opacity_pressures_log10)
+    br = _pair_lookup(temperature, pressure, tab[0], tab[1])
+    return _block_intensity(start, n, br, temperature_solve, dl, tab,
+                            batch_size)
+
+
+def _block_intensity(start, n, br, temperature_solve, dl, tab, batch_size):
+    """_block_kernel given the cells' (T, P) brackets (_pair_lookup)."""
+    opacity_lambdas, opacity_log10_table = tab[2], tab[3]
     dtau = (_block_kappa(start, n, br, opacity_log10_table) * dl).astype(
         temperature_solve.dtype)
     wls = jax.lax.dynamic_slice_in_dim(opacity_lambdas, start, n)
@@ -1636,6 +1640,61 @@ def _block_kernel(start,
                                                   constants.C / x[1])
 
     return jax.lax.map(per_wavelength, (dtau, wls), batch_size=batch_size)
+
+
+@functools.partial(jax.jit, static_argnames=('n', 'batch_size'))
+def _block_fluxes(starts, temperature, temperature_solve, pressure, dl, tab,
+                  disc, n, batch_size=1):
+    """Disc-summed thermal flux of every block, in one compiled program.
+
+    As _block_kernel for each start, then _visible_flux, on the device: only
+    the fluxes come back. The (T, P) brackets are found once for all
+    blocks.
+
+    Args:
+        starts: (nblock,) first wavelength index of each block.
+        disc: _visible_disc(st).
+
+    Returns:
+        (nblock, n) thermal flux.
+    """
+    br = _pair_lookup(temperature, pressure, tab[0], tab[1])
+
+    def one(start):
+        return _visible_flux(
+            _block_intensity(start, n, br, temperature_solve, dl, tab,
+                             batch_size), *disc)
+
+    return jax.lax.map(one, starts)
+
+
+def _visible_disc(st):
+    """The disc-sum arguments of _visible_flux for a Setup's columns: each
+    visible column's (nlat, ncol) weights, whether it is a real column (not
+    padding), and the sum of the weights."""
+    real = np.arange(len(st.vis)) < st.nvis
+    return (jnp.asarray(np.asarray(st.weight)[:, st.vis]), jnp.asarray(real),
+            st.solid)
+
+
+@jax.jit
+def _visible_flux(intensity, weight, real, solid):
+    """flux.disc_flux of the visible columns' intensities.
+
+    Every disc sum of a flux goes through here (emission's blocks, the
+    shared phase curve's, _disc_sums), so they agree to the bit.
+
+    Args:
+        intensity: (n, nlat, ncol) intensities of the visible columns.
+        weight, real, solid: _visible_disc(st).
+
+    Returns:
+        (n,) float64 flux.
+    """
+    # (The padding columns repeat a real one: dropped, as the scatter onto
+    # the full grid dropped them, NaN or not.)
+    intensity = jnp.where(real, intensity.astype(jnp.float64), 0.0)
+    return flux.disc_flux(intensity, jnp.where(real, weight, 0.0), solid)
 
 
 @functools.partial(jax.jit, static_argnames=('n', 'batch_size'))
@@ -1723,8 +1782,8 @@ def _disc_sums(st, intensity, by):
 
     Args:
         st: A Setup.
-        intensity: (n, nlat, len(st.vis)) intensities; the padding columns
-            (past st.nvis) are dropped.
+        intensity: (n, nlat, ncol >= len(st.vis)) intensities; the padding
+            columns (past st.nvis) are dropped.
         by: None, 'lat', 'lon' or 'column'.
 
     Returns:
@@ -1733,11 +1792,13 @@ def _disc_sums(st, intensity, by):
         without by; the shares sum to total, to rounding); with 'column',
         every column's intensity, (n, nlat, nlon), 0 behind the limb.
     """
-    full = np.zeros(intensity.shape[:-1] + (st.nlon,), intensity.dtype)
-    full[..., st.vis[:st.nvis]] = intensity[..., :st.nvis]
-    total = np.asarray(flux.disc_flux(full, st.weight, st.solid))
+    # (A shared phase curve pads every phase to its widest phase's ncol.)
+    total = np.asarray(
+        _visible_flux(intensity[..., :len(st.vis)], *_visible_disc(st)))
     if by is None:
         return total, None
+    full = np.zeros(intensity.shape[:-1] + (st.nlon,), intensity.dtype)
+    full[..., st.vis[:st.nvis]] = intensity[..., :st.nvis]
     if by == 'column':
         return total, full
     weighted = full * np.asarray(st.weight) * (np.pi / st.solid)
@@ -1785,9 +1846,26 @@ def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
 
     if choose_kernel(st, idx) == 'block':
         n = min(BLOCK, nw)
-        for start in range(0, nw, n):
-            # Fixed-size blocks: the last one ends at the table's end.
-            s0 = min(start, nw - n)
+        # Fixed-size blocks: the last one ends at the table's end.
+        starts = np.arange(0, nw, n)
+        s0s = np.minimum(starts, nw - n)
+        if by is None:
+            fluxes = np.asarray(
+                _block_fluxes(jnp.asarray(s0s),
+                              st.T,
+                              st.T_solve,
+                              st.P,
+                              dl,
+                              st.tab,
+                              _visible_disc(st),
+                              n=n,
+                              batch_size=st.opts.batch_size))
+            thermal = np.concatenate(
+                [f[start - s0:] for f, start, s0 in zip(fluxes, starts, s0s)])
+            if progress is not None:
+                progress.update(nw)
+            return thermal, np.zeros(nw), None, None
+        for start, s0 in zip(starts, s0s):
             th = np.asarray(
                 _block_kernel(s0,
                               n,

@@ -384,7 +384,13 @@ def thermal_pure_absorption(dtau, temperature, nu, b0=None):
         return up_next * e_z + s_z, None
 
     xs = (jnp.moveaxis(e_mu, -1, 0), jnp.moveaxis(source, -1, 0))
-    intensity_up_0, _ = jax.lax.scan(intensity_step, seed, xs, reverse=True)
+    # Unrolled: as a GPU loop each layer was a separate step, and the scan
+    # took ~1.5x as long over a whole spectrum.
+    intensity_up_0, _ = jax.lax.scan(intensity_step,
+                                     seed,
+                                     xs,
+                                     reverse=True,
+                                     unroll=True)
     return jnp.abs(intensity_up_0 * 0.5) / jnp.pi
 
 

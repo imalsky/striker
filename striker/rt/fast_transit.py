@@ -1285,7 +1285,7 @@ class Transit3D:
         # cycle the garbage collector can't break (JAX's compiled functions
         # don't expose their references), leaking the model on every call.
         self._limb_geo = None
-        self._limb_kappa_jit = None
+        self._limb_sweep_jits = {}
 
     def _crossing_layout(self, dtype):
         """Builds every phase's crossings (_crossing_rows) on the device.
@@ -2251,9 +2251,10 @@ class Transit3D:
         linearly. Computed in float32 (Planck's nu^3 / c^2 factor
         in float64 first), ~1e-6 relative.
 
-        The crossings are the model's own (the layout depth() uses); each
-        phase runs the module-level compiled kernel (_limb_kernel), shared
-        by every model with the same grid shape.
+        The crossings are the model's own (the layout depth() uses). Every
+        wavelength chunk and phase runs in one compiled program (_limb_sweep:
+        the module-level kernel _limb_kernel over the chunks, on the device),
+        so only the sums come back.
 
         Args:
           T: (nlat, nlon, ntau) temperature [K].
@@ -2309,48 +2310,20 @@ class Transit3D:
         sub = -(-n // nb)
         cp = None if clouds is None else self.cloud_pairs(clouds)
         pre = self.prepare(T, P, u, v, arrs)
-        if self._table_backed(pre):
-            # The module-level jit: compiled once per grid shape, shared by
-            # every model, and holding no reference to this one.
-            def limb_kappa(start):
-                return _limb_kappa_table(arrs['opac']['tab'],
-                                         pre['kw']['prep'],
-                                         cp,
-                                         start,
-                                         n=self.chunk,
-                                         pad=self.pad)
-        else:
-            # Any other provider: a jit per model, referring to it through a
-            # weak proxy (see __init__).
-            if self._limb_kappa_jit is None:
-                self._limb_kappa_jit = jax.jit(
-                    functools.partial(_limb_kappa, m=weakref.proxy(self)))
-
-            def limb_kappa(start):
-                return self._limb_kappa_jit(arrs, pre, cp, start)
-
         deck_rel = None if deck is None else self._limb_deck_depth(P, deck)
         # Each crossing's temperature is the same weighted mean of its
         # cells' (linear in T), computed in the kernel.
         tav = jnp.asarray(pre['tav'], jnp.float32).reshape(-1)
         first = jnp.asarray(geo['first'])
         area2 = [jnp.asarray(a) for a in self._limb_areas(P, deck)]
-        deck_geo = jnp.asarray(geo['deck'])
+        deck_geo = None if deck_rel is None else jnp.asarray(geo['deck'])
         nu = C_M_S / (np.asarray(self.wl, float) * 1e-6)
         # Planck: B = pref / expm1(x0 / T), the factors in float64 (nu^3
         # overflows float32), then float32.
-        pref_all = (2.0 * constants.H * nu**3 / constants.C**2).astype(
-            np.float32)
-        x0_all = (constants.H * nu / constants.K_B).astype(np.float32)
-        kern = functools.partial(_limb_kernel,
-                                 nl=self.nlat,
-                                 nt=self.ntau,
-                                 n=n,
-                                 nb=nb,
-                                 sub=sub,
-                                 return_rays=bool(return_rays),
-                                 log_blend=self.kappa_blend != 'linear',
-                                 pad=self.pad)
+        pref_all = jnp.asarray(
+            (2.0 * constants.H * nu**3 / constants.C**2).astype(np.float32))
+        x0_all = jnp.asarray(
+            (constants.H * nu / constants.K_B).astype(np.float32))
         # With Doppler, each crossing cell's shift (pixels, float32), per
         # phase: its wind projected at the crossing's longitude.
         shifts = [
@@ -2359,31 +2332,48 @@ class Transit3D:
                 C_M_S) / self.dlnlam).astype(jnp.float32) if self.doppler else
             None for q in range(nq)
         ]
+        phases = [(xing['idx'][q], xing['wts'][q].astype(jnp.float32),
+                   area2[q], shifts[q]) for q in range(nq)]
+        kern = (('nl', self.nlat), ('nt', self.ntau), ('n', n), ('nb', nb),
+                ('sub', sub), ('return_rays', bool(return_rays)),
+                ('log_blend', self.kappa_blend != 'linear'), ('pad', self.pad))
+        shared = (tav, pref_all, x0_all, first, deck_rel, deck_geo, phases)
+        # A jit per model (each new model traces the sweep afresh); for any
+        # provider but a table it refers to the model through a weak proxy
+        # (see __init__).
+        table = self._table_backed(pre)
+        if table not in self._limb_sweep_jits:
+            fn = (functools.partial(_limb_sweep_table) if table else
+                  functools.partial(_limb_sweep_model, m=weakref.proxy(self)))
+            self._limb_sweep_jits[table] = jax.jit(fn,
+                                                   static_argnames=('nw',
+                                                                    'kern'))
+        sweep_jit = self._limb_sweep_jits[table]
+
+        def sweep(starts, nw):
+            if table:
+                return sweep_jit(arrs['opac']['tab'],
+                                 pre['kw']['prep'],
+                                 cp,
+                                 starts,
+                                 shared,
+                                 nw=nw,
+                                 kern=kern)
+            return sweep_jit(arrs, pre, cp, starts, shared, nw=nw, kern=kern)
+
+        if not return_rays:
+            return np.asarray(sweep(jnp.arange(self.nchunk) * n, self.nw),
+                              float)
+        # The rays (nlat x 2 x ntau floats per wavelength and phase) come
+        # back one chunk at a time, so they never all sit on the device.
         totals, rays = [], []
         for start in range(0, self.nchunk * n, n):
-            lnk, klin = limb_kappa(start)
-            w = np.clip(start + np.arange(n), 0, self.nw - 1)
-            pref, x0 = jnp.asarray(pref_all[w]), jnp.asarray(x0_all[w])
-            tq, rq = [], []
-            for q in range(nq):
-                res = kern(lnk[0], klin, xing['idx'][q],
-                           xing['wts'][q].astype(jnp.float32), tav, pref, x0,
-                           first, area2[q], deck_rel,
-                           None if deck_rel is None else deck_geo, shifts[q])
-                if return_rays:
-                    res, ray = res
-                    rq.append(np.asarray(ray))
-                tq.append(np.asarray(res))
-            totals.append(np.stack(tq))
-            if return_rays:
-                rays.append(np.stack(rq))
-            del lnk, klin
+            total, ray = sweep(jnp.asarray([start]), self.nw)
+            totals.append(np.asarray(total, float))
+            rays.append(np.asarray(ray))
         total = np.concatenate(totals, axis=1)[:, :self.nw]
-        if not return_rays:
-            return total
-        # (q, nw, l, limb, j) -> (q, limb, l, j, nw), the limb_map order.
-        rays = np.concatenate(rays, axis=1)[:, :self.nw]
-        return total, np.transpose(rays, (0, 3, 2, 4, 1)), geo['area']
+        # (q, limb, l, j, nw), the limb_map order.
+        return total, np.concatenate(rays, axis=-1)[..., :self.nw], geo['area']
 
     def _limb_areas(self, P, deck):
         """Each phase's limb-ray areas, split at an opaque deck.
@@ -2677,6 +2667,76 @@ def _limb_kappa(arrs, pre, cp, start, m):
     lnk, klin = m._kappa_parts(pre, arrs, start, cp, gas=True)
     return lnk.astype(jnp.float32), (None if klin is None else
                                      klin.astype(jnp.float32))
+
+
+def _limb_sweep(kappa, starts, shared, nw, kern):
+    """Every chunk's limb sums: _limb_kernel over the chunks, on the device.
+
+    Traced inside _limb_sweep_table or _limb_sweep_model.
+
+    Args:
+      kappa: start -> (lnk, klin), one chunk's opacities (_limb_kappa_table
+        or _limb_kappa).
+      starts: (nchunk,) first wavelength index of each chunk.
+      shared: (tav, pref_all, x0_all, first, deck_rel, deck_geo, phases):
+        _limb_kernel's arguments, pref_all and x0_all for every wavelength,
+        and per phase (idx, wts, area2, shift).
+      nw: Number of wavelengths (the chunks pad past it).
+      kern: _limb_kernel's static arguments, as (name, value) pairs.
+
+    Returns:
+      (nphase, nw) limb sums, and with return_rays (nphase, 2 [east, west],
+      nlat, ntau, nw) ray intensities.
+    """
+    kern = dict(kern)
+    n = kern['n']
+    tav, pref_all, x0_all, first, deck_rel, deck_geo, phases = shared
+
+    def one(start):
+        lnk, klin = kappa(start)
+        w = jnp.clip(start + jnp.arange(n), 0, nw - 1)
+
+        def phase(layout):
+            idx, wts, area2, shift = layout
+            return _limb_kernel(lnk[0], klin, idx, wts, tav, pref_all[w],
+                                x0_all[w], first, area2, deck_rel, deck_geo,
+                                shift, **kern)
+
+        if len(phases) == 1:
+            return jax.tree_util.tree_map(lambda x: x[None], phase(phases[0]))
+        # One phase at a time, each picking its own layout (no stacked
+        # copy of the layouts, and one kernel in the program).
+        branches = [functools.partial(lambda q: phases[q], q)
+                    for q in range(len(phases))]
+        return lax.map(lambda q: phase(lax.switch(q, branches)),
+                       jnp.arange(len(phases)))
+
+    out = lax.map(one, starts)
+    if not kern['return_rays']:
+        # (nchunk, q, n) -> (q, nw).
+        return jnp.moveaxis(out, 0, 1).reshape(len(phases), -1)[:, :nw]
+    total, rays = out
+    total = jnp.moveaxis(total, 0, 1).reshape(len(phases), -1)[:, :nw]
+    # (nchunk, q, n, l, limb, j) -> (q, limb, l, j, nw).
+    rays = jnp.moveaxis(rays, 0, 1)
+    rays = rays.reshape((len(phases), -1) + rays.shape[3:])[:, :nw]
+    return total, jnp.transpose(rays, (0, 3, 2, 4, 1))
+
+
+def _limb_sweep_table(tab, prep, cp, starts, shared, *, nw, kern):
+    """_limb_sweep with a TableOpacity's arrays (_limb_kappa_table); refers
+    to no model (jitted per model, see limb_emission)."""
+    n, pad = dict(kern)['n'], dict(kern)['pad']
+    return _limb_sweep(
+        lambda start: _limb_kappa_table(tab, prep, cp, start, n=n, pad=pad),
+        starts, shared, nw, kern)
+
+
+def _limb_sweep_model(arrs, pre, cp, starts, shared, *, nw, kern, m):
+    """_limb_sweep for any other opacity provider (_limb_kappa); m is a weak
+    proxy to the model (jitted per model, see limb_emission)."""
+    return _limb_sweep(lambda start: _limb_kappa(arrs, pre, cp, start, m),
+                       starts, shared, nw, kern)
 
 
 @functools.partial(jax.jit,
