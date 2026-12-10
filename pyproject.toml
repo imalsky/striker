@@ -27,6 +27,7 @@ packages = ["striker", "striker.atmosphere", "striker.opacity", "striker.plottin
 
 [tool.setuptools.package-data]
 "striker.plotting" = ["*.mplstyle"]
+"striker.rt" = ["kernels/*.cu"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -115,6 +115,7 @@ from jax import lax
 from striker.opacity import lookup as opacity_lookup
 from striker.rt import doppler as doppler_lib
 from striker.rt import geometry
+from striker.rt import limb_cuda
 from striker.utils import constants
 from striker.utils import log as log_lib
 
@@ -1292,6 +1293,8 @@ class Transit3D:
         self._limb_geo = None
         self._limb_sweep_jits = {}
         self._limb_prepare_jit = None
+        self._limb_cuda = None
+        self._limb_xla_calls = 0  # calls limb_cuda could not do
 
     def _crossing_layout(self, dtype):
         """Builds every phase's crossings (_crossing_rows) on the device.
@@ -2356,6 +2359,23 @@ class Transit3D:
         # provider but a table it refers to the model through a weak proxy
         # (see __init__).
         table = self._table_backed(pre)
+        if table and limb_cuda.supported(self, clouds, deck, return_rays):
+            # The CUDA kernels (limb_cuda), one call per phase.
+            try:
+                return np.stack([
+                    k.sums(arrs['opac']['tab'], pre['kw']['prep'],
+                           pre['tav'], pref_all, x0_all, self.nw)
+                    for k in self._limb_kernels(arrs, area2)
+                ])
+            except limb_cuda.Unsupported as err:
+                self._limb_xla_calls += 1
+                # Shown again at 10, 100, ... such calls.
+                log_lib.warn_once(
+                    _logger, '%s; the limb ran on the XLA path instead '
+                    '(slower, same results to float32 rounding), %d calls '
+                    'so far', err, self._limb_xla_calls,
+                    key=('limb_cuda.Unsupported',
+                         log_lib.magnitude(self._limb_xla_calls, 10.0)))
         if table not in self._limb_sweep_jits:
             fn = (functools.partial(_limb_sweep_table) if table else
                   functools.partial(_limb_sweep_model, m=weakref.proxy(self)))
@@ -2388,6 +2408,37 @@ class Transit3D:
         total = np.concatenate(totals, axis=1)[:, :self.nw]
         # (q, limb, l, j, nw), the limb_map order.
         return total, np.concatenate(rays, axis=-1)[..., :self.nw], geo['area']
+
+    def _limb_kernels(self, arrs, area2):
+        """limb_cuda.LimbKernel per phase, for these crossing arrays: built
+        on first use and again if the arrays are other objects; their
+        device buffers are freed with the model."""
+        xing, tab = arrs['xing'], arrs['opac']['tab']
+        layout = (*xing['idx'], *xing['wts'])
+        if self._limb_cuda is not None:
+            built, kernels = self._limb_cuda
+            if len(built) == len(layout) and all(
+                    a is b for a, b in zip(built, layout)):
+                return kernels
+            limb_cuda.release(kernels)
+            self._limb_cuda = None
+        kernels = []
+        try:
+            for q in range(len(xing['idx'])):
+                kernels.append(
+                    limb_cuda.LimbKernel(np.asarray(xing['idx'][q]),
+                                         np.asarray(xing['wts'][q]),
+                                         self._limb_geometry()['first'],
+                                         np.asarray(area2[q]), self.nlat,
+                                         self.ntau,
+                                         tab.shape[0] * tab.shape[1],
+                                         next(iter(tab.devices()))))
+        except Exception:
+            limb_cuda.release(kernels)
+            raise
+        self._limb_cuda = (layout, kernels)
+        weakref.finalize(self, limb_cuda.release, kernels)
+        return kernels
 
     def _limb_areas(self, P, deck):
         """Each phase's limb-ray areas, split at an opaque deck.
