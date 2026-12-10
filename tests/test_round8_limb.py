@@ -102,7 +102,9 @@ def test_a_deck_below_the_grid_changes_nothing(small):
     exactly; the disc to the solver's rounding, as clouds switch it to the
     full two-stream solve)."""
     atm, opac = small
-    kw = dict(phase=0.0, return_columns=True)
+    # float64: with clouds the solve is float64, and the two runs are
+    # compared to 1e-7, so both run in the same precision.
+    kw = dict(phase=0.0, return_columns=True, dtype=np.float64)
     no_deck = _emission(atm, opac, **kw)
     deck = _emission(atm, opac, clouds=clouds_lib.gray_deck(1e3), **kw)
     np.testing.assert_array_equal(deck.limb_intensity, no_deck.limb_intensity)

@@ -38,9 +38,13 @@ Which kernel runs (choose_kernel):
 
 Without scattering (no clouds) the thermal intensity needs no tridiagonal
 solve (two_stream.thermal_pure_absorption); full_solve=True runs it anyway, as
-the C code does, for like-for-like benchmarks. The solve is always float64:
-in float32 it loses ~40% accuracy (differences of Planck functions across
-thin layers); the opacity lookup follows dtype.
+the C code does, for like-for-like benchmarks. The opacity lookup follows
+dtype (float32 by default), and so does the solve without clouds. The
+thin-layer terms of the solve are written without cancellation
+(two_stream._thin_layer_terms), which float32 needs: written out directly
+they lost up to 1% of a column's intensity there; float32 then matched
+float64 to ~1e-6 relative on a GCM grid. With clouds the solve is always
+float64: the scattering solve in float32 lost several % on some columns.
 """
 import collections
 import copy
@@ -150,7 +154,7 @@ class Setup:
             log10 kappa.
         T: (nlat, nvis, ntau) temperature [K], in dtype (the opacity
             lookup's).
-        T_solve: The same temperatures in float64, for the solve.
+        T_solve: The same temperatures in the solve's precision.
         P: (nlat, nvis, ntau) pressure [Pa].
         dl: Path lengths through each cell toward the observer [m].
         v_los: (nlat, nvis, ntau) line-of-sight velocity [m/s], or None.
@@ -1097,6 +1101,10 @@ def setup(atmosphere,
                                   allow_none=True)
     max_memory_gb = _check_memory(max_memory_gb)
     dtype = _check_dtype(dtype)
+    # The scattering solve stays float64: in float32 it lost 2-5% on some
+    # toy columns (albedo near 0.75, where the growing term cancels, or
+    # thin layers at albedo 0.99).
+    solve_dtype = np.float64 if clouds else dtype
     meta_in = getattr(atmosphere, 'meta', {})
     if r_planet is None:
         r_planet = meta_in.get('r_bottom')
@@ -1183,8 +1191,8 @@ def setup(atmosphere,
             # The solve is memory-bound on a CPU: batching is slower.
             wavelength_batch = 1
         else:
-            # float64 arrays per visible cell per wavelength (XLA temporaries,
-            # measured on CPU): ~6 for the pure-absorption path, ~28 for the
+            # Arrays per visible cell per wavelength (XLA temporaries,
+            # measured on CPU in float64): ~6 for the pure-absorption path, ~28 for the
             # full thermal solve, ~54 with the reflected system stacked on.
             full = full_solve or bool(clouds)
             if full and orbital_distance is not None:
@@ -1193,7 +1201,7 @@ def setup(atmosphere,
                 n_arrays = 28
             else:
                 n_arrays = 6
-            per_wl = n_arrays * T_cells.size * 8
+            per_wl = n_arrays * T_cells.size * np.dtype(solve_dtype).itemsize
             budget = 8.0 if max_memory_gb is None else max_memory_gb
             wavelength_batch = int(max(1, min(64, budget * 1e9 // per_wl)))
     cloud_arrays = clouds_lib.prepare(clouds, T, P, opacity.wavelength_um)
@@ -1247,7 +1255,7 @@ def setup(atmosphere,
                       opacity.lambdas, opacity.log10_kappa)
         ],
         T=jnp.asarray(T_cells, dtype),
-        T_solve=jnp.asarray(T_cells, jnp.float64),
+        T_solve=jnp.asarray(T_cells, solve_dtype),
         # (Floored: a column cooled far below the table can reach 1e-43 Pa,
         # which underflows float32. Below the table's lowest pressure the
         # lookups scale kappa in proportion to P, so the floor only matters
@@ -1516,7 +1524,7 @@ def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
 
     Args:
         temperature: The cells' temperatures for the opacity lookup.
-        temperature_solve: The same in float64, for the solve.
+        temperature_solve: The same in the solve's precision.
         clouds: None, or (fields, bins, albedo_scale, asymmetry_scale) on
             the cells plus per-wavelength tables (ext, albedo, asymmetry),
             each (nw, ncloud, nbin) -- mapped over with wls.
@@ -1524,7 +1532,7 @@ def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
     Returns:
         (thermal, reflected) intensity, each (nw, ...cells...).
     """
-    f64 = jnp.float64
+    solve_dtype = temperature_solve.dtype
     otab = tab
 
     def gas_kappa(wl):
@@ -1536,7 +1544,7 @@ def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
     if clouds is None:
 
         def step(wl):
-            dtau = (gas_kappa(wl) * dl).astype(f64)
+            dtau = (gas_kappa(wl) * dl).astype(solve_dtype)
             if opts.full_solve:
                 return two_stream.two_stream(dtau,
                                              0.0,
@@ -1571,7 +1579,7 @@ def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
     def step(x):  # pylint: disable=function-redefined
         wl, ext, alb, g = x
         k_c = fields * per_cell(ext)
-        k_tot = gas_kappa(wl).astype(f64) + k_c.sum(axis=0)
+        k_tot = gas_kappa(wl).astype(solve_dtype) + k_c.sum(axis=0)
         k_sca_c = k_c * jnp.clip(per_cell(alb) * a_scale, 0.0, 1.0)
         g_c = jnp.clip(per_cell(g) * g_scale, -1.0, 1.0)
         k_sca = k_sca_c.sum(axis=0)
@@ -1580,7 +1588,7 @@ def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
             g0 = (k_sca_c * g_c).sum(axis=0) / jnp.where(k_sca > 0, k_sca, 1.0)
         else:
             g0 = (k_c * g_c).sum(axis=0) / jnp.where(k_tot > 0, k_tot, 1.0)
-        return two_stream.two_stream(k_tot * dl,
+        return two_stream.two_stream((k_tot * dl).astype(solve_dtype),
                                      w0,
                                      g0,
                                      temperature_solve,
@@ -1610,7 +1618,7 @@ def _block_kernel(start,
     """Thermal intensity at the table's wavelengths start..start+n-1.
 
     No clouds, no Doppler. temperature is for the opacity lookup,
-    temperature_solve (float64) for the solve.
+    temperature_solve, in the solve's precision, for the solve.
 
     Returns:
         Thermal intensity, (n, ...cells...).
@@ -1620,7 +1628,7 @@ def _block_kernel(start,
     br = _pair_lookup(temperature, pressure, opacity_temperatures,
                       opacity_pressures_log10)
     dtau = (_block_kappa(start, n, br, opacity_log10_table) * dl).astype(
-        jnp.float64)
+        temperature_solve.dtype)
     wls = jax.lax.dynamic_slice_in_dim(opacity_lambdas, start, n)
 
     def per_wavelength(x):
@@ -1648,7 +1656,7 @@ def _phases_kernel(start,
 
     Args:
         temperature: (nlat, nlon, ntau) temperatures for the opacity lookup.
-        temperature_solve: The same in float64, for the solve.
+        temperature_solve: The same in the solve's precision.
         dl_q: (nphase, nlat, V, ntau) each phase's path lengths.
         cols_q: (nphase, V) each phase's visible columns.
 
@@ -1671,7 +1679,7 @@ def _phases_kernel(start,
 
         def per_phase(y):
             dl, cols = y
-            dtau = (kap[:, cols] * dl).astype(jnp.float64)
+            dtau = (kap[:, cols] * dl).astype(temperature_solve.dtype)
             return two_stream.thermal_pure_absorption(dtau,
                                                       temperature_solve[:,
                                                                         cols],
@@ -1932,8 +1940,9 @@ def emission(atmosphere,
         max_memory_gb: Memory budget for wavelength_batch on a GPU (default
             8). Only the visible columns are solved (about half the grid:
             48 x 49 x 60 cells at phase 180 on a 48 x 96 x 60 grid), and
-            each wavelength in flight needs about 6 float64 arrays of that
-            size for the pure-absorption path (~7 MB), 28 for the full
+            each wavelength in flight needs about 6 arrays of that size
+            for the pure-absorption path (~7 MB in float64, half that in
+            float32), 28 float64 arrays for the full
             thermal solve (clouds or full_solve; ~32 MB) and 54 with the
             reflected system stacked on it (clouds and orbital_distance;
             ~61 MB) -- XLA temporaries measured on a CPU; a GPU's can
@@ -1943,8 +1952,10 @@ def emission(atmosphere,
             the budget of the transmission model behind emitting_radius
             ('limb', 'tau=2/3', 'transit'; default 2 GB there): raise it if
             that model reports needing more (e.g. many levels in float64).
-        dtype: Precision of the opacity lookup (default float32; ~1e-6
-            relative). The solve is always float64.
+        dtype: Precision of the opacity lookup, and of the solve without
+            clouds (default float32; ~1e-6 relative, measured on a GCM
+            grid). float64 is the reference. With clouds the solve is
+            always float64.
         full_solve: Run the tridiagonal solves even without scattering, as
             the C code does (the result is the same to rounding; for
             like-for-like benchmarks).
@@ -2416,7 +2427,7 @@ def _phase_curve_shared(atmosphere,
     eq_radius = np.empty((phases.size, st0.wl.size))
     T_solve = np.asarray(atmosphere.temperature, float)
     T = jnp.asarray(T_solve, st0.dtype)
-    T_solve = jnp.asarray(T_solve, jnp.float64)
+    T_solve = jnp.asarray(T_solve, st0.T_solve.dtype)
     P = jnp.asarray(np.asarray(atmosphere.pressure, float), st0.dtype)
     nw = st0.wl.size
     n = min(BLOCK, nw)

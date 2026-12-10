@@ -54,24 +54,59 @@ DTAU_MAX = 30.0
 DTAU_MAX_SCATTERING = 1e6
 
 
+def _solve_dtype(x):
+    """float32 for a float32 array, float64 for anything else."""
+    return jnp.float32 if jnp.asarray(x).dtype == jnp.float32 else jnp.float64
+
+
 def planck_nu(nu, temperature):
     """The Planck function B_nu.
 
     Args:
-        nu: Frequency [Hz]; computed in float64 whatever its dtype (in
-            float32, nu^3 overflows below ~43 um).
+        nu: Frequency [Hz]. The factors 2 h nu^3 / c^2 and h nu / k are
+            formed in float64 whatever its dtype (in float32, nu^3
+            overflows below ~43 um).
         temperature: Temperature [K]; floored at 1 K to guard exp() against
-            masked or junk values.
+            masked or junk values. Its precision is the result's: float32
+            for a float32 array, float64 otherwise.
 
     Returns:
-        Spectral radiance [W/m^2/sr/Hz] (float64), nu and temperature
-        broadcast.
+        Spectral radiance [W/m^2/sr/Hz], nu and temperature broadcast.
     """
+    dtype = _solve_dtype(temperature)
     nu = jnp.asarray(nu, jnp.float64)
+    scale = (2.0 * constants.H * nu**3 / constants.C**2).astype(dtype)
+    x0 = (constants.H * nu / constants.K_B).astype(dtype)
     # Guard exp() below for masked/junk T.
-    temperature = jnp.maximum(jnp.asarray(temperature, jnp.float64), 1.0)
-    x = constants.H * nu / (constants.K_B * temperature)
-    return (2.0 * constants.H * nu**3 / constants.C**2) / jnp.expm1(x)
+    x = x0 / jnp.maximum(jnp.asarray(temperature, dtype), 1.0)
+    # exp(-x) / (1 - exp(-x)) rather than 1 / expm1(x): expm1(x) overflows
+    # float32 above x = 88.7 (below ~325 K at 0.5 um), which made the
+    # gradient NaN there; this form goes to 0 with a 0 gradient.
+    return scale * jnp.exp(-x) / -jnp.expm1(-x)
+
+
+def _thin_layer_terms(dtau):
+    """1 - exp(-dtau) and 1 - (1 + dtau) exp(-dtau), without cancellation.
+
+    The linear-in-tau source integrates to (Delta B / dtau) times the second
+    term, ~dtau^2 / 2 for a thin layer. Written out directly both terms
+    cancel there, and in float32 that cost up to 1% of a column's intensity
+    on a GCM grid. Below the cut the second term is its series
+    sum_{n>=2} (-1)^n (n - 1) dtau^n / n! to dtau^6, whose first omitted
+    term, dtau^7 / 840, is then under eps dtau^2 / 2.
+
+    Args:
+        dtau: (..., ntau) layer optical depths, > 0.
+
+    Returns:
+        (absorbed, linear): each dtau's shape and dtype.
+    """
+    cut = (420.0 * jnp.finfo(dtau.dtype).eps)**0.2
+    series = dtau * dtau * (0.5 - dtau * (1.0 / 3.0 - dtau * (
+        1.0 / 8.0 - dtau * (1.0 / 30.0 - dtau / 144.0))))
+    absorbed = -jnp.expm1(-dtau)
+    linear = jnp.where(dtau < cut, series, absorbed - dtau * jnp.exp(-dtau))
+    return absorbed, linear
 
 
 def _gather(array, index):
@@ -160,7 +195,8 @@ def _tridiag_rows(top, odd, even, batch_shape, m):
     """
     top = jnp.broadcast_to(top, batch_shape)[..., None]
     body = jnp.stack([odd, even], axis=-1).reshape(batch_shape + (m - 2,))
-    return jnp.concatenate([top, body, jnp.zeros(batch_shape + (1,))], axis=-1)
+    return jnp.concatenate(
+        [top, body, jnp.zeros(batch_shape + (1,), body.dtype)], axis=-1)
 
 
 def _layer_optics(dtau, w0, g0, y1, y2):
@@ -253,13 +289,14 @@ def interface_temperatures(temperature):
     """Interface temperatures of a column of layers.
 
     Args:
-        temperature: (..., ntau) layer temperatures [K]; cast to float64.
+        temperature: (..., ntau) layer temperatures [K]; kept in float32,
+            cast to float64 otherwise.
 
     Returns:
-        (..., ntau + 1) float64 interface temperatures: the top and bottom
-        layers' own, and the means of adjacent layers in between.
+        (..., ntau + 1) interface temperatures: the top and bottom layers'
+        own, and the means of adjacent layers in between.
     """
-    temperature = jnp.asarray(temperature, jnp.float64)
+    temperature = jnp.asarray(temperature, _solve_dtype(temperature))
     return jnp.concatenate([
         temperature[..., :1],
         0.5 * (temperature[..., :-1] + temperature[..., 1:]),
@@ -312,8 +349,9 @@ def thermal_pure_absorption(dtau, temperature, nu, b0=None):
     Args:
         dtau: (..., ntau) layer optical depths, top of the atmosphere at
             index 0.
-        temperature: (..., ntau) layer temperatures [K] (float64 is used
-            for the interface temperatures).
+        temperature: (..., ntau) layer temperatures [K]. The solve runs in
+            float32 when dtau and temperature both are float32, else in
+            float64.
         nu: Frequency [Hz].
         b0: The interface Planck functions, (..., ntau + 1), if already
             computed (they depend on temperature and nu only, so a phase
@@ -338,7 +376,8 @@ def thermal_pure_absorption(dtau, temperature, nu, b0=None):
     # up = up * e + S (1.4x faster than evaluating them inside the scan; the
     # grouping of the sum differs, ~1e-15 relative).
     e_mu = jnp.exp(-dtau / mu)
-    source = alpha_1 * (1.0 - e_mu) + alpha_2 * (mu - (dtau + mu) * e_mu)
+    absorbed, linear = _thin_layer_terms(dtau / mu)
+    source = alpha_1 * absorbed + alpha_2 * mu * linear
 
     def intensity_step(up_next, xs):
         e_z, s_z = xs
@@ -380,18 +419,21 @@ def _shortwave_system(dtau,
     # mu_0, incident_frac, flux_surface_quad are per-column (batch-shape
     # only, no ntau axis) -- broadcast a trailing axis onto the "_safe"
     # copies used against (..., ntau) layer arrays below.
+    dtype = dtau.dtype
     if mu_0 is None:
         mu_0 = jnp.cos(jnp.radians(180.0 - phase))
-    mu_0 = jnp.asarray(mu_0)
-    incident_frac = jnp.where(mu_0 <= 0.0, 0.0, incident_frac)
+    mu_0 = jnp.asarray(mu_0, dtype)
+    incident_frac = jnp.where(mu_0 <= 0.0, 0.0,
+                              jnp.asarray(incident_frac, dtype))
     mu_0 = jnp.maximum(mu_0, 0.0)
     mu_0_safe = jnp.broadcast_to(
         jnp.broadcast_to(jnp.where(mu_0 > 0.0, mu_0, 1.0),
                          batch_shape)[..., None], batch_shape + (ntau,))
 
-    stellar_bb = planck_nu(nu, stellar_temperature)
+    stellar_bb = planck_nu(nu, jnp.asarray(stellar_temperature,
+                                           jnp.float64)).astype(dtype)
     flux_surface_quad = (incident_frac * jnp.pi * stellar_bb *
-                         (r_star / orb_sep)**2)
+                         (r_star / orb_sep)**2).astype(dtype)
     flux_surface_quad = jnp.broadcast_to(
         jnp.broadcast_to(flux_surface_quad, batch_shape)[..., None],
         batch_shape + (ntau,))
@@ -518,8 +560,11 @@ def two_stream(dtau,
             index 0.
         w0: Single-scattering albedo, broadcastable to dtau.
         g0: Asymmetry parameter, broadcastable to dtau.
-        temperature: Layer temperatures [K], broadcastable to dtau (cast to
-            float64).
+        temperature: Layer temperatures [K], broadcastable to dtau. The
+            solve runs in dtau's precision (float32 or float64), and w0, g0,
+            temperature and the boundary inputs are cast to it. With
+            scattering, pass float64: in float32 this solve lost 2-5% on
+            some columns (emission() keeps it float64 with clouds).
         wavelength: Wavelength [m] (a scalar).
         phase: Orbital phase [deg].
         incident_frac: The incident-flux factor in the shortwave boundary
@@ -546,16 +591,20 @@ def two_stream(dtau,
         (thermal_intensity, reflected_intensity), each dtau.shape[:-1].
     """
     dtau = jnp.asarray(dtau)
+    dtype = _solve_dtype(dtau)
+    dtau = dtau.astype(dtype)
     # w0 = 1 makes the two-stream formulas singular (lambda = 0).
-    w0 = jnp.broadcast_to(jnp.minimum(jnp.asarray(w0), 1.0 - 1e-6), dtau.shape)
-    g0 = jnp.broadcast_to(jnp.clip(jnp.asarray(g0), -1.0, 1.0), dtau.shape)
+    w0 = jnp.broadcast_to(jnp.minimum(jnp.asarray(w0, dtype), 1.0 - 1e-6),
+                          dtau.shape)
+    g0 = jnp.broadcast_to(jnp.clip(jnp.asarray(g0, dtype), -1.0, 1.0),
+                          dtau.shape)
     if delta_eddington:
         dtau, w0, g0 = delta_eddington_scale(dtau, w0, g0)
     dtau = jnp.clip(dtau, DTAU_MIN,
                     jnp.where(w0 > 0, DTAU_MAX_SCATTERING, DTAU_MAX))
     ntau = dtau.shape[-1]
     batch_shape = dtau.shape[:-1]
-    temperature = jnp.broadcast_to(jnp.asarray(temperature, jnp.float64),
+    temperature = jnp.broadcast_to(jnp.asarray(temperature, dtype),
                                    dtau.shape)
     n_valid = jnp.full(batch_shape, ntau)
 
@@ -588,10 +637,10 @@ def two_stream(dtau,
     # own optical depth, counted twice: a thick scattering top then made
     # the planet a blackbody cavity, F = pi B for any albedo. Without
     # scattering this boundary term has no effect on the emergent light.)
-    b_top = jnp.zeros(batch_shape)
+    b_top = jnp.zeros(batch_shape, dtype)
 
     taucs = jnp.concatenate(
-        [jnp.zeros(batch_shape + (1,)),
+        [jnp.zeros(batch_shape + (1,), dtype),
          jnp.cumsum(dtau, axis=-1)], axis=-1)
 
     # Shared position-based row overrides for both the longwave and
@@ -708,9 +757,10 @@ def two_stream(dtau,
     # terms are summed in a different order than the per-step form: ~1e-15
     # relative).
     e_mu = jnp.exp(-dtau / mu)
+    absorbed, linear = _thin_layer_terms(dtau / mu)
     source = (_growing_term(source_g, lambdas_lw, dtau, exptrm_p_lw, e_mu, mu) +
               source_h / (lambdas_lw * mu + 1.0) * (1.0 - exptrm_n_lw * e_mu) +
-              alpha_1 * (1.0 - e_mu) + alpha_2 * (mu - (dtau + mu) * e_mu))
+              alpha_1 * absorbed + alpha_2 * mu * linear)
 
     def intensity_step(up_next, xs):
         e_z, s_z = xs

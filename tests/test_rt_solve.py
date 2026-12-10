@@ -1,4 +1,5 @@
 """Tests for the two-stream solver (two_stream), on toy columns."""
+import jax
 import numpy as np
 
 from striker.utils import constants
@@ -69,3 +70,34 @@ def test_removed_bottom_layer_of_a_thin_column_is_bounded():
     b = np.asarray(two_stream.planck_nu(nu, TEMPERATURE))
     assert b.min() <= cut <= b.max()
     assert abs(_thermal(dtau) / cut - 1) < 1e-8
+
+
+def test_float32_solve_matches_float64_in_thin_layers():
+    """Checks the float32 solve against float64 on a column of thin layers.
+
+    A thin layer's source terms, 1 - exp(-dtau) and 1 - (1 + dtau)
+    exp(-dtau), cancel when written out directly: in float32 that put this
+    column 2e-3 off. Layers from 1e-6 to 0.1 thick, as a GCM's upper layers
+    are in a spectral window.
+    """
+    dtau = np.geomspace(1e-6, 0.1, NTAU)
+    nu = constants.C / WAVELENGTH
+    ref = float(two_stream.thermal_pure_absorption(dtau, TEMPERATURE, nu))
+    out = two_stream.thermal_pure_absorption(dtau.astype(np.float32),
+                                             TEMPERATURE.astype(np.float32),
+                                             nu)
+    assert out.dtype == np.float32
+    assert abs(float(out) / ref - 1) < 1e-5
+
+
+def test_planck_gradient_is_finite_where_float32_underflows():
+    """Checks B and dB/dT stay finite where exp(h nu / k T) overflows float32.
+
+    At 0.5 um and 140 K, h nu / k T = 206; 1 / expm1() of that gave B = 0
+    with a NaN gradient.
+    """
+    nu = constants.C / 0.5e-6
+    value, grad = jax.value_and_grad(
+        lambda t: two_stream.planck_nu(nu, t))(np.float32(140.0))
+    assert value.dtype == np.float32
+    assert np.isfinite(float(value)) and np.isfinite(float(grad))

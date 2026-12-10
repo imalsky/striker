@@ -131,10 +131,11 @@ The opacity tables include Rayleigh scattering as absorption (`"rayleigh": true`
 
 ## Precision and speed
 
-Transmission and the emission opacity lookup run in float32 by default (`dtype=np.float64` for a reference run).
-That changes transit depths by ~0.01 ppm (more with more rays) and emission by ~1e-6 relative. The emission two-stream solve always runs
-in float64: in float32 it loses ~40% accuracy. Measured on the tutorial grid (48 × 96 × 60), R = 10⁶ window (2,598
-wavelengths), against the original C codes:
+Transmission and emission run in float32 by default (`dtype=np.float64` for a reference run), the emission two-stream
+solve included when there are no clouds. That changes transit depths by ~0.01 ppm (more with more rays) and clear-sky
+emission by ~1e-6 relative (measured on a GCM grid). With clouds the emission solve always runs in float64: the
+scattering solve in float32 lost 2-5% on some toy columns. Measured on the tutorial grid (48 × 96 × 60), R = 10⁶
+window (2,598 wavelengths), against the original C codes (before the clear-sky solve moved to float32):
 
 | | C code (-O2, 1 core) | striker, M1 Pro CPU | striker, H200 GPU |
 |---|---|---|---|

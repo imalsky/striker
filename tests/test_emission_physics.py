@@ -130,9 +130,15 @@ def test_opaque_white_deck_hides_the_interior():
 
 
 def test_planck_takes_float32():
-    """Checks planck_nu stays finite for float32 frequencies."""
-    b = two_stream.planck_nu(np.float32(ae.C / 0.3e-6), np.float32(300.0))
+    """Checks planck_nu stays finite for float32 frequencies.
+
+    A float32 temperature selects a float32 result, which cannot hold B ~
+    1e-75 at this h nu / k T = 160: it is 0 there, and must stay finite.
+    """
+    nu = np.float32(ae.C / 0.3e-6)
+    b = two_stream.planck_nu(nu, 300.0)
     assert np.isfinite(float(b)) and float(b) > 0
+    assert np.isfinite(float(two_stream.planck_nu(nu, np.float32(300.0))))
 
 
 def _plane_albedo(dtau, w0, g0, mu_0):

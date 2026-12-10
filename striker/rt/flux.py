@@ -207,7 +207,8 @@ def transmission_spectrum(tau_east,
     # below also carries an intensity factor: dropping it from flux_pl alone
     # mismatches the two terms' scale and blows up the depth% ratio, since
     # the intensity is tiny for a cool star observed at short wavelengths.
-    intensity = two_stream.planck_nu(constants.C / wavelength, t_star)
+    intensity = two_stream.planck_nu(constants.C / wavelength,
+                                     jnp.asarray(t_star, jnp.float64))
     flux_pl = intensity * jnp.sum(
         (jnp.exp(-tau_east) + jnp.exp(-tau_west)) * weight, axis=(-2, -1))
     flux_st = jnp.pi * intensity
