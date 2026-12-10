@@ -20,8 +20,7 @@ _SOURCE = pathlib.Path(__file__).parent / 'kernels' / 'limb_emission.cu'
 _WIDTH = 4
 _SLOTS = 16
 _WAVE = 16
-# Ray pairs per block of limb_partial: the fastest of 32-256 on an RTX 6000
-# Ada (46.6 ms for the production grid at 31,783 wavelengths).
+# Rays per block of limb_partial.
 _THREADS = 128
 _STENCIL_THREADS = 256
 _REDUCE_THREADS = 256
@@ -38,6 +37,7 @@ _INT32_MAX = 2**31 - 1  # the kernels index with int
 # Relative excess of a crossing's float32 weighted mean T over the largest of
 # its cells' (a few roundings).
 _T_MEAN_ROUNDING = 1e-6
+_T_FLOOR = 1.0  # K, the kernel file's kTempFloor
 
 
 class Unsupported(RuntimeError):
@@ -164,7 +164,7 @@ def _functions(ordinal):
                             _cubin(f'{cc[0].value}{cc[1].value}')),
         'loading the limb kernels')
     out = {}
-    for name in ('limb_stencils', 'limb_compact', 'limb_partial',
+    for name in ('limb_stencils', 'limb_compact', 'limb_pack', 'limb_partial',
                  'limb_reduce'):
         fn = ctypes.c_void_p()
         _check(cu.cuModuleGetFunction(ctypes.byref(fn), module, name.encode()),
@@ -245,41 +245,62 @@ class LimbKernel:
 
     def __init__(self, idx, wts, first, area2, nl, nt, n_nodes, device):
         nf, p = -(-nt // 2), nt + 1
-        self.n_pairs = nl * 2 * nf
-        self.rows = 2 * p
+        n_pairs = nl * 2 * nf
+        self.n_rays = 2 * n_pairs
         self.n_nodes = int(n_nodes)
         self.device = device
         idx, wts = np.asarray(idx), np.asarray(wts, np.float32)
-        n_x = self.rows * self.n_pairs
-        if (idx.ndim != 2 or idx.shape[0] != n_x or wts.shape != idx.shape or
-                idx.shape[1] > _WIDTH):
+        n_rows = n_pairs * 2 * p
+        if (idx.ndim != 2 or idx.shape[0] != n_rows or
+                wts.shape != idx.shape or idx.shape[1] > _WIDTH):
             raise ValueError(f'idx {idx.shape} and wts {wts.shape} must be '
-                             f'({n_x}, <= {_WIDTH}) for nl {nl} and nt {nt}')
-        if n_x * _SLOTS > _INT32_MAX:
-            raise Unsupported(f'{n_x} limb crossings: too many for the '
-                              'kernels\' int indices')
+                             f'({n_rows}, <= {_WIDTH}) for nl {nl} and nt {nt}')
         # Fewer cells per crossing (no latitude drift): zero-weight padding.
         pad = ((0, 0), (0, _WIDTH - idx.shape[1]))
         idx, wts = np.pad(idx, pad), np.pad(wts, pad)
-        # Kernel rows per pair: the near side top-down, then the far side
+        # Each pair's crossings: the near side top-down, then the far side
         # back up; the layout's rows are (nl, limb, nf, side, p), the near
-        # side of limb 0 (east) being side 0.
-        lay = np.arange(nl * 2 * nf * 2 * p).reshape(nl, 2, nf, 2, p)
+        # side of limb 0 (east) being side 0. A pair's first ray (a) takes
+        # the crossings that first marks, the other (b) the rest.
+        lay = np.arange(n_rows).reshape(nl, 2, nf, 2, p)
         limb = np.arange(2)[None, :, None]
         ll, ff = np.arange(nl)[:, None, None], np.arange(nf)[None, None, :]
-        near = lay[ll, limb, ff, limb].reshape(self.n_pairs, p)
-        far = lay[ll, limb, ff, 1 - limb].reshape(self.n_pairs, p)[:, ::-1]
-        order = np.concatenate([near, far], 1).T  # (rows, pairs)
+        near = lay[ll, limb, ff, limb].reshape(n_pairs, p)
+        far = lay[ll, limb, ff, 1 - limb].reshape(n_pairs, p)[:, ::-1]
+        crossings = np.concatenate([near, far], 1)  # (pairs, 2 p)
+        first = np.asarray(first, bool)
+        on_a = np.concatenate([first, first[:, ::-1]], 1)  # (nf, 2 p)
+        # Lanes take the rays f-major, then by ray (a or b): a warp's lanes
+        # then share their crossings' places, and see similar optical depths
+        # (so skip together).
+        n_l2 = nl * 2
+        ray_f, ray_side, ray_l2 = (a.reshape(-1) for a in np.meshgrid(
+            np.arange(nf), np.arange(2), np.arange(n_l2), indexing='ij'))
+        mine = on_a[ray_f] == (ray_side == 0)[:, None]  # (rays, 2 p)
+        steps = mine.sum(1)
+        n_steps = int(steps.max())
+        # (rays, n_steps) layout rows, padded with an empty crossing.
+        rank = np.cumsum(mine, 1) - 1
+        order = np.full((self.n_rays, n_steps), n_rows)
+        ray_of, col = np.nonzero(mine)
+        order[ray_of, rank[ray_of, col]] = crossings[ray_l2 * nf + ray_f][ray_of, col]
+        idx = np.concatenate([idx, np.zeros((1, _WIDTH), idx.dtype)])
+        wts = np.concatenate([wts, np.zeros((1, _WIDTH), np.float32)])
+        order = order.T  # (steps, rays)
+        n_x = order.size
+        if n_x * _SLOTS > _INT32_MAX:
+            raise Unsupported(f'{n_x} limb crossings: too many for the '
+                              'kernels\' int indices')
+        self.n_x = n_x
         wsum = wts.sum(-1)
         pos = wsum > 0
         # Normalized as _limb_kernel normalizes them (float32).
         what = np.where(pos[:, None],
                         wts / np.where(pos, wsum, np.float32(1.0))[:, None],
                         np.float32(0.0)).astype(np.float32)
-        first = np.asarray(first).astype(np.int32)[np.arange(self.n_pairs) %
-                                                   nf]  # (pairs, p)
-        on_a = np.concatenate([first, first[:, ::-1]], 1).T
-        self.blocks = -(-self.n_pairs // _THREADS)
+        area = np.asarray(area2, np.float64).reshape(n_pairs, 2)[
+            ray_l2 * nf + ray_f, ray_side]
+        self.blocks = -(-self.n_rays // _THREADS)
         self._fn, self._smem_max = _functions(device.local_hardware_id)
         _bind(device.local_hardware_id)
         self._bufs = []
@@ -288,15 +309,15 @@ class LimbKernel:
             keep = self._keep
             self.layout = _Layout(*(_ptr(keep(_Buffer.of(a))) for a in (
                 idx[order].astype(np.int32), what[order], wsum[order])))
-            self.on_a = keep(_Buffer.of(on_a))
-            self.area = keep(
-                _Buffer.of(
-                    np.asarray(area2, np.float64).reshape(self.n_pairs, 2)))
+            self.steps = keep(_Buffer.of(steps.astype(np.int32)))
+            self.area = keep(_Buffer.of(area))
             self.stencils = _Stencils(*(_ptr(keep(_Buffer(n_x * 4 * k)))
                                         for k in (1, _SLOTS, _SLOTS, 1, 1)))
             self.used, self.remap, self.list = (keep(
                 _Buffer(self.n_nodes * 4)) for _ in range(3))
             self.n_used = keep(_Buffer(4))
+            self.heads = keep(_Buffer(n_x * 16))
+            self.slots = keep(_Buffer(n_x * _SLOTS * 8))
         except Exception:
             self.close()
             raise
@@ -324,12 +345,14 @@ class LimbKernel:
         """The partial and total sums' buffers for nw wavelengths."""
         if self._nw != nw:
             for buf in (getattr(self, 'partial', None),
-                        getattr(self, 'total', None)):
+                        getattr(self, 'total', None),
+                        getattr(self, 'b_max', None)):
                 if buf is not None:
                     self._bufs.remove(buf)
                     buf.free()
             self.partial = self._keep(_Buffer(self.blocks * nw * 8))
             self.total = self._keep(_Buffer(nw * 8))
+            self.b_max = self._keep(_Buffer(nw * 4))
             self._nw = nw
 
     def sums(self, tab, prep, tav, pref, x0, nw):
@@ -360,19 +383,23 @@ class LimbKernel:
                 raise ValueError(f'{name} must be float32 on {self.device}; '
                                  f'it is {x.dtype} on {x.devices()}')
         jax.block_until_ready((cells, tab, pref, x0))
-        # The kernels skip what lies behind an opaque crossing, exact if B
-        # is finite there: B grows with T, and the crossings' T are means
-        # of the pairs' (the margin covers their rounding).
-        t_max = float(jnp.max(cells[5])) * (1.0 + _T_MEAN_ROUNDING)
+        # B at the call's largest T bounds every crossing's B (B grows with
+        # T, and the crossings' T are means of the pairs'; the margin covers
+        # their rounding): the kernels' skip needs it, and needs it finite.
+        t_max = max(float(jnp.max(cells[5])) * (1.0 + _T_MEAN_ROUNDING),
+                    _T_FLOOR)
         with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
             b_max = np.asarray(pref) / np.expm1(
                 np.asarray(x0) * np.float32(1.0 / t_max))
         if not np.all(np.isfinite(b_max)):
             raise Unsupported(f'B(T) is not finite at T = {t_max:.3g} K at '
                               'some wavelength')
+        # (Floored: the bound must also hold where B is subnormal or 0, as
+        # rounded in the kernels.)
+        b_max = np.maximum(b_max, np.finfo(np.float32).tiny)
         cu = _driver()
         _bind(self.device.local_hardware_id)
-        n_x = self.rows * self.n_pairs
+        n_x = self.n_x
         i32 = ctypes.c_int
         _check(cu.cuMemsetD32_v2(self.used.ptr, 0, self.n_nodes), 'memset')
         self._launch('limb_stencils', (-(-n_x // _STENCIL_THREADS), 1),
@@ -381,7 +408,7 @@ class LimbKernel:
                          _Cells(*(_ptr(c) for c in cells)), self.stencils,
                          _ptr(self.used),
                          i32(n_x),
-                         i32(self.n_pairs),
+                         i32(self.n_rays),
                          i32(n_p)
                      ])
         self._launch('limb_compact', (1, 1), 1, 0, [
@@ -391,6 +418,15 @@ class LimbKernel:
             _ptr(self.n_used),
             i32(self.n_nodes)
         ])
+        self._launch('limb_pack', (-(-n_x // _STENCIL_THREADS), 1),
+                     _STENCIL_THREADS, 0, [
+                         self.stencils,
+                         _ptr(self.remap),
+                         _ptr(self.heads),
+                         _ptr(self.slots),
+                         i32(n_x),
+                         i32(self.n_rays)
+                     ])
         n_used = np.zeros(1, np.int32)
         _check(cu.cuMemcpyDtoH_v2(n_used.ctypes.data, self.n_used.ptr, 4),
                'copy from the device')
@@ -407,19 +443,24 @@ class LimbKernel:
                                       _ATTR_MAX_DYNAMIC_SHARED, smem),
                 f'{smem} bytes of shared memory')
         self._sums_buffers(nw)
+        b_max = np.ascontiguousarray(b_max, np.float32)
+        _check(
+            cu.cuMemcpyHtoD_v2(self.b_max.ptr, b_max.ctypes.data,
+                               b_max.nbytes), 'copy to the device')
         self._launch('limb_partial', (-(-nw // _WAVE), self.blocks), _THREADS,
                      smem, [
                          _ptr(tab),
                          _ptr(self.list),
-                         _ptr(self.remap), self.stencils,
-                         _ptr(self.on_a),
+                         _ptr(self.heads),
+                         _ptr(self.slots),
+                         _ptr(self.steps),
                          _ptr(self.area),
                          _ptr(pref),
                          _ptr(x0),
+                         _ptr(self.b_max),
                          _ptr(self.partial),
                          i32(n_used),
-                         i32(self.n_pairs),
-                         i32(self.rows),
+                         i32(self.n_rays),
                          i32(nw),
                          i32(nw_pad)
                      ])
