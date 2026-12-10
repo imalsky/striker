@@ -2739,6 +2739,23 @@ def _limb_sweep_model(arrs, pre, cp, starts, shared, *, nw, kern, m):
                        starts, shared, nw, kern)
 
 
+@functools.lru_cache(maxsize=8)
+def _limb_row_order(nl, nf, p):
+    """The crossing layout's rows in _limb_kernel's order.
+
+    The layout's rows are (nl, limb, nf, side, p); the kernel's are (nf,
+    near / far, p, nl, limb). The observer is at longitude 180 - phase: the
+    east limb's (limb 0) near side is at its centre + phi (side 0), the west
+    limb's at - phi (side 1), so the near side is side == limb.
+
+    Returns:
+        (nl * 2 * nf * 2 * p,) int32 indices into the layout's rows.
+    """
+    rows = np.arange(nl * 2 * nf * 2 * p).reshape(nl, 2, nf, 2, p)
+    f, seen, k, ll, limb = np.indices((nf, 2, p, nl, 2))
+    return rows[ll, limb, f, seen ^ limb, k].reshape(-1).astype(np.int32)
+
+
 @functools.partial(jax.jit,
                    static_argnames=('nl', 'nt', 'n', 'nb', 'sub',
                                     'return_rays', 'log_blend', 'pad'))
@@ -2815,6 +2832,14 @@ def _limb_kernel(lnk,
     nf = -(-nt // 2)
     p = nt + 1
     n_pad = nb * sub
+    # The crossings are re-laid from the layout's (nl, limb, nf, side, p)
+    # to (nf, near / far, p, nl, limb): each ray's crossings then come out
+    # as contiguous (nf, p, ...) blocks for the products below, with no
+    # copy per wavelength batch (_limb_row_order).
+    order = _limb_row_order(nl, nf, p)
+    idx, wts = idx[order], wts[order]
+    if shift is not None:
+        shift = shift[order]
     wsum = wts.sum(-1)
     pos = wsum > 0
     # Normalized horizontal weights for the log-kappa (geometric) mean.
@@ -2826,11 +2851,11 @@ def _limb_kernel(lnk,
         rho = jnp.clip((deck_rel[idx] * what).sum(-1), 0.0, 1.0)
         deck_tau = DECK_TAU * rho
         if deck_geo is not None:
-            # (l, limb, nf, side, p): the deck's distance from the tangent
+            # (nf, side, p, l, limb): the deck's distance from the tangent
             # point, and the fraction of the way from the crossing above
             # (level k - 1) to this one (level k) it lies at.
-            h, dz, c, s_k, s_up = deck_geo[:, None, None, :, None, :]
-            rr = rho.reshape(nl, 2, nf, 2, p)
+            h, dz, c, s_k, s_up = deck_geo[:, :, None, :, None, None]
+            rr = rho.reshape(nf, 2, p, nl, 2)
             x = rr * dz
             s_d = jnp.sqrt(jnp.maximum((h + x) * (c + x), 0.0))
             den = s_up - s_k
@@ -2838,8 +2863,8 @@ def _limb_kernel(lnk,
                              jnp.clip((s_up - s_d) / jnp.where(den > 0, den,
                                                                1.0), 0.0, 1.0),
                              1.0)
-            t5 = tseg.reshape(nl, 2, nf, 2, p)
-            t_up = jnp.concatenate([t5[..., :1], t5[..., :-1]], -1)
+            t5 = tseg.reshape(nf, 2, p, nl, 2)
+            t_up = jnp.concatenate([t5[:, :, :1], t5[:, :, :-1]], 2)
             t_hit = t_up + frac * (t5 - t_up)
             # Only where the deck is (else the crossing's own T).
             t_hit = jnp.where(rr > 0, t_hit, t5).reshape(-1)
@@ -2899,23 +2924,15 @@ def _limb_kernel(lnk,
         dtau = jnp.minimum(dtau, 1e30)
         b = pref_s[None, :] / jnp.expm1(
             x0_s[None, :] / jnp.maximum(tseg, 1.0)[:, None])
-        dtau = dtau.reshape(nl, 2, nf, 2, p, -1)
-        b = b.reshape(nl, 2, nf, 2, p, -1)
-
-        # The observer is at longitude 180 - phase: the east limb's near
-        # side is at its centre + phi (side 0), the west limb's at - phi
-        # (side 1).
-        def sides(x):
-            near = jnp.stack([x[:, 0, :, 0], x[:, 1, :, 1]], 1)
-            far = jnp.stack([x[:, 0, :, 1], x[:, 1, :, 0]], 1)
-            return near, far
-
-        (dn, df), (bn, bf) = sides(dtau), sides(b)
+        # (nf, near / far, p, nl x limb x sub).
+        dtau = dtau.reshape(nf, 2, p, -1)
+        b = b.reshape(nf, 2, p, -1)
+        dn, df, bn, bf = dtau[:, 0], dtau[:, 1], b[:, 0], b[:, 1]
         if t_hit is not None:
             # The near side's surface at the deck (see deck_geo).
             bh = pref_s[None, :] / jnp.expm1(
                 x0_s[None, :] / jnp.maximum(t_hit, 1.0)[:, None])
-            bn = sides(bh.reshape(nl, 2, nf, 2, p, -1))[0]
+            bn = bh.reshape(nf, 2, p, -1)[:, 0]
 
         # Sums over each ray's own crossings, as small matrix products:
         # BLAS makes these faster than cumsums along a middle axis, or a
@@ -2923,7 +2940,7 @@ def _limb_kernel(lnk,
         # on CPU). Not differences of running sums: in float32 those lose
         # everything next to a huge chord tau; every term here is >= 0.
         def over(mat, x):
-            return jnp.einsum('fpq,lkfqn->lkfpn',
+            return jnp.einsum('fpq,fqm->fpm',
                               mat,
                               x,
                               precision=lax.Precision.HIGHEST)
@@ -2937,15 +2954,16 @@ def _limb_kernel(lnk,
         em = (bn * -jnp.expm1(-dn) * jnp.exp(-before_n) +
               bf * -jnp.expm1(-df) * jnp.exp(-(tau_n + before_f)))
         # Each ray's sum: ray r's crossings, then ray nt - 1 - r's.
-        ia = jnp.einsum('fp,lkfpn->lkfn', in_a, em)
-        ib = jnp.einsum('fp,lkfpn->lkfn', in_b, em)
-        # (l, limb, nf, sub) each -> (sub,).
-        total = (jnp.einsum('lkfn,lkf->n', ia.astype(jnp.float64),
+        ia = jnp.einsum('fp,fpm->fm', in_a, em).reshape(nf, nl, 2, -1)
+        ib = jnp.einsum('fp,fpm->fm', in_b, em).reshape(nf, nl, 2, -1)
+        # (nf, l, limb, sub) each -> (sub,).
+        total = (jnp.einsum('flkn,lkf->n', ia.astype(jnp.float64),
                             area2[..., 0]) +
-                 jnp.einsum('lkfn,lkf->n', ib.astype(jnp.float64),
+                 jnp.einsum('flkn,lkf->n', ib.astype(jnp.float64),
                             area2[..., 1]))
         if not return_rays:
             return total
+        ia, ib = jnp.moveaxis(ia, 0, 2), jnp.moveaxis(ib, 0, 2)
         # Unfold to (sub, l, limb, ray j): ray r, then ray nt - 1 - r
         # (written first: the middle ray of an odd nt pairs with itself,
         # and its second copy is zero).
