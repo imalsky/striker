@@ -68,6 +68,7 @@ import tqdm
 
 from striker.atmosphere import clouds as clouds_lib
 from striker.utils import constants
+from striker.rt import column_cuda
 from striker.rt import column_kernel
 from striker.rt import doppler as doppler_lib
 from striker.rt import fast_transit
@@ -1723,6 +1724,9 @@ def _pair_lookup(temperature, pressure, opacity_temperatures,
     return m, q, wt, wp, shift
 
 
+_jit_pair_lookup = jax.jit(_pair_lookup)
+
+
 def _block_kappa(start, n, br, opacity_log10_table):
     """Opacity at the table's wavelength nodes start..start+n-1.
 
@@ -1913,6 +1917,17 @@ def _kernel_fluxes(temperature, temperature_solve, pressure, dl, tab, disc):
         column_kernel.intensities(br, dl, temperature_solve, tab), *disc)
 
 
+# Calls whose columns column_cuda could not do (column_kernel did them),
+# reported at 1, 10, 100, ...
+_FALLBACKS = collections.Counter()
+
+
+def _start_columns(st, dl):
+    """column_cuda.start of a Setup's columns with path lengths dl."""
+    return column_cuda.start(_jit_pair_lookup(st.T, st.P, st.tab[0], st.tab[1]),
+                             dl, st.T_solve, st.tab, *_visible_disc(st))
+
+
 def _visible_disc(st):
     """The disc-sum arguments of _visible_flux for a Setup's columns: each
     visible column's (nlat, ncol) weights, whether it is a real column (not
@@ -2094,10 +2109,27 @@ def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
         # Fixed-size blocks: the last one ends at the table's end.
         starts = np.arange(0, nw, n)
         s0s = np.minimum(starts, nw - n)
-        if by is None and column_kernel.supported(st.T_solve, st.tab[3]):
+        thermal = None
+        if by is None and column_cuda.supported(st.T_solve, st.tab[3]):
+            try:
+                thermal = _start_columns(st, dl).result()
+            except column_cuda.Unsupported as err:
+                _FALLBACKS['column_cuda'] += 1
+                n_calls = _FALLBACKS['column_cuda']
+                log.warn_once(_logger,
+                              '%s; the columns ran on column_kernel instead '
+                              '(slower, same results to float32 rounding), '
+                              '%d calls so far',
+                              err,
+                              n_calls,
+                              key=('column_cuda.Unsupported',
+                                   log.magnitude(n_calls, 10.0)))
+        if thermal is None and by is None and column_kernel.supported(
+                st.T_solve, st.tab[3]):
             thermal = np.asarray(
                 _kernel_fluxes(st.T, st.T_solve, st.P, dl, st.tab,
                                _visible_disc(st)))
+        if thermal is not None:
             if progress is not None:
                 progress.update(nw)
             return thermal, np.zeros(nw), None, None

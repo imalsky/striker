@@ -1,0 +1,172 @@
+// Clear-sky thermal emission of the visible columns, summed over the disc (driven by column_cuda.py).
+// Kernels in launch order: column_partial, column_reduce. No floating-point atomics, so results repeat bit for bit.
+// Inputs are finite (emission() validates T and P).
+
+constexpr int kWave = 16;           // wavelengths per lane
+constexpr int kStride = kWave + 1;  // shared-memory row stride in floats, odd against bank conflicts
+constexpr int kWarp = 32;
+constexpr float kDtauMin = 1.0e-8f;  // two_stream.DTAU_MIN
+constexpr float kDtauMax = 30.0f;    // two_stream.DTAU_MAX
+constexpr float kTwoPi = 6.28318530717958648f;
+
+// expm1(y) for |y| < 1 from its Taylor series to y^11: truncation under 4e-9 relative, and cheaper than expm1f.
+__device__ __forceinline__ float expm1_series(float y) {
+  float p = 1.0f / 39916800.0f;
+  p = fmaf(p, y, 1.0f / 3628800.0f);
+  p = fmaf(p, y, 1.0f / 362880.0f);
+  p = fmaf(p, y, 1.0f / 40320.0f);
+  p = fmaf(p, y, 1.0f / 5040.0f);
+  p = fmaf(p, y, 1.0f / 720.0f);
+  p = fmaf(p, y, 1.0f / 120.0f);
+  p = fmaf(p, y, 1.0f / 24.0f);
+  p = fmaf(p, y, 1.0f / 6.0f);
+  p = fmaf(p, y, 0.5f);
+  p = fmaf(p, y, 1.0f);
+  return p * y;
+}
+
+// (1 - (1 + d) e^-d) / d for 0 <= d < 1, from its series sum_{n>=2} (-1)^n (n - 1) d^(n-1) / n! to n = 13:
+// truncation under 1e-9 relative. (Written out, it cancels for a thin layer.)
+__device__ __forceinline__ float linear_series(float d) {
+  float p = -1.0f / 518918400.0f;
+  p = fmaf(p, d, 1.0f / 43545600.0f);
+  p = fmaf(p, d, -1.0f / 3991680.0f);
+  p = fmaf(p, d, 1.0f / 403200.0f);
+  p = fmaf(p, d, -1.0f / 45360.0f);
+  p = fmaf(p, d, 1.0f / 5760.0f);
+  p = fmaf(p, d, -1.0f / 840.0f);
+  p = fmaf(p, d, 1.0f / 144.0f);
+  p = fmaf(p, d, -1.0f / 30.0f);
+  p = fmaf(p, d, 1.0f / 8.0f);
+  p = fmaf(p, d, -1.0f / 3.0f);
+  p = fmaf(p, d, 0.5f);
+  return p * d;
+}
+
+// 1 / y for normal |y| < 2^126: the hardware's approximation and one Newton step, within 1 ulp; no slow path.
+__device__ __forceinline__ float recip(float y) {
+  const float r = __fdividef(1.0f, y);
+  return fmaf(r, fmaf(-y, r, 1.0f), r);
+}
+
+// B_nu(T) = scale / expm1(x), x = x0 / T: x as the correctly rounded quotient (one Newton step on x0 * (1 / T)),
+// then from x = 1 on as scale e / (1 - e), e = exp(-x). W m^-2 Hz^-1 sr^-1.
+__device__ __forceinline__ float planck(float scale, float x0, float temp, float inv_temp) {
+  float x = x0 * inv_temp;
+  x = fmaf(fmaf(-x, temp, x0), inv_temp, x);
+  // B = scale e / (1 - e), e = exp(-x), with 1 - e as e expm1(x) below x = 1, where it would cancel.
+  const float e = expf(-x);
+  const float q = x < 1.0f ? e * expm1_series(x) : 1.0f - e;
+  return scale * e * recip(q);
+}
+
+// Per-call values of every (layer, column), laid out [layer, column].
+struct Layers {
+  const int4* corner;   // tile offsets of the table rows (m, q), (m, q + 1), (m + 1, q), (m + 1, q + 1)
+  const float4* cell;   // (w_temp, w_pres, log10 kappa shift, path length [m])
+  const float2* iface;  // [ntau + 1, column] interface (T [K], 1 / T) with T floored at 1 K
+};
+
+// partial[blockIdx.y, lam] = sum over the block's columns of weight x I_up(top), in the weights' unit times
+// W m^-2 Hz^-1 sr^-1: two_stream.thermal_pure_absorption (mu = 1) with emission._block_kappa's lookup. Each block
+// stages the used table rows for its kWave wavelengths in shared memory; each lane walks one column from the bottom
+// up. Grid (ceil(nw / kWave), ceil(ncol / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
+// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes.
+extern "C" __global__ void column_partial(const float* __restrict__ table, const int* __restrict__ list, Layers ly,
+                                          const double* __restrict__ weight, const float* __restrict__ scale_all,
+                                          const float* __restrict__ x0_all, double* __restrict__ partial, int n_used,
+                                          int ncol, int ntau, int nw, int nw_pad) {
+  extern __shared__ float smem[];
+  __shared__ float scale[kWave], x0[kWave];
+  float* tile = smem;  // [n_used, kStride] log10 kappa
+  const int tid = threadIdx.x;
+  const int lam0 = blockIdx.x * kWave;
+  for (int i = tid; i < n_used * kWave; i += blockDim.x) {
+    const int u = i / kWave, j = i % kWave;
+    tile[u * kStride + j] = table[static_cast<long long>(list[u]) * nw_pad + min(lam0 + j, nw - 1)];
+  }
+  if (tid < kWave) {
+    const int lam = min(lam0 + tid, nw - 1);
+    scale[tid] = scale_all[lam];
+    x0[tid] = x0_all[lam];
+  }
+  __syncthreads();
+  const int g = blockIdx.y * blockDim.x + tid;
+  const bool live = g < ncol;
+  const int c = live ? g : ncol - 1;
+
+  // The layer's dtau at wavelength j: the bilinear log10 kappa (P first, then T), 10^, times the path.
+  auto dtau = [&](const int4& at, const float4& cl, int j) {
+    const float c0 = tile[at.x + j] * (1.0f - cl.y) + tile[at.y + j] * cl.y;
+    const float c1 = tile[at.z + j] * (1.0f - cl.y) + tile[at.w + j] * cl.y;
+    return fminf(fmaxf(exp10f(c0 * (1.0f - cl.x) + c1 * cl.x + cl.z) * cl.w, kDtauMin), kDtauMax);
+  };
+
+  float up[kWave], b_lo[kWave];
+  // The bottom layer's seed, two_stream._bottom_seed: 2 pi (B + b1 (1 - e^-d)^2), b1 = 0 at the dtau floor.
+  {
+    const int4 at = ly.corner[(ntau - 1) * ncol + c];
+    const float4 cl = ly.cell[(ntau - 1) * ncol + c];
+    const float2 lo = ly.iface[ntau * ncol + c], hi = ly.iface[(ntau - 1) * ncol + c];
+#pragma unroll
+    for (int j = 0; j < kWave; ++j) {
+      const float d = dtau(at, cl, j);
+      b_lo[j] = planck(scale[j], x0[j], lo.x, lo.y);
+      const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
+      const float b1 = d <= kDtauMin ? 0.0f : (b_lo[j] - b_hi) / d;
+      const float absorbed = d < 1.0f ? -expm1_series(-d) : 1.0f - expf(-d);
+      up[j] = kTwoPi * (b1 * (absorbed * absorbed) + b_lo[j]);
+    }
+  }
+  // up = up e^-d + 2 pi (B_hi (1 - e^-d) + b1 (1 - (1 + d) e^-d)), b1 = (B_lo - B_hi) / d, bottom to top.
+  for (int k = ntau - 1; k >= 0; --k) {
+    const int4 at = ly.corner[k * ncol + c];
+    const float4 cl = ly.cell[k * ncol + c];
+    const float2 hi = ly.iface[k * ncol + c];
+#pragma unroll
+    for (int j = 0; j < kWave; ++j) {
+      const float d = dtau(at, cl, j);
+      const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
+      // e^-d, 1 - e^-d and (1 - (1 + d) e^-d) / d; the last two from their series below d = 1, where they
+      // would cancel.
+      float e, absorbed, linear_d;
+      if (d < 1.0f) {
+        absorbed = -expm1_series(-d);
+        e = 1.0f - absorbed;
+        linear_d = linear_series(d);
+      } else {
+        e = expf(-d);
+        absorbed = 1.0f - e;
+        linear_d = (absorbed - d * e) * recip(d);
+      }
+      up[j] = up[j] * e + (kTwoPi * b_hi * absorbed + kTwoPi * (b_lo[j] - b_hi) * linear_d);
+      b_lo[j] = b_hi;
+    }
+  }
+  // Fixed-order sums over the block's columns: across a warp by shuffles, then across warps.
+  __syncthreads();
+  double* warp_sum = reinterpret_cast<double*>(smem);  // [warps, kWave], reusing the tile
+  const double w = live ? weight[g] : 0.0;
+#pragma unroll
+  for (int j = 0; j < kWave; ++j) {
+    double v = static_cast<double>(fabsf(up[j] * 0.5f) / 3.14159265358979324f) * w;
+    for (int o = kWarp / 2; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    if (tid % kWarp == 0) warp_sum[(tid / kWarp) * kWave + j] = v;
+  }
+  __syncthreads();
+  if (tid < kWave && lam0 + tid < nw) {
+    double sum = 0.0;
+    for (int wp = 0; wp < static_cast<int>(blockDim.x / kWarp); ++wp) sum += warp_sum[wp * kWave + tid];
+    partial[static_cast<long long>(blockIdx.y) * nw + lam0 + tid] = sum;
+  }
+}
+
+// total[lam] = sum over b of partial[b, lam], in order. Grid: ceil(nw / blockDim.x) blocks.
+extern "C" __global__ void column_reduce(const double* __restrict__ partial, double* __restrict__ total, int n_blocks,
+                                         int nw) {
+  const int lam = blockIdx.x * blockDim.x + threadIdx.x;
+  if (lam >= nw) return;
+  double sum = 0.0;
+  for (int b = 0; b < n_blocks; ++b) sum += partial[static_cast<long long>(b) * nw + lam];
+  total[lam] = sum;
+}
