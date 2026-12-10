@@ -1247,6 +1247,7 @@ def setup(atmosphere,
           delta_eddington=True,
           full_solve=False,
           tab=None,
+          table_key=None,
           stellar_angle='local',
           emitting_radius='limb',
           slant_sampling=True,
@@ -1256,7 +1257,9 @@ def setup(atmosphere,
 
     The arguments are emission()'s; see there. tab: the device copy of the
     opacity table from an earlier Setup for the same opacity and dtype
-    (its .tab), to share it instead of making another copy. return_columns:
+    (its .tab), to share it instead of making another copy. table_key:
+    with tab, _table_fingerprint(opacity), so the table is not compared
+    again (EmissionModel's snapshot). return_columns:
     also compute every limb ray's intensity (Setup.limb_rays).
 
     Returns:
@@ -1335,7 +1338,6 @@ def setup(atmosphere,
     grid = _grid_geometry(z, lat, lon, P, r_planet, phase, slant_sampling,
                           dtype)
     weight, solid, vis, nvis = grid.weight, grid.solid, grid.vis, grid.nvis
-    table_key = None
     if tab is None:
         table_key = _table_fingerprint(opacity)
         tab = _device_table(opacity, dtype, table_key)
@@ -2392,47 +2394,137 @@ def emission(atmosphere,
             not finite. Suspicious but possible values (likely unit
             mistakes) are logged as warnings instead. Also as setup().
     """
+    return _emission(
+        atmosphere, opacity, r_star, t_star,
+        dict(phase=phase,
+             r_planet=r_planet,
+             orbital_distance=orbital_distance,
+             doppler=doppler,
+             rotation_period_days=rotation_period_days,
+             wind=wind,
+             rotation=rotation,
+             incident_frac=incident_frac,
+             batch=batch,
+             wavelength_batch=wavelength_batch,
+             max_memory_gb=max_memory_gb,
+             dtype=dtype,
+             full_solve=full_solve,
+             clouds=clouds,
+             asymmetry_weighting=asymmetry_weighting,
+             delta_eddington=delta_eddington,
+             verbose=verbose,
+             stellar_angle=stellar_angle,
+             emitting_radius=emitting_radius,
+             slant_sampling=slant_sampling,
+             return_columns=return_columns))
+
+
+def _emission(atmosphere, opacity, r_star, t_star, kw, tab=None,
+              table_key=None):
+    """emission() with all of its keywords in kw; tab and table_key as
+    setup()'s."""
     t0 = time.time()
-    _check_positive_int('batch', batch)
+    _check_positive_int('batch', kw['batch'])
     st = setup(atmosphere,
                opacity,
                r_star,
                t_star,
-               phase,
-               r_planet=r_planet,
-               orbital_distance=orbital_distance,
-               doppler=doppler,
-               rotation_period_days=rotation_period_days,
-               wind=wind,
-               rotation=rotation,
-               incident_frac=incident_frac,
-               wavelength_batch=wavelength_batch,
-               max_memory_gb=max_memory_gb,
-               dtype=dtype,
-               clouds=clouds,
-               asymmetry_weighting=asymmetry_weighting,
-               delta_eddington=delta_eddington,
-               full_solve=full_solve,
-               stellar_angle=stellar_angle,
-               emitting_radius=emitting_radius,
-               slant_sampling=slant_sampling,
-               return_columns=return_columns,
-               verbose=verbose)
+               tab=tab,
+               table_key=table_key,
+               **{k: v for k, v in kw.items() if k != 'batch'})
     columns = None
-    if return_columns:
+    if kw['return_columns']:
         columns = st.limb_rays if st.limb_rays is not None else False
     return _spectrum(st,
                      opacity,
-                     batch,
-                     verbose,
+                     kw['batch'],
+                     kw['verbose'],
                      t0,
                      columns=columns,
-                     doppler=doppler,
-                     wind=wind,
-                     rotation=rotation,
-                     emitting_radius=emitting_radius,
-                     stellar_angle=stellar_angle,
-                     orbital_distance=orbital_distance)
+                     **{
+                         k: kw[k] for k in ('doppler', 'wind', 'rotation',
+                                            'emitting_radius', 'stellar_angle',
+                                            'orbital_distance')
+                     })
+
+
+class EmissionModel:
+    """emission() on a fixed grid, table and keywords, called with a new
+    temperature field each time.
+
+    For retrievals and sweeps that change only the temperature::
+
+        model = spectra.EmissionModel(atm, opac, r_star=R_STAR,
+                                      t_star=T_STAR)
+        spec = model(T)  # an EmissionSpectrum, as spectra.emission returns
+
+    The atmosphere (all but its temperature), the opacity table and the
+    keywords are copied when the model is built, so later changes to the
+    objects passed in do not reach it. A call returns exactly what
+    emission() returns for those copies with the temperature replaced
+    (dataclasses.replace), and runs the same checks of the temperature.
+    It skips only the comparison of the table with emission()'s cached
+    copy, which the snapshot makes unnecessary (~15 ms per call for the
+    31,783-wavelength production table).
+
+    Args:
+        atmosphere: The gcm.Atmosphere that fixes the grid, pressures,
+            winds, clouds and meta.
+        opacity: An opacity.OpacityTable.
+        r_star: Stellar radius [m].
+        t_star: Stellar effective temperature [K].
+        **options: emission()'s other keywords, the same for every call.
+
+    Raises:
+        TypeError: For a keyword emission() does not take.
+        ValueError: If dtype is not float32 or float64.
+    """
+
+    def __init__(self, atmosphere, opacity, r_star, t_star, **options):
+        _check_keywords('EmissionModel', options)
+        bound = inspect.signature(emission).bind(atmosphere, opacity, r_star,
+                                                 t_star, **options)
+        bound.apply_defaults()
+        kw = {
+            k: v
+            for k, v in bound.arguments.items()
+            if k not in ('atmosphere', 'opacity', 'r_star', 't_star')
+        }
+        self._kw = copy.deepcopy(kw)
+        self._atmosphere = copy.deepcopy(atmosphere)
+        self._opacity = copy.deepcopy(opacity)
+        self._r_star, self._t_star = r_star, t_star
+        self._table_key = _table_fingerprint(self._opacity)
+        self._tab = _device_table(self._opacity, _check_dtype(kw['dtype']),
+                                  self._table_key)
+        self.grid_shape = np.shape(self._atmosphere.temperature)
+
+    def __call__(self, temperature):
+        """The spectrum at this temperature field.
+
+        Args:
+            temperature: (nlat, nlon, nz) temperature [K] on the model's
+                grid.
+
+        Returns:
+            An EmissionSpectrum.
+
+        Raises:
+            ValueError: If temperature is not on the model's grid, and as
+                emission().
+        """
+        T = np.array(temperature, dtype=float)
+        if T.shape != self.grid_shape:
+            raise ValueError(f'temperature has shape {T.shape}; the model\'s '
+                             f'grid is {self.grid_shape}')
+        atm = dataclasses.replace(self._atmosphere, temperature=T)
+        return _emission(atm,
+                         self._opacity,
+                         self._r_star,
+                         self._t_star,
+                         self._kw,
+                         tab=self._tab,
+                         table_key=self._table_key)
 
 
 def _equivalent_radius(thermal, st, wl):

@@ -14,7 +14,7 @@ Contents:
 
   transmission, TransmissionModel, transmission_contribution
       from rt/transmission.py
-  emission, phase_curve, emission_contribution
+  emission, EmissionModel, phase_curve, emission_contribution
       from rt/emission.py
   load
       any saved result (results.py)
@@ -32,6 +32,7 @@ TransmissionModel = transmission_lib.TransmissionModel
 LimbMap = transmission_lib.LimbMap
 transmission_contribution = transmission_lib.transmission_contribution
 emission = emission_lib.emission
+EmissionModel = emission_lib.EmissionModel
 phase_curve = emission_lib.phase_curve
 emission_contribution = emission_lib.emission_contribution
 load = results.load
@@ -43,7 +44,7 @@ Contribution = results.Contribution
 
 __all__ = [
     'transmission', 'TransmissionModel', 'LimbMap', 'transmission_contribution',
-    'emission', 'phase_curve', 'emission_contribution', 'load',
+    'emission', 'EmissionModel', 'phase_curve', 'emission_contribution', 'load',
     'convolve_to_resolution', 'Spectrum', 'EmissionSpectrum', 'PhaseCurve',
     'Contribution'
 ]
