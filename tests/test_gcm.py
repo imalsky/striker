@@ -2,6 +2,8 @@
 import logging
 import os
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -228,3 +230,34 @@ def test_read_tp_table_unit_checks(tmp_path):
     (tmp_path / 'e.csv').write_text('# nothing\n', encoding='utf-8')
     with pytest.raises(ValueError, match='no data'):
         gcm.read_tp_table(tmp_path / 'e.csv', r_planet=7e7, gravity=10.)
+
+
+# ------------------------------------------- hydrostatics on JAX arrays
+def test_hydrostatic_cores_agree_on_jax_and_numpy_input():
+    """Checks hydrostatic_columns and columns_on_levels give the same numbers
+    on JAX arrays (eager and under jit) as on NumPy arrays, and that an
+    unbound column raises unless inv_radius_floor caps it."""
+    mass, r_ref, gas = 1.7e27, 8.6e7, 3500.0
+    p = np.logspace(-6, 1, 30) * 1e5
+    t = 1200.0 + 300.0 * np.linspace(0.0, 1.0, 30) * np.ones((2, 3, 30))
+    z, _ = gcm.hydrostatic_columns(t, p, gas, mass=mass, r_ref=r_ref)
+    zq = np.linspace(float(z.max()) * 1.2, 0.0, 17)
+    args = (np.log(np.broadcast_to(p, t.shape)), zq, t, 20.0 * t)
+    kw = dict(gas_constant=gas, mass=mass, r_ref=r_ref)
+    want = gcm.columns_on_levels(z, *args, **kw)
+    z_jax, _ = gcm.hydrostatic_columns(jnp.asarray(t), jnp.asarray(p), gas,
+                                       mass=mass, r_ref=r_ref)
+    np.testing.assert_allclose(np.asarray(z_jax), z, rtol=1e-12)
+    got = gcm.columns_on_levels(jnp.asarray(z), *map(jnp.asarray, args), **kw)
+    traced = jax.jit(lambda m, *a: gcm.columns_on_levels(
+        *a, gas_constant=gas, mass=m, r_ref=r_ref))(mass, jnp.asarray(z),
+                                                    *map(jnp.asarray, args))
+    for a, b, c in zip(want, got, traced):
+        np.testing.assert_allclose(np.asarray(b), a, rtol=1e-12)
+        np.testing.assert_allclose(np.asarray(c), a, rtol=1e-12)
+    hot = np.full(t.shape, 1e9)
+    with pytest.raises(ValueError, match='not bound'):
+        gcm.hydrostatic_columns(hot, p, gas, mass=mass, r_ref=r_ref)
+    capped, _ = gcm.hydrostatic_columns(hot, p, gas, mass=mass, r_ref=r_ref,
+                                        inv_radius_floor=0.05 / r_ref)
+    assert float(capped.max()) <= 19.0 * r_ref * (1 + 1e-9)

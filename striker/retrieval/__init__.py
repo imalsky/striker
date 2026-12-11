@@ -15,12 +15,12 @@ from striker.retrieval.results import (Diagnostics, EmissionResult,
                                        TransmissionResult, depth_ppm)
 from striker.retrieval.state import (AtmosphereState, floor_columns,
                                      from_atmosphere, level_altitudes,
-                                     on_altitude_levels)
+                                     native_altitudes, on_altitude_levels)
 from striker.retrieval.transmission import DOPPLER_MODES, Transmission3D
 
 __all__ = [
     'AtmosphereState', 'CloudState', 'Diagnostics', 'DOPPLER_MODES',
     'Emission3D', 'EmissionResult', 'RMClouds', 'Transmission3D',
     'TransmissionResult', 'depth_ppm', 'floor_columns', 'from_atmosphere',
-    'level_altitudes', 'on_altitude_levels'
+    'level_altitudes', 'native_altitudes', 'on_altitude_levels'
 ]

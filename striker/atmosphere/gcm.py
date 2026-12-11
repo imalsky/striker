@@ -29,6 +29,8 @@ import dataclasses
 import os
 import re
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 from striker.atmosphere import clouds as clouds_lib
@@ -1202,34 +1204,84 @@ def regrid_uniform_altitude(z_nat,
             'levels, or use a shallower bottom pressure (and a reference '
             'pressure no shallower than it).')
     zq = np.linspace(z_top, z_bot, n_levels)  # descending
+    p, t, u, v = columns_on_levels(z_nat,
+                                   lnP,
+                                   zq,
+                                   T_nat,
+                                   u_nat,
+                                   v_nat,
+                                   gas_constant=gas_constant,
+                                   gravity=gravity,
+                                   mass=mass,
+                                   r_ref=r_ref)
+    return (zq - z_bot, p, t, u, v), z_bot
 
+
+def columns_on_levels(z_nat,
+                      ln_p,
+                      zq,
+                      temperature,
+                      *others,
+                      gas_constant,
+                      gravity=None,
+                      mass=None,
+                      r_ref=None):
+    """Puts columns on common altitude levels: pressure, T and other fields.
+
+    T and the other fields are linear in altitude, and held at a column's
+    top values above it. ln P is linear in altitude with constant gravity, or
+    in 1 / r with mass (g = GM / r^2, exact for an isothermal layer), and
+    continues isothermally above the column's top (at its top T), floored
+    at log(1e-300) so that very cold columns don't underflow to P = 0.
+
+    NumPy in, NumPy out; with a JAX array among the arguments the same
+    arithmetic runs in JAX and can be traced.
+
+    Args:
+        z_nat: (..., n) native altitudes [m], top level first.
+        ln_p: (..., n) ln of the native pressures [Pa].
+        zq: (nq,) altitudes [m], in the frame of z_nat, in any order.
+        temperature: (..., n) temperature [K].
+        *others: (..., n) further fields linear in altitude (winds).
+        gas_constant: Specific gas constant [J/kg/K], a scalar or an array
+            broadcastable to temperature[..., :1] (the top level).
+        gravity: Constant gravity [m/s^2]; used if mass is None.
+        mass: Planet mass [kg], for g = GM / r^2 (needs r_ref); takes
+            precedence over gravity.
+        r_ref: Radius [m] of the frame's z = 0.
+
+    Returns:
+        (P, temperature, *others): P [Pa] and the fields, each (..., nq).
+    """
+    xp = jnp if any(
+        isinstance(a, jax.Array)
+        for a in (z_nat, ln_p, zq, temperature) + others) else np
     # Linear in altitude (columns flipped to ascending z); np.interp's
     # holding the top value above a column's top is right for T, u, v.
-    # pylint: disable-next=unbalanced-tuple-unpacking
-    t, u, v = interp.interp_columns(z_nat[..., ::-1], zq, T_nat[..., ::-1],
-                                    u_nat[..., ::-1], v_nat[..., ::-1])
+    fields = interp.interp_columns(z_nat[..., ::-1], zq,
+                                   temperature[..., ::-1],
+                                   *(f[..., ::-1] for f in others))
     # ln P continues isothermally above each column's top.
     z_top_col = z_nat[..., :1]
     if mass is None:
         # ln P linear in altitude.
-        lp = interp.interp_columns(z_nat[..., ::-1], zq, lnP[..., ::-1])[0]
-        lp_up = lnP[..., :1] - (zq - z_top_col) * gravity / (gas_constant *
-                                                             T_nat[..., :1])
+        lp = interp.interp_columns(z_nat[..., ::-1], zq, ln_p[..., ::-1])[0]
+        lp_up = ln_p[..., :1] - (zq - z_top_col) * gravity / (
+            gas_constant * temperature[..., :1])
     else:
         # ln P linear in 1 / r (exact for an isothermal layer in GM / r^2);
         # -1 / r ascends with z, as interp_columns needs.
         gm = constants.G * mass
         x_nat = -1.0 / (r_ref + z_nat[..., ::-1])
         lp = interp.interp_columns(x_nat, -1.0 / (r_ref + zq),
-                                   lnP[..., ::-1])[0]
-        lp_up = lnP[..., :1] - gm / (gas_constant * T_nat[..., :1]) * (
+                                   ln_p[..., ::-1])[0]
+        lp_up = ln_p[..., :1] - gm / (gas_constant * temperature[..., :1]) * (
             1.0 / (r_ref + z_top_col) - 1.0 / (r_ref + zq))
     # The floor falls very slightly with height, so that floored levels
     # still have P increasing with depth.
     floor = np.log(constants.TINY) - 1e-6 * np.arange(zq.size)[::-1]
-    lp = np.maximum(np.where(zq > z_top_col, lp_up, lp), floor)
-    out = [np.exp(lp), t, u, v]
-    return (zq - z_bot, *out), z_bot
+    lp = xp.maximum(xp.where(zq > z_top_col, lp_up, lp), floor)
+    return (xp.exp(lp), *fields)
 
 
 def _name_columns(mask, lnP, lat=None, lon=None, limit=5):
@@ -1883,46 +1935,56 @@ def _molef_with_tables(molef, cdir, run_dir, clouds):
     return out
 
 
-def _hydrostatic_columns(T,
-                         P,
-                         gas_constant,
-                         *,
-                         gravity=None,
-                         mass=None,
-                         r_ref=None,
-                         p_ref=None):
+def hydrostatic_columns(T,
+                        P,
+                        gas_constant,
+                        *,
+                        gravity=None,
+                        mass=None,
+                        r_ref=None,
+                        p_ref=None,
+                        inv_radius_floor=None):
     """Integrates each column's altitudes from its temperatures and pressures.
 
     Each layer is isothermal at the mean of its two levels' T:
     dz = (R T / g) d ln P, with g either constant or GM / r^2 (integrated
-    exactly, in 1/r). read_tp_table and rebuild_hydrostatic share this.
+    exactly, in 1/r). read_tp_table and rebuild_hydrostatic share this, and
+    retrieval.state does too.
+
+    NumPy in, NumPy out; with a JAX array among T and P the same arithmetic
+    runs in JAX and can be traced (then pass inv_radius_floor).
 
     Args:
-        T: (nlat, nlon, nlev) temperature [K], top level first.
-        P: (nlat, nlon, nlev) pressure [Pa], ascending along the last axis.
-        gas_constant: Specific gas constant [J/kg/K].
+        T: (..., nlev) temperature [K], top level first.
+        P: (..., nlev) or (nlev,) pressure [Pa], ascending along the last
+            axis (p_ref needs the full shape).
+        gas_constant: Specific gas constant [J/kg/K]: a scalar, or an array
+            broadcastable to the layers (..., nlev - 1).
         gravity: Constant gravity [m/s^2]; give this or mass.
         mass: Planet mass [kg], for g = GM / r^2 (needs r_ref).
         r_ref: Radius [m] at z = 0 (for mass).
         p_ref: Pressure [Pa] of z = 0 in every column; None puts z = 0 at
             each column's deepest level.
+        inv_radius_floor: For mass: if given [1/m], an unbound column's 1/r
+            is held at this value instead of raising an error, which a
+            traced call needs (the radius is capped at 1 / inv_radius_floor).
 
     Returns:
-        (z, g_top): (nlat, nlon, nlev) altitudes [m] relative to z = 0, and
+        (z, g_top): (..., nlev) altitudes [m] relative to z = 0, and
         the gravity [m/s^2] at the highest column's top (for the isothermal
         extension above the columns).
 
     Raises:
-        ValueError: If the atmosphere is not bound (1/r <= 0) for mass.
+        ValueError: If the atmosphere is not bound (1/r <= 0) for mass and
+            inv_radius_floor is None.
     """
+    xp = jnp if isinstance(T, jax.Array) or isinstance(P, jax.Array) else np
     Tl = 0.5 * (T[..., 1:] + T[..., :-1])
-    dlnp = np.log(P[..., 1:] / P[..., :-1])  # > 0 (level k+1 deeper than k)
-    lnP = np.log(P)
+    dlnp = xp.log(P[..., 1:] / P[..., :-1])  # > 0 (level k+1 deeper than k)
+    lnP = xp.log(P)
     lnp_ref = None if p_ref is None else np.log(p_ref)
     if gravity is not None:
-        z = np.zeros(np.shape(T))
-        z[..., :-1] = np.cumsum((gas_constant * Tl * dlnp / gravity)[..., ::-1],
-                                axis=-1)[..., ::-1]
+        z = _sum_up_from_bottom(gas_constant * Tl * dlnp / gravity, xp)
         if lnp_ref is not None:
             z = z - interp.interp_columns(lnP, [lnp_ref], z)[0]
         return z, float(gravity)
@@ -1931,18 +1993,29 @@ def _hydrostatic_columns(T,
     # by first integrating from the deepest level with an arbitrary radius,
     # then rescaling once (1/r is exact in differences, so shift 1/r rather
     # than r).
-    inv = np.zeros(np.shape(T))
-    inv[..., :-1] = -np.cumsum(
-        (gas_constant * Tl * dlnp /
-         (constants.G * mass))[..., ::-1], axis=-1)[..., ::-1]
+    inv = _sum_up_from_bottom(-(gas_constant * Tl * dlnp /
+                                (constants.G * mass)), xp)
     if lnp_ref is not None:
         inv = inv - interp.interp_columns(lnP, [lnp_ref], inv)[0]
     inv = inv + 1.0 / r_ref
-    if np.any(inv <= 0):
+    if inv_radius_floor is not None:
+        inv = xp.maximum(inv, inv_radius_floor)
+    elif np.any(inv <= 0):
         raise ValueError('the atmosphere is not bound (1/r <= 0): too hot or '
                          'too light for this mass (mass is in kg)')
     z = 1.0 / inv - r_ref
-    return z, float(constants.G * mass / (r_ref + z[..., 0].max())**2)
+    return z, constants.G * mass / (r_ref + z[..., 0].max())**2
+
+
+def _sum_up_from_bottom(layers, xp):
+    """Sums (..., n - 1) layer values from the deepest level up.
+
+    Returns:
+        (..., n): the running sum at each level, 0 at the last (deepest)
+        one.
+    """
+    total = xp.cumsum(layers[..., ::-1], axis=-1)[..., ::-1]
+    return xp.concatenate([total, xp.zeros(total.shape[:-1] + (1,))], axis=-1)
 
 
 # The coldest temperature rebuild_hydrostatic accepts [K].
@@ -1953,7 +2026,7 @@ def _anchored_columns(T, P, gas_constant, *, p_ref, r_ref, gravity=None,
                       mass=None):
     """Altitudes of each column, z = 0 where P = p_ref (radius r_ref).
 
-    Like _hydrostatic_columns (each layer isothermal at the mean of its two
+    Like hydrostatic_columns (each layer isothermal at the mean of its two
     levels' T; constant g, or g = GM / r^2 integrated exactly in 1/r), but
     p_ref may differ between columns, and P may repeat (a zero-thickness
     layer). Every column must reach p_ref.
@@ -2772,13 +2845,13 @@ def read_tp_table(source,
                 f'{P[..., -1].min() / PA_PER_BAR:.4g} bar), or extend the '
                 'table.')
     # Each column's altitudes, z = 0 at p_ref (radius r_planet).
-    z_nat, g_top = _hydrostatic_columns(T,
-                                        P,
-                                        gas_constant,
-                                        gravity=gravity,
-                                        mass=mass,
-                                        r_ref=r_planet,
-                                        p_ref=p_ref)
+    z_nat, g_top = hydrostatic_columns(T,
+                                       P,
+                                       gas_constant,
+                                       gravity=gravity,
+                                       mass=mass,
+                                       r_ref=r_planet,
+                                       p_ref=p_ref)
     (zq, Pq, Tq, uq, vq), z_bot = regrid_uniform_altitude(
         z_nat,
         P,

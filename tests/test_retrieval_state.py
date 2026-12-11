@@ -16,19 +16,57 @@ PA_PER_BAR = float(constants.PA_PER_BAR)
 def test_hydrostatic_levels_match_the_isothermal_closed_form():
     """Checks an isothermal column against P(r) = P0 exp(-(1/r0 - 1/r) mu
     m_u G M / (k T)), on the levels and above the native top (where the
-    columns are extrapolated isothermally)."""
+    columns are extrapolated isothermally). The interpolation is linear in
+    1 / r, so it is exact: to rounding, not to an interpolation error."""
     t_iso, mu = 1500.0, 2.3
     p_nat = np.logspace(1, -6, 400) * PA_PER_BAR
     t_nat = jnp.full((2, 3, p_nat.size), t_iso)
-    _, _, z = state_lib.on_altitude_levels(t_nat, p_nat, jnp.zeros(2), R_P,
-                                           MASS, mu)
+    z = state_lib.native_altitudes(t_nat, p_nat, R_P, MASS, mu)
     alt = 1.3 * float(z[0, 0, -1]) * np.linspace(1.0, 0.0, 30)
-    t, p, _ = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS, mu)
+    t, p, z_again = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS,
+                                                 mu)
+    np.testing.assert_array_equal(np.asarray(z_again), np.asarray(z))
     scale = (mu * float(constants.AMU) * float(constants.G) * MASS /
              (float(constants.K_B) * t_iso))
     want = p_nat[0] * np.exp(-(1.0 / R_P - 1.0 / (R_P + alt)) * scale)
-    np.testing.assert_allclose(np.asarray(p[1, 2]), want, rtol=2e-4)
+    np.testing.assert_allclose(np.asarray(p[1, 2]), want, rtol=1e-11)
     np.testing.assert_allclose(np.asarray(t), t_iso, rtol=1e-12)
+
+
+def test_on_altitude_levels_keeps_the_input_precision():
+    """Checks float32 temperature and pressure come back float32 and the
+    altitudes float64, within float32 rounding of the float64 result, and
+    that a non-floating input is refused."""
+    p_nat = np.logspace(1, -6, 60) * PA_PER_BAR
+    t_nat = 1200.0 + 300.0 * np.linspace(0.0, 1.0, 60) * np.ones((2, 3, 60))
+    z = state_lib.native_altitudes(t_nat, p_nat, R_P, MASS, 2.3)
+    alt = 1.1 * float(z.max()) * np.linspace(1.0, 0.0, 20)
+    t64, p64, z64 = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS,
+                                                 2.3)
+    t32, p32, z32 = state_lib.on_altitude_levels(
+        t_nat.astype(np.float32), p_nat.astype(np.float32), alt, R_P, MASS,
+        2.3)
+    assert (t32.dtype, p32.dtype) == (np.float32, np.float32)
+    assert z32.dtype == z64.dtype == np.float64
+    np.testing.assert_allclose(np.asarray(t32), np.asarray(t64), rtol=1e-6)
+    np.testing.assert_allclose(np.asarray(p32), np.asarray(p64), rtol=3e-5)
+    with pytest.raises(ValueError, match='floating'):
+        state_lib.on_altitude_levels(np.full((60,), 1000, np.int32),
+                                     np.arange(60, 0, -1) * 1000, alt, R_P,
+                                     MASS, 2.3)
+
+
+def test_on_altitude_levels_traces():
+    """Checks jit gives the eager numbers (to rounding), as a retrieval
+    needs."""
+    p_nat = np.logspace(1, -6, 60) * PA_PER_BAR
+    t_nat = 1200.0 + 300.0 * np.linspace(0.0, 1.0, 60) * np.ones((2, 3, 60))
+    alt = 2e6 * np.linspace(1.0, 0.0, 20)
+    want = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS, 2.3)
+    got = jax.jit(lambda t, m: state_lib.on_altitude_levels(
+        t, p_nat, alt, R_P, m, 2.3))(jnp.asarray(t_nat), MASS)
+    for a, b in zip(got, want):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-12)
 
 
 def test_levels_cap_and_floor_count():
@@ -46,8 +84,7 @@ def test_levels_cap_and_floor_count():
     p_nat = np.logspace(1, -6, 50) * PA_PER_BAR
     t_nat = jnp.stack([jnp.full(p_nat.size, 1000.0),
                        jnp.full(p_nat.size, 1e9)])
-    _, _, z = state_lib.on_altitude_levels(t_nat, p_nat, jnp.zeros(2), R_P,
-                                           MASS, 2.3)
+    z = state_lib.native_altitudes(t_nat, p_nat, R_P, MASS, 2.3)
     assert int(state_lib.floor_columns(z, R_P)) == 1
 
 

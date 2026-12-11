@@ -11,11 +11,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from striker.atmosphere import gcm
 from striker.utils import constants
 
 __all__ = [
-    'AtmosphereState', 'from_atmosphere', 'on_altitude_levels',
-    'level_altitudes', 'floor_columns'
+    'AtmosphereState', 'from_atmosphere', 'native_altitudes',
+    'on_altitude_levels', 'level_altitudes', 'floor_columns'
 ]
 
 # A column whose hydrostatic radius would pass 20 r_planet (1 / r <= 0.05 /
@@ -108,14 +109,76 @@ def from_atmosphere(atm, r_planet):
         atm.temperature, atm.pressure, atm.vel_ew, atm.vel_ns, z, r_planet)))
 
 
+def _top_first(temperature, pressure_pa, mu_amu):
+    """Checks native columns and orders them top first, in float64.
+
+    Returns:
+      (T (..., nP), P (nP,), mu (..., nP)), top level first.
+
+    Raises:
+      ValueError: If pressure_pa is not 1-D with temperature's last length.
+    """
+    temperature = jnp.asarray(temperature, jnp.float64)
+    pressure_pa = jnp.asarray(pressure_pa, jnp.float64)
+    if pressure_pa.ndim != 1 or pressure_pa.shape[-1] != temperature.shape[-1]:
+        raise ValueError(
+            f'pressure_pa must be (nP,) matching the last axis of '
+            f'temperature; got {pressure_pa.shape} and {temperature.shape}')
+    mu = jnp.broadcast_to(jnp.asarray(mu_amu, jnp.float64), temperature.shape)
+    return temperature[..., ::-1], pressure_pa[::-1], mu[..., ::-1]
+
+
+def _altitudes_top_first(temperature, pressure_pa, mu, r_planet, mass_kg):
+    """Hydrostatic altitudes of top-first columns [m], decreasing along the
+    last axis, with the radius capped as floor_columns counts."""
+    mu_layer = 0.5 * (mu[..., 1:] + mu[..., :-1])
+    z, _ = gcm.hydrostatic_columns(
+        temperature,
+        pressure_pa,
+        float(constants.K_B) / (mu_layer * float(constants.AMU)),
+        mass=mass_kg,
+        r_ref=r_planet,
+        inv_radius_floor=_INV_R_FLOOR / r_planet)
+    return z
+
+
+def native_altitudes(temperature, pressure_pa, r_planet, mass_kg, mu_amu):
+    """Computes the altitudes of the native levels by hydrostatic balance.
+
+    Per column, gravity G M / r^2 and the layer means of T and mu give 1 /
+    r_i+1 = 1 / r_i - k T ln(P_i / P_i+1) / (mu m_u G M), from r_planet at
+    the deepest level (:func:`striker.atmosphere.gcm.hydrostatic_columns`).
+    The radius is capped at 20 r_planet; floor_columns counts the columns
+    that reach the cap.
+
+    Args:
+      temperature: (..., nP) temperatures [K] on the native levels.
+      pressure_pa: (nP,) native pressures [Pa], deepest first;
+        pressure_pa[0] is at radius r_planet.
+      r_planet: Radius of pressure_pa[0] [m].
+      mass_kg: Planet mass [kg].
+      mu_amu: Mean molecular weight [amu], a scalar or (..., nP) per level.
+
+    Returns:
+      (..., nP) altitudes [m] in float64, increasing along the last axis.
+
+    Raises:
+      ValueError: If pressure_pa is not 1-D with temperature's last length,
+        or mu_amu does not broadcast to temperature.
+    """
+    t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
+    return _altitudes_top_first(t, p, mu, r_planet, mass_kg)[..., ::-1]
+
+
 def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass_kg,
                        mu_amu):
     """Puts columns on common altitude levels by hydrostatic balance.
 
-    Per column, gravity G M / r^2 and the layer means of T and mu between
-    native levels give 1 / r_i+1 = 1 / r_i - k T ln(P_i / P_i+1) / (mu m_u
-    G M). (T, ln P) are then interpolated onto the levels, isothermal (at
-    the top level's T and mu) above each column's own top.
+    The native levels' altitudes are native_altitudes'. T and ln P are
+    interpolated onto the levels (T linear in altitude, ln P linear in 1 / r,
+    which is exact for an isothermal layer), and above each column's own top
+    the column is isothermal at its top T and mu
+    (:func:`striker.atmosphere.gcm.columns_on_levels`).
 
     Args:
       temperature: (..., nP) temperatures [K] on the native levels.
@@ -127,53 +190,31 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass_kg,
       mu_amu: Mean molecular weight [amu], a scalar or (..., nP) per level.
 
     Returns:
-      (T (..., nlev) [K], P (..., nlev) [Pa], z (..., nP) [m]): the
-      columns on the levels, and the native levels' altitudes (increasing).
+      (T (..., nlev) [K], P (..., nlev) [Pa], z (..., nP) [m]): the columns
+      on the levels, in the precision of temperature and pressure_pa, and the
+      native levels' altitudes in float64 (increasing; native_altitudes).
 
     Raises:
-      ValueError: If pressure_pa is not 1-D with temperature's last length,
-        or mu_amu does not broadcast to temperature.
+      ValueError: If temperature or pressure_pa is not floating point, or
+        pressure_pa is not 1-D with temperature's last length, or mu_amu
+        does not broadcast to temperature.
     """
-    k_b, amu, g = (float(constants.K_B), float(constants.AMU),
-                   float(constants.G))
-    temperature = jnp.asarray(temperature)
-    pressure_pa = jnp.asarray(pressure_pa)
-    if pressure_pa.ndim != 1 or pressure_pa.shape[-1] != temperature.shape[-1]:
-        raise ValueError(
-            f'pressure_pa must be (nP,) matching the last axis of '
-            f'temperature; got {pressure_pa.shape} and {temperature.shape}')
-    ln_p = jnp.log(pressure_pa)
-    mu = jnp.broadcast_to(jnp.asarray(mu_amu, temperature.dtype),
-                          temperature.shape)
-    t_mid = 0.5 * (temperature[..., 1:] + temperature[..., :-1])
-    mu_mid = 0.5 * (mu[..., 1:] + mu[..., :-1])
-    c = k_b * t_mid * (ln_p[:-1] - ln_p[1:]) / (mu_mid * amu * g * mass_kg)
-    inv_r = 1.0 / r_planet - jnp.concatenate(
-        [jnp.zeros(t_mid.shape[:-1] + (1,)),
-         jnp.cumsum(c, axis=-1)], axis=-1)
-    inv_r = jnp.maximum(inv_r, _INV_R_FLOOR / r_planet)
-    z = 1.0 / inv_r - r_planet  # (..., nP), increasing
-    z_levels = jnp.asarray(altitude)
-
-    def column(z_c, t_c, mu_c):
-        lp = jnp.interp(z_levels, z_c, ln_p)
-        t = jnp.interp(z_levels, z_c, t_c)
-        r_top = r_planet + z_c[-1]
-        # Above the top: isothermal at T_top, ln P drops by (1 / r_top - 1 /
-        # r) mu m_u G M / (k T).
-        above = z_levels > z_c[-1]
-        drop = (1.0 / r_top - 1.0 / (r_planet + z_levels)) * mu_c[-1]
-        lp_up = ln_p[-1] - drop * amu * g * mass_kg / (k_b * t_c[-1])
-        return (jnp.where(above, t_c[-1], t),
-                jnp.exp(jnp.where(above, lp_up, lp)))
-
-    shape = temperature.shape[:-1]
-    n = temperature.shape[-1]
-    t_out, p_out = jax.vmap(column)(z.reshape(-1, n),
-                                    temperature.reshape(-1, n),
-                                    mu.reshape(-1, n))
-    return (t_out.reshape(shape + (z_levels.size,)),
-            p_out.reshape(shape + (z_levels.size,)), z)
+    dtype = jnp.result_type(temperature, pressure_pa)
+    if not jnp.issubdtype(dtype, jnp.floating):
+        raise ValueError('temperature and pressure_pa must be floating point'
+                         f', not {dtype}')
+    t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
+    z = _altitudes_top_first(t, p, mu, r_planet, mass_kg)
+    p_out, t_out = gcm.columns_on_levels(
+        z,
+        jnp.broadcast_to(jnp.log(p), t.shape),
+        jnp.asarray(altitude, jnp.float64),
+        t,
+        gas_constant=float(constants.K_B) / (mu[..., :1] *
+                                             float(constants.AMU)),
+        mass=mass_kg,
+        r_ref=r_planet)
+    return t_out.astype(dtype), p_out.astype(dtype), z[..., ::-1]
 
 
 def level_altitudes(z_native, r_planet, zmax_ratio, n_levels):

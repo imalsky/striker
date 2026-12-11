@@ -39,7 +39,7 @@ the rotation period in days.
     from striker.opacity.providers import GridOpacity, PCAOpacity
     from striker.retrieval import (AtmosphereState, Transmission3D,
                                    depth_ppm, level_altitudes,
-                                   on_altitude_levels)
+                                   native_altitudes, on_altitude_levels)
     from striker.rt.fast_transit import fine_lon
 
     pca = PCAOpacity(op, layer_pressure_pa, abundances, dtype=np.float64)
@@ -51,8 +51,8 @@ the rotation period in days.
 
     def sample(temperature, wind_ew, wind_ns, ln_abundances):
         # temperature, wind_*: (nlat, nlon, nP) on the native pressure levels
-        _, _, z = on_altitude_levels(temperature[:, model.cols], pressure_pa,
-                                     jnp.zeros(2), r_planet, mass_kg, mu_amu)
+        z = native_altitudes(temperature[:, model.cols], pressure_pa,
+                             r_planet, mass_kg, mu_amu)
         altitude = level_altitudes(z, r_planet, 0.6, 30)
         t, p, _ = on_altitude_levels(temperature, pressure_pa, altitude,
                                      r_planet, mass_kg, mu_amu)
@@ -64,9 +64,13 @@ the rotation period in days.
     result = jax.jit(jax.vmap(sample))(...)
     depth = depth_ppm(result)  # (sample, nphase, nw) [ppm]
 
-``on_altitude_levels`` is called twice: the first call finds the highest
-column top, and the second puts the columns on the levels that follow from
-it. Check ``result.diagnostics`` after a run (see below).
+``native_altitudes`` finds the altitudes of the native levels, and so the
+highest column top. ``level_altitudes`` chooses the levels from it, and
+``on_altitude_levels`` puts the columns on them. Both use the same
+hydrostatic routine as the forward code
+(:func:`striker.atmosphere.gcm.hydrostatic_columns` and
+:func:`striker.atmosphere.gcm.columns_on_levels`). Check
+``result.diagnostics`` after a run (see below).
 
 Vertical scheme
 ---------------
@@ -303,7 +307,8 @@ for JAX 0.4.31.
        diagnostics)``. ``S`` is ``sector_area``, ``rho`` is ``level_area``.
    * - ``columns_on_levels(T_nat, P_nat, z_levels, r_planet, mass, mu)``
      - ``on_altitude_levels(temperature, pressure_pa, altitude, r_planet,
-       mass_kg, mu_amu)``
+       mass_kg, mu_amu)``, and ``native_altitudes(temperature, pressure_pa,
+       r_planet, mass_kg, mu_amu)`` for the native levels' altitudes
    * - ``z_top = min(max(z[..., -1]), zmax * r_planet); alt = z_top *
        linspace(1, 0, nlev)``
      - ``level_altitudes(z, r_planet, zmax_ratio, n_levels)``
@@ -329,6 +334,15 @@ Other differences:
 - ``on_altitude_levels`` uses striker's gravitational constant, 6.67430e-11
   (CODATA 2018), not 6.674e-11. Altitudes change by about 5e-5 relative, and
   so does the absorbing area.
+- ``on_altitude_levels`` interpolates ln P linear in 1 / r, as the forward
+  code does, where the earlier code interpolated it linear in altitude. The
+  1 / r form is exact for an isothermal layer. The pressures on the levels
+  change by up to 3e-5 relative (60 native levels, a non-isothermal column;
+  1.7e-6 for an isothermal one, which is now exact to rounding), and the
+  altitudes of the native levels by 3e-15.
+- ``on_altitude_levels`` returns temperature and pressure in the precision of
+  its input, where the earlier code returned float64 for float32 input. The
+  altitudes stay float64, because the path weights need them.
 - The pair superset holds every pair any atmosphere up to ``zmax_ratio``
   can reach, with any level spacing. The earlier superset took the pairs of
   one atmosphere, evenly spaced up to ``zmax_ratio``. A lower or unevenly
