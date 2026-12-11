@@ -1,0 +1,394 @@
+// XLA FFI handler that launches a CUDA kernel (a CUfunction loaded elsewhere,
+// for example from an NVRTC cubin) on the stream XLA gives it. This lets a
+// kernel run inside jax.jit and jax.vmap as an ordinary XLA custom call.
+//
+// The handler uses only the stable C API of xla/ffi/api/c_api.h, so one
+// source builds against every JAX that ships it. The CUDA driver functions it
+// needs are looked up in the already loaded libcuda, so the build needs
+// neither cuda.h nor libcuda.
+//
+// Kernel parameters, packed in one blob (CU_LAUNCH_PARAM_BUFFER_POINTER):
+//   a device pointer for each operand, in order; then one for each result;
+//   then the int32 values of attribute "scalars". A by-value struct of
+//   pointers has the same layout as the flat pointers.
+//
+// Batching (vmap): attribute "ranks" gives the rank of each buffer without
+// batch dimensions (operands, then results). Extra leading dimensions are
+// batch dimensions. The kernel is launched once per batch element, with every
+// pointer moved to that element. An operand whose leading dimension has size
+// 1, or that has no batch dimension, is not moved.
+//
+// Attributes. Integers are int64; strings carry comma-separated integers.
+//   function      CUfunction address (required)
+//   gx, gy, gz    grid size, blocks (default 1)
+//   bx, by, bz    block size, threads (default 1)
+//   smem          dynamic shared memory per block, bytes (default 0)
+//   zero_outputs  1 to set every result to zero bytes before the launch
+//   scalars       int32 kernel parameters after the pointers (string)
+//   ranks         unbatched rank of each buffer, operands then results
+//                 (string, required)
+//   session       ignored; differs between processes, so that a compiled
+//                 program cached on disk is never reused with the function
+//                 address of another process
+#include <dlfcn.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "xla/ffi/api/c_api.h"
+
+namespace {
+
+// CUDA driver types and constants, as declared in cuda.h (a stable ABI).
+using CUresult = int;
+using CUstream = void*;
+using CUfunction = void*;
+using CUdeviceptr = unsigned long long;  // NOLINT(runtime/int)
+constexpr CUresult kCudaSuccess = 0;
+void* const kLaunchParamEnd = nullptr;
+void* const kLaunchParamBufferPointer = reinterpret_cast<void*>(1);
+void* const kLaunchParamBufferSize = reinterpret_cast<void*>(2);
+
+constexpr size_t kPointerBytes = sizeof(uint64_t);
+constexpr size_t kScalarBytes = sizeof(int32_t);
+constexpr int kDecimal = 10;
+constexpr const char* kDriverLibrary = "libcuda.so.1";
+
+struct Driver {
+  CUresult (*launch)(CUfunction, unsigned, unsigned, unsigned, unsigned,
+                     unsigned, unsigned, unsigned, CUstream, void**,
+                     void**) = nullptr;
+  CUresult (*memset_async)(CUdeviceptr, unsigned char, size_t,
+                           CUstream) = nullptr;
+  CUresult (*error_string)(CUresult, const char**) = nullptr;
+  std::string error;  // empty when all functions were found
+};
+
+Driver LoadDriver() {
+  Driver d;
+  void* lib = dlopen(kDriverLibrary, RTLD_NOW);
+  if (lib == nullptr) {
+    d.error = std::string("cannot load ") + kDriverLibrary;
+    return d;
+  }
+  d.launch = reinterpret_cast<decltype(d.launch)>(
+      dlsym(lib, "cuLaunchKernel"));
+  d.memset_async = reinterpret_cast<decltype(d.memset_async)>(
+      dlsym(lib, "cuMemsetD8Async"));
+  d.error_string = reinterpret_cast<decltype(d.error_string)>(
+      dlsym(lib, "cuGetErrorString"));
+  if (!d.launch || !d.memset_async || !d.error_string) {
+    d.error =
+        std::string(kDriverLibrary) + " lacks a function the launcher uses";
+  }
+  return d;
+}
+
+const Driver& GetDriver() {
+  static const Driver driver = LoadDriver();
+  return driver;
+}
+
+struct Failure {
+  XLA_FFI_Error_Code code;
+  std::string message;
+};
+
+XLA_FFI_Error* MakeError(const XLA_FFI_Api* api, const Failure& failure) {
+  XLA_FFI_Error_Create_Args args{};
+  args.struct_size = XLA_FFI_Error_Create_Args_STRUCT_SIZE;
+  args.message = failure.message.c_str();
+  args.errc = failure.code;
+  return api->XLA_FFI_Error_Create(&args);
+}
+
+XLA_FFI_Error* Invalid(const XLA_FFI_Api* api, const std::string& message) {
+  return MakeError(api, {XLA_FFI_Error_Code_INVALID_ARGUMENT,
+                         "striker ffi_launch: " + message});
+}
+
+XLA_FFI_Error* CudaError(const XLA_FFI_Api* api, CUresult result,
+                         const char* what) {
+  const char* text = nullptr;
+  GetDriver().error_string(result, &text);
+  return MakeError(api, {XLA_FFI_Error_Code_INTERNAL,
+                         std::string("striker ffi_launch: ") + what + ": " +
+                             (text != nullptr ? text : "unknown error")});
+}
+
+struct Attrs {
+  int64_t function = 0;
+  int64_t smem = 0;
+  int64_t zero_outputs = 0;
+  int64_t grid[3] = {1, 1, 1};
+  int64_t block[3] = {1, 1, 1};
+  std::vector<int32_t> scalars;
+  std::vector<int64_t> ranks;
+  bool has_function = false;
+  bool has_ranks = false;
+};
+
+std::vector<int64_t> ParseInts(const std::string& text) {
+  std::vector<int64_t> values;
+  const char* p = text.c_str();
+  while (*p != '\0') {
+    char* end = nullptr;
+    values.push_back(std::strtoll(p, &end, kDecimal));
+    if (end == p) break;
+    p = (*end == ',') ? end + 1 : end;
+  }
+  return values;
+}
+
+// Stores an integer attribute; false if the name is not one of them.
+bool SetInteger(const std::string& name, int64_t v, Attrs* a) {
+  if (name == "function") {
+    a->function = v;
+    a->has_function = true;
+  } else if (name == "smem") {
+    a->smem = v;
+  } else if (name == "zero_outputs") {
+    a->zero_outputs = v;
+  } else if (name == "gx") {
+    a->grid[0] = v;
+  } else if (name == "gy") {
+    a->grid[1] = v;
+  } else if (name == "gz") {
+    a->grid[2] = v;
+  } else if (name == "bx") {
+    a->block[0] = v;
+  } else if (name == "by") {
+    a->block[1] = v;
+  } else if (name == "bz") {
+    a->block[2] = v;
+  } else if (name == "session") {
+    return true;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+// Returns false and sets *bad if an attribute is unknown or has a wrong type.
+bool ReadAttrs(const XLA_FFI_Attrs& in, Attrs* a, std::string* bad) {
+  for (int64_t i = 0; i < in.size; ++i) {
+    const XLA_FFI_ByteSpan* n = in.names[i];
+    const std::string name(n->ptr, n->len);
+    if (in.types[i] == XLA_FFI_AttrType_STRING) {
+      const auto* s = static_cast<const XLA_FFI_ByteSpan*>(in.attrs[i]);
+      const std::vector<int64_t> v = ParseInts(std::string(s->ptr, s->len));
+      if (name == "scalars") {
+        for (int64_t x : v) a->scalars.push_back(static_cast<int32_t>(x));
+      } else if (name == "ranks") {
+        a->ranks = v;
+        a->has_ranks = true;
+      } else {
+        *bad = "unknown string attribute " + name;
+        return false;
+      }
+      continue;
+    }
+    if (in.types[i] != XLA_FFI_AttrType_SCALAR) {
+      *bad = "attribute " + name + " is not an integer or a string";
+      return false;
+    }
+    const auto* sc = static_cast<const XLA_FFI_Scalar*>(in.attrs[i]);
+    if (sc->dtype != XLA_FFI_DataType_S64) {
+      *bad = "attribute " + name + " must be int64 (dtype code " +
+             std::to_string(sc->dtype) + ")";
+      return false;
+    }
+    if (!SetInteger(name, *static_cast<const int64_t*>(sc->value), a)) {
+      *bad = "unknown attribute " + name;
+      return false;
+    }
+  }
+  return true;
+}
+
+// Bytes per element, 0 for a type the launcher does not handle.
+int64_t ElementBytes(XLA_FFI_DataType t) {
+  switch (t) {
+    case XLA_FFI_DataType_PRED:
+    case XLA_FFI_DataType_S8:
+    case XLA_FFI_DataType_U8:
+      return 1;
+    case XLA_FFI_DataType_F16:
+    case XLA_FFI_DataType_BF16:
+      return 2;
+    case XLA_FFI_DataType_S32:
+    case XLA_FFI_DataType_U32:
+    case XLA_FFI_DataType_F32:
+      return 4;
+    case XLA_FFI_DataType_F64:
+    case XLA_FFI_DataType_S64:
+    case XLA_FFI_DataType_U64:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+// Byte stride of every batch dimension of every buffer: the pointer of batch
+// element (i_0, ..., i_{m-1}) is data + sum_j i_j * strides[buffer][j].
+// `lead` holds the batch dimensions (the first result's). Returns false and
+// sets *bad if a buffer's batch dimensions do not fit them.
+bool BatchStrides(const std::vector<XLA_FFI_Buffer*>& bufs,
+                  const std::vector<int64_t>& ranks, int64_t m,
+                  const int64_t* lead,
+                  std::vector<std::vector<int64_t>>* strides,
+                  std::string* bad) {
+  for (size_t i = 0; i < bufs.size(); ++i) {
+    const XLA_FFI_Buffer* b = bufs[i];
+    const std::string who = "buffer " + std::to_string(i);
+    const int64_t batch_dims = b->rank - ranks[i];
+    const int64_t elem = ElementBytes(b->dtype);
+    if (elem == 0) {
+      *bad = who + " has an unsupported dtype (code " +
+             std::to_string(b->dtype) + ")";
+      return false;
+    }
+    if (batch_dims < 0 || (batch_dims != 0 && batch_dims != m)) {
+      *bad = who + " has " + std::to_string(batch_dims) +
+             " batch dimensions, the first result has " + std::to_string(m) +
+             " (an operand batched at only some levels of nested vmap needs "
+             "a JAX with vmap_method)";
+      return false;
+    }
+    std::vector<int64_t> stride(m, 0);
+    if (batch_dims == m) {
+      int64_t run = elem;
+      for (int64_t d = b->rank - 1; d >= m; --d) run *= b->dims[d];
+      for (int64_t j = m - 1; j >= 0; --j) {
+        if (b->dims[j] == lead[j]) {
+          stride[j] = run;
+        } else if (b->dims[j] != 1) {
+          *bad = who + " batch dimension " + std::to_string(j) + " is " +
+                 std::to_string(b->dims[j]) + ", expected 1 or " +
+                 std::to_string(lead[j]);
+          return false;
+        }
+        run *= b->dims[j];
+      }
+    }
+    strides->push_back(stride);
+  }
+  return true;
+}
+
+}  // namespace
+
+extern "C" XLA_FFI_Error* LaunchKernel(XLA_FFI_CallFrame* frame) {
+  const XLA_FFI_Api* api = frame->api;
+#ifdef FFI_HAS_METADATA_EXTENSION
+  // Newer XLA calls a handler once at registration to read its API version.
+  if (frame->extension_start != nullptr &&
+      frame->extension_start->type == XLA_FFI_Extension_Metadata) {
+    auto* ext =
+        reinterpret_cast<XLA_FFI_Metadata_Extension*>(frame->extension_start);
+    ext->metadata->api_version.major_version = XLA_FFI_API_MAJOR;
+    ext->metadata->api_version.minor_version = XLA_FFI_API_MINOR;
+    ext->metadata->traits = 0;
+    return nullptr;
+  }
+#endif
+  const Driver& driver = GetDriver();
+  if (!driver.error.empty()) return Invalid(api, driver.error);
+
+  Attrs a;
+  std::string bad;
+  if (!ReadAttrs(frame->attrs, &a, &bad)) return Invalid(api, bad);
+  if (!a.has_function || !a.has_ranks) {
+    return Invalid(api, "attributes function and ranks are required");
+  }
+  if (frame->rets.size < 1) return Invalid(api, "needs at least one result");
+
+  std::vector<XLA_FFI_Buffer*> bufs;
+  for (int64_t i = 0; i < frame->args.size; ++i) {
+    if (frame->args.types[i] != XLA_FFI_ArgType_BUFFER) {
+      return Invalid(api, "operand " + std::to_string(i) + " is not a buffer");
+    }
+    bufs.push_back(static_cast<XLA_FFI_Buffer*>(frame->args.args[i]));
+  }
+  const size_t n_operands = bufs.size();
+  for (int64_t i = 0; i < frame->rets.size; ++i) {
+    bufs.push_back(static_cast<XLA_FFI_Buffer*>(frame->rets.rets[i]));
+  }
+  if (a.ranks.size() != bufs.size()) {
+    return Invalid(api, "ranks has " + std::to_string(a.ranks.size()) +
+                            " entries for " + std::to_string(bufs.size()) +
+                            " buffers");
+  }
+
+  XLA_FFI_Stream_Get_Args stream_args{};
+  stream_args.struct_size = XLA_FFI_Stream_Get_Args_STRUCT_SIZE;
+  stream_args.ctx = frame->ctx;
+  if (XLA_FFI_Error* e = api->XLA_FFI_Stream_Get(&stream_args)) return e;
+  CUstream stream = reinterpret_cast<CUstream>(stream_args.stream);
+
+  // The first result fixes the batch dimensions.
+  const XLA_FFI_Buffer* first = bufs[n_operands];
+  const int64_t m = first->rank - a.ranks[n_operands];
+  if (m < 0) {
+    return Invalid(api, "the first result has fewer dimensions than its rank");
+  }
+  std::vector<std::vector<int64_t>> strides;
+  if (!BatchStrides(bufs, a.ranks, m, first->dims, &strides, &bad)) {
+    return Invalid(api, bad);
+  }
+  int64_t batch = 1;
+  for (int64_t j = 0; j < m; ++j) batch *= first->dims[j];
+
+  if (a.zero_outputs != 0) {
+    for (size_t i = n_operands; i < bufs.size(); ++i) {
+      int64_t bytes = ElementBytes(bufs[i]->dtype);
+      for (int64_t d = 0; d < bufs[i]->rank; ++d) bytes *= bufs[i]->dims[d];
+      if (bytes == 0) continue;
+      CUresult r = driver.memset_async(
+          reinterpret_cast<CUdeviceptr>(bufs[i]->data), 0,
+          static_cast<size_t>(bytes), stream);
+      if (r != kCudaSuccess) return CudaError(api, r, "cuMemsetD8Async");
+    }
+  }
+
+  // The parameter blob is rewritten for each batch element.
+  const size_t n_pointers = bufs.size();
+  std::vector<unsigned char> blob(kPointerBytes * n_pointers +
+                                  kScalarBytes * a.scalars.size());
+  if (!a.scalars.empty()) {
+    std::memcpy(blob.data() + kPointerBytes * n_pointers, a.scalars.data(),
+                kScalarBytes * a.scalars.size());
+  }
+  size_t blob_size = blob.size();
+  void* extra[] = {kLaunchParamBufferPointer, blob.data(),
+                   kLaunchParamBufferSize,    &blob_size,
+                   kLaunchParamEnd};
+
+  std::vector<int64_t> index(m, 0);
+  for (int64_t element = 0; element < batch; ++element) {
+    for (size_t i = 0; i < n_pointers; ++i) {
+      int64_t offset = 0;
+      for (int64_t j = 0; j < m; ++j) offset += index[j] * strides[i][j];
+      const uint64_t p =
+          reinterpret_cast<uint64_t>(bufs[i]->data) +
+          static_cast<uint64_t>(offset);
+      std::memcpy(blob.data() + kPointerBytes * i, &p, kPointerBytes);
+    }
+    CUresult r = driver.launch(
+        reinterpret_cast<CUfunction>(a.function),
+        static_cast<unsigned>(a.grid[0]), static_cast<unsigned>(a.grid[1]),
+        static_cast<unsigned>(a.grid[2]), static_cast<unsigned>(a.block[0]),
+        static_cast<unsigned>(a.block[1]), static_cast<unsigned>(a.block[2]),
+        static_cast<unsigned>(a.smem), stream, nullptr, extra);
+    if (r != kCudaSuccess) return CudaError(api, r, "cuLaunchKernel");
+    for (int64_t j = m - 1; j >= 0; --j) {  // odometer over the batch dims
+      if (++index[j] < first->dims[j]) break;
+      index[j] = 0;
+    }
+  }
+  return nullptr;
+}

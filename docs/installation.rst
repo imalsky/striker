@@ -32,6 +32,19 @@ importing striker to keep it). ``STRIKER_COMPILATION_CACHE=0`` (or
 off and ``STRIKER_COMPILATION_CACHE_DIR`` moves it. Float64 mode is turned on
 even if ``JAX_ENABLE_X64=0`` is set.
 
+GPU kernels inside ``jax.jit``
+------------------------------
+
+The CUDA kernels that run inside ``jax.jit`` and ``jax.vmap`` (as XLA
+custom calls) need a C++ compiler, ``g++``, on ``PATH``. At first use striker
+compiles a small launcher (``striker/rt/kernels/ffi_launch.cc``) against the
+FFI headers of the installed ``jaxlib``. This takes a few seconds and happens
+once for each combination of striker source, JAX version and compiler. The
+result is cached in ``~/.cache/striker_ffi``; ``STRIKER_FFI_CACHE_DIR`` moves
+it. To clear it, delete that directory. Without a compiler, or on a machine
+without a CUDA GPU, striker raises ``striker.rt._ffi.FFIError`` that says what
+is missing. The launcher itself needs no CUDA toolkit, only the NVIDIA driver.
+
 Tutorial data
 -------------
 
