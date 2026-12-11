@@ -1,6 +1,7 @@
 // Clear-sky thermal emission of the visible columns, summed over the disc (driven by column_cuda.py).
 // Kernels in launch order: column_partial, column_reduce. No floating-point atomics, so results repeat bit for bit.
-// Inputs are finite (emission() validates T and P).
+// Inputs are finite (emission() validates T and P). Pointer parameters come before the int ones, as the FFI launcher
+// (rt/_ffi.py) passes them.
 
 constexpr int kWave = 16;           // wavelengths per lane
 constexpr int kStride = kWave + 1;  // shared-memory row stride in floats, odd against bank conflicts
@@ -8,6 +9,7 @@ constexpr int kWarp = 32;
 constexpr float kDtauMin = 1.0e-8f;  // two_stream.DTAU_MIN
 constexpr float kDtauMax = 30.0f;    // two_stream.DTAU_MAX
 constexpr float kTwoPi = 6.28318530717958648f;
+constexpr long long kQuietNan = 0x7ff8000000000000LL;  // float64 bits
 
 // expm1(y) for |y| < 1 from its Taylor series to y^11: truncation under 4e-9 relative, and cheaper than expm1f.
 __device__ __forceinline__ float expm1_series(float y) {
@@ -71,16 +73,25 @@ struct Layers {
 // W m^-2 Hz^-1 sr^-1: two_stream.thermal_pure_absorption (mu = 1) with emission._block_kappa's lookup. Each block
 // stages the used table rows for its kWave wavelengths in shared memory; each lane walks one column from the bottom
 // up. Grid (ceil(nw / kWave), ceil(ncol / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
-// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes.
+// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. A launch
+// sized for max_rows rows (a jit program cannot read n_used first) fills partial with NaN instead if n_used[0] is more.
 extern "C" __global__ void column_partial(const float* __restrict__ table, const int* __restrict__ list, Layers ly,
                                           const double* __restrict__ weight, const float* __restrict__ scale_all,
-                                          const float* __restrict__ x0_all, double* __restrict__ partial, int n_used,
-                                          int ncol, int ntau, int nw, int nw_pad) {
+                                          const float* __restrict__ x0_all, const int* __restrict__ n_used_ptr,
+                                          double* __restrict__ partial, int ncol, int ntau, int nw, int nw_pad,
+                                          int max_rows) {
   extern __shared__ float smem[];
   __shared__ float scale[kWave], x0[kWave];
   float* tile = smem;  // [n_used, kStride] log10 kappa
   const int tid = threadIdx.x;
   const int lam0 = blockIdx.x * kWave;
+  const int n_used = n_used_ptr[0];
+  if (n_used > max_rows) {  // the same for every thread of the block
+    if (tid < kWave && lam0 + tid < nw) {
+      partial[static_cast<long long>(blockIdx.y) * nw + lam0 + tid] = __longlong_as_double(kQuietNan);
+    }
+    return;
+  }
   for (int i = tid; i < n_used * kWave; i += blockDim.x) {
     const int u = i / kWave, j = i % kWave;
     tile[u * kStride + j] = table[static_cast<long long>(list[u]) * nw_pad + min(lam0 + j, nw - 1)];

@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 
-from striker.rt import two_stream
+from striker.rt import _cuda, two_stream
 from striker.utils import constants
 
 __all__ = ['supported', 'intensities']
@@ -34,9 +34,9 @@ _THIN_CUT = float((420.0 * np.finfo(np.float32).eps)**0.2)
 
 
 def supported(temperature_solve, table):
-    """Whether intensities() runs here: on a GPU, with a float32 solve and
-    table."""
-    return (jax.default_backend() == 'gpu' and
+    """Whether intensities() runs here: with the arrays on a GPU, a float32
+    solve and table."""
+    return (_cuda.on_gpu(temperature_solve, table) and
             temperature_solve.dtype == jnp.float32 and
             table.dtype == jnp.float32)
 

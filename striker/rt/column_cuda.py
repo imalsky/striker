@@ -4,7 +4,8 @@ emission's 'block' path on a GPU in float32 (kernels/column_emission.cu): each
 lane walks one visible column up its layers for 16 wavelengths, and the
 kernels sum the columns over the disc. The method of column_kernel (the
 Pallas kernel it replaces where NVRTC is available), with series for the
-thin-layer terms that would cancel in float32.
+thin-layer terms that would cancel in float32. start() launches eagerly;
+flux_ffi runs inside jax.jit and jax.vmap (XLA custom calls, rt/_ffi.py).
 """
 import collections
 import ctypes
@@ -15,17 +16,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from striker.rt import _cuda, two_stream
+from striker.rt import _cuda, _ffi, two_stream
 from striker.utils import constants
 
-__all__ = ['supported', 'start', 'Unsupported']
+__all__ = ['supported', 'start', 'flux_ffi', 'Unsupported']
 
 _SOURCE = _cuda.KERNELS / 'column_emission.cu'
 _NAMES = ('column_partial', 'column_reduce')
 _WAVE = 16  # the kernel file's kWave
 _THREADS = 128  # columns per block of column_partial
 _REDUCE_THREADS = 256
-_WARP = 32
 _Layers = _cuda.pointers(3)
 
 
@@ -34,9 +34,9 @@ class Unsupported(RuntimeError):
 
 
 def supported(temperature_solve, table):
-    """Whether start() runs here: on a GPU, with a float32 solve and table,
-    and the NVRTC wheel importable."""
-    return (jax.default_backend() == 'gpu' and
+    """Whether start() runs here: with the arrays on a GPU, a float32 solve
+    and table, and the NVRTC wheel importable."""
+    return (_cuda.on_gpu(temperature_solve, table) and
             temperature_solve.dtype == jnp.float32 and
             table.dtype == jnp.float32 and _cuda.nvrtc_available())
 
@@ -156,8 +156,9 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
     arrays = _inputs(bracket, dl, temperature_solve, tab[2], weight, real,
                      n_p=n_p, n_nodes=n_t * n_p)
     corner, cell, iface, rows, n_used, weight, scale, x0 = arrays
+    n_used_array = n_used
     n_used = int(n_used)  # waits for _inputs
-    smem = max(n_used * (_WAVE + 1) * 4, _THREADS // _WARP * _WAVE * 8)
+    smem = _cuda.tile_bytes(n_used, _WAVE, _THREADS)
     if smem > mod.smem_max:
         raise Unsupported(f'the columns use {n_used} table rows: {smem} '
                           f'bytes of shared memory, over the {mod.smem_max} '
@@ -175,12 +176,13 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
         ptr(weight),
         ptr(scale),
         ptr(x0),
+        ptr(n_used_array),
         ptr(ws.partial),
-        i32(n_used),
         i32(ncol),
         i32(ntau),
         i32(nw),
-        i32(nw)
+        i32(nw),
+        i32(n_used)
     ])
     mod.launch('column_reduce', (-(-nw // _REDUCE_THREADS), 1),
                _REDUCE_THREADS, 0,
@@ -188,3 +190,90 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
                 ptr(ws.total),
                 i32(n_blocks), i32(nw)])
     return Pending(key, ws, nw, float(solid), (arrays, tab[3]))
+
+
+def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
+             max_table_rows=None):
+    """The thermal flux of the visible disc at every wavelength of the
+    table, as XLA custom calls: usable inside jax.jit, jax.vmap and
+    jax.lax.map, with every input an operand.
+
+    The same kernels as start() on the same arrays (the same bits). They run
+    on the table's device, or under a tracer on the default device. The
+    first call of the process builds the FFI launcher (rt/_ffi).
+
+    A jit program cannot read how many table rows the columns use before it
+    sizes the kernels' shared memory, so it is sized for max_table_rows. If
+    the columns use more rows, every flux is NaN (nothing else can signal it
+    in jit). Shared memory sets the speed: the whole table (the default)
+    runs 1.9x slower than the rows a call uses (production grid, RTX 6000
+    Ada).
+
+    Args:
+        bracket: emission._pair_lookup of the cells: T and log P bracket
+            indices (..., ntau), their weights and the low-pressure shift
+            (..., ntau, 1).
+        dl: (..., ntau) path length through each cell, m.
+        temperature_solve: (..., ntau) float32 cell temperatures, K.
+        tab: The opacity table on the device, float32: temperatures, log10
+            pressures, wavelengths [m] (nw,) and log10 kappa (nT, nP, nw).
+        weight, real, solid: emission._visible_disc: the columns' (nlat,
+            ncol) disc weights, which are real (ncol,), and the weights'
+            sum.
+        max_table_rows: Most table rows (of nT x nP) a call may use; None:
+            all of them.
+
+    Returns:
+        (nw,) float64 emission.visible_flux of the column intensities,
+        W m^-2 Hz^-1.
+
+    Raises:
+        Unsupported: If the table is not on a GPU, NVRTC is missing, or
+            the rows do not fit in a block's shared memory.
+        ValueError: If an argument does not fit the others.
+    """
+    n_t, n_p, nw = tab[3].shape
+    n_nodes, ntau = n_t * n_p, temperature_solve.shape[-1]
+    ncol = int(np.prod(temperature_solve.shape[:-1]))
+    if np.size(weight) != ncol:
+        raise ValueError(f'weight has {np.size(weight)} columns; the '
+                         f'temperatures have {ncol}')
+    if temperature_solve.dtype != jnp.float32 or tab[3].dtype != jnp.float32:
+        raise ValueError('temperature_solve and the table must be float32; '
+                         f'they are {temperature_solve.dtype} and '
+                         f'{tab[3].dtype}')
+    if not jax.config.jax_enable_x64:
+        raise ValueError('flux_ffi needs float64 (the disc sum): enable '
+                         'jax_enable_x64, as importing striker does')
+    max_rows = n_nodes if max_table_rows is None else int(max_table_rows)
+    if not 1 <= max_rows <= n_nodes:
+        raise ValueError(f'max_table_rows is {max_table_rows}, must be in '
+                         f'[1, {n_nodes}] (the table\'s rows)')
+    device = _cuda.device_of(tab[3])
+    if (device is None or device.platform != 'gpu' or
+            not _cuda.nvrtc_available()):
+        raise Unsupported(
+            'the column kernels need NVRTC and a table on one GPU; the table '
+            f'is on {device or "several devices"}')
+    mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
+    smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS)
+    if smem > mod.smem_max:
+        raise Unsupported(
+            f'{max_rows} table rows need {smem} bytes of shared memory, over '
+            f'the {mod.smem_max} a block has: pass max_table_rows')
+    mod.allow_shared('column_partial', smem)
+    corner, cell, iface, rows, n_used, disc_weight, scale, x0 = _inputs(
+        bracket, dl, temperature_solve, tab[2], weight, real, n_p=n_p,
+        n_nodes=n_nodes)
+    n_blocks = -(-ncol // _THREADS)
+    partial, = _ffi.launch(
+        mod.fn['column_partial'], (-(-nw // _WAVE), n_blocks), (_THREADS,),
+        (tab[3], rows, corner, cell, iface, disc_weight, scale, x0, n_used),
+        (jax.ShapeDtypeStruct((n_blocks, nw), jnp.float64),),
+        scalars=(ncol, ntau, nw, nw, max_rows), shared_bytes=smem)
+    total, = _ffi.launch(
+        mod.fn['column_reduce'], (-(-nw // _REDUCE_THREADS),),
+        (_REDUCE_THREADS,), (partial,),
+        (jax.ShapeDtypeStruct((nw,), jnp.float64),),
+        scalars=(n_blocks, nw))
+    return total * jnp.pi / solid

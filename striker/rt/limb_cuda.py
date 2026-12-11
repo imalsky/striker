@@ -2,19 +2,23 @@
 
 Transit3D.limb_emission's path on a GPU for float32, the log blend and no
 clouds, deck or Doppler. NVRTC compiles the kernels at first use; the CUDA
-driver launches them in JAX's context, on JAX's device arrays.
+driver launches them in JAX's context, on JAX's device arrays. Two ways in:
+LimbKernel launches eagerly for one model, with its crossing layout built
+once; sums_ffi runs inside jax.jit and jax.vmap (XLA custom calls, rt/_ffi.py)
+with every input, the layout included, an operand of the call.
 """
 import contextlib
 import ctypes
+import dataclasses
 import threading
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from striker.rt import _cuda
+from striker.rt import _cuda, _ffi
 
-__all__ = ['supported', 'LimbKernel', 'Unsupported', 'release']
+__all__ = ['supported', 'LimbKernel', 'sums_ffi', 'Unsupported', 'release']
 
 _SOURCE = _cuda.KERNELS / 'limb_emission.cu'
 _NAMES = ('limb_stencils', 'limb_compact', 'limb_pack', 'limb_partial',
@@ -27,25 +31,31 @@ _WAVE = 16
 _THREADS = 128
 _STENCIL_THREADS = 256
 _REDUCE_THREADS = 256
-_WARP = 32
 _INT32_MAX = 2**31 - 1  # the kernels index with int
 # Relative excess of a crossing's float32 weighted mean T over the largest of
 # its cells' (a few roundings).
 _T_MEAN_ROUNDING = 1e-6
 _T_FLOOR = 1.0  # K, the kernel file's kTempFloor
+_FLT_MAX = float(np.finfo(np.float32).max)
+_FLT_TINY = float(np.finfo(np.float32).tiny)
 
 
 class Unsupported(RuntimeError):
     """A case the kernels cannot do: the XLA path does it instead."""
 
 
-def supported(model, clouds, deck, return_rays):
-    """Whether LimbKernel runs for this limb_emission call: on a GPU, a
-    model without Doppler, the log blend, float32, no clouds, deck or
-    returned rays, and the NVRTC wheel importable."""
-    return (jax.default_backend() == 'gpu' and clouds is None and
-            deck is None and not return_rays and not model.doppler and
-            model.kappa_blend != 'linear' and
+def supported(model, clouds, deck, return_rays, table=None):
+    """Whether LimbKernel runs for this limb_emission call: the opacity
+    table on a GPU, a model without Doppler, the log blend, float32, no
+    clouds, deck or returned rays, and the NVRTC wheel importable.
+
+    table is the opacity table array the kernels will read. Without it the
+    default device decides, which is wrong for a table on another device (a
+    CPU table under jax.default_device on a GPU machine).
+    """
+    return (_cuda.on_gpu(table) and
+            clouds is None and deck is None and not return_rays and
+            not model.doppler and model.kappa_blend != 'linear' and
             np.dtype(model.dtype) == np.float32 and _cuda.nvrtc_available())
 
 
@@ -60,6 +70,138 @@ def _cell_arrays(prep, tav):
     return (m.reshape(-1).astype(jnp.int32), q.reshape(-1).astype(jnp.int32),
             *(x.reshape(-1).astype(jnp.float32)
               for x in (wt, wp, shift, tav)))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Plan:
+    """Where each ray's crossings sit in the kernels' order. It depends on
+    the grid only (nl, nt and which crossings start a folded row's first
+    ray), so it is built on the host and is the same for every call."""
+    n_rows: int  # crossings of the layout
+    n_rays: int
+    n_steps: int  # crossings of the longest ray
+    order: np.ndarray  # [step, ray] layout row; n_rows: an empty crossing
+    steps: np.ndarray  # [ray] int32, the crossings of the ray
+    pair: np.ndarray  # [ray] index of the ray's pair in area2's (pair, side)
+    side: np.ndarray  # [ray] 0 for a pair's first ray (a), 1 for the other
+
+    @property
+    def n_x(self):
+        """Crossings of all the rays: steps x rays."""
+        return self.n_steps * self.n_rays
+
+
+def _plan(first, nl, nt):
+    """The _Plan of a layout of nl latitudes and nt levels.
+
+    Args:
+        first: (nf, nt + 1) bool, which crossings are a folded row's first
+            ray's (Transit3D._limb_geometry).
+
+    Raises:
+        ValueError: If first is not (ceil(nt / 2), nt + 1).
+        Unsupported: If the kernels' int indices cannot address the
+            crossings.
+    """
+    nf, p = -(-nt // 2), nt + 1
+    first = np.asarray(first, bool)
+    if first.shape != (nf, p):
+        raise ValueError(f'first is {first.shape}, must be ({nf}, {p}) for '
+                         f'nt {nt}')
+    n_pairs = nl * 2 * nf
+    n_rows = n_pairs * 2 * p
+    n_rays = 2 * n_pairs
+    # Each pair's crossings: the near side top-down, then the far side back
+    # up; the layout's rows are (nl, limb, nf, side, p), the near side of
+    # limb 0 (east) being side 0. A pair's first ray (a) takes the crossings
+    # that first marks, the other (b) the rest.
+    lay = np.arange(n_rows).reshape(nl, 2, nf, 2, p)
+    limb = np.arange(2)[None, :, None]
+    ll, ff = np.arange(nl)[:, None, None], np.arange(nf)[None, None, :]
+    near = lay[ll, limb, ff, limb].reshape(n_pairs, p)
+    far = lay[ll, limb, ff, 1 - limb].reshape(n_pairs, p)[:, ::-1]
+    crossings = np.concatenate([near, far], 1)  # (pairs, 2 p)
+    on_a = np.concatenate([first, first[:, ::-1]], 1)  # (nf, 2 p)
+    # Lanes take the rays f-major, then by ray (a or b): a warp's lanes then
+    # share their crossings' places, and see similar optical depths (so
+    # skip together).
+    ray_f, ray_side, ray_l2 = (a.reshape(-1) for a in np.meshgrid(
+        np.arange(nf), np.arange(2), np.arange(nl * 2), indexing='ij'))
+    mine = on_a[ray_f] == (ray_side == 0)[:, None]  # (rays, 2 p)
+    steps = mine.sum(1)
+    n_steps = int(steps.max())
+    # (rays, n_steps) layout rows, padded with an empty crossing.
+    rank = np.cumsum(mine, 1) - 1
+    order = np.full((n_rays, n_steps), n_rows)
+    ray_of, col = np.nonzero(mine)
+    pair = ray_l2 * nf + ray_f
+    order[ray_of, rank[ray_of, col]] = crossings[pair][ray_of, col]
+    if n_steps * n_rays * _SLOTS > _INT32_MAX:
+        raise Unsupported(f'{n_steps * n_rays} limb crossings: too many for '
+                          'the kernels\' int indices')
+    return _Plan(n_rows, n_rays, n_steps,
+                 np.ascontiguousarray(order.T, np.int32),
+                 steps.astype(np.int32), pair, ray_side)
+
+
+def _ordered_layout(idx, wts, area2, plan):
+    """The crossings' cells, weights and the rays' areas, in the kernels'
+    order (a gather by the plan).
+
+    Args:
+        idx: (n_rows, <= 4) the layout's crossing cells (Transit3D arrs).
+        wts: (n_rows, <= 4) their weights [m].
+        area2: (nl, 2 [limb], nf, 2) each pair's two rays' areas / r_star^2.
+        plan: The layout's _Plan.
+
+    Returns:
+        (cell, what, wsum, area): (steps, rays, 4) int32 cells, (steps,
+        rays, 4) float32 weights normalized to sum to 1 (0 for an empty
+        crossing), (steps, rays) float32 their total [m] and (rays,)
+        float64 areas.
+
+    Raises:
+        ValueError: If idx and wts do not fit the plan.
+    """
+    idx, wts = jnp.asarray(idx), jnp.asarray(wts, jnp.float32)
+    if (idx.ndim != 2 or idx.shape[0] != plan.n_rows or
+            wts.shape != idx.shape or idx.shape[1] > _WIDTH):
+        raise ValueError(f'idx {idx.shape} and wts {wts.shape} must be '
+                         f'({plan.n_rows}, <= {_WIDTH}) for this grid')
+    # Fewer cells per crossing (no latitude drift): zero-weight padding.
+    pad = ((0, 0), (0, _WIDTH - idx.shape[1]))
+    idx, wts = jnp.pad(idx, pad), jnp.pad(wts, pad)
+    idx = jnp.concatenate([idx, jnp.zeros((1, _WIDTH), idx.dtype)])
+    wts = jnp.concatenate([wts, jnp.zeros((1, _WIDTH), jnp.float32)])
+    # Summed in order, as numpy sums four floats.
+    wsum = ((wts[:, 0] + wts[:, 1]) + wts[:, 2]) + wts[:, 3]
+    pos = wsum > 0
+    # Normalized as _limb_kernel normalizes them (float32). The quotient is
+    # formed in float64, where it rounds correctly to float32 (as numpy's
+    # float32 division does; XLA's on a GPU is not always correctly rounded).
+    # The barrier keeps XLA from fusing it back into a float32 division.
+    num, den = jax.lax.optimization_barrier(
+        (wts.astype(jnp.float64),
+         jnp.where(pos, wsum, jnp.float32(1.0)).astype(jnp.float64)))
+    what = jnp.where(pos[:, None], (num / den[:, None]).astype(jnp.float32),
+                     jnp.float32(0.0))
+    area = jnp.asarray(area2, jnp.float64).reshape(-1, 2)[plan.pair, plan.side]
+    return (idx[plan.order].astype(jnp.int32), what[plan.order],
+            wsum[plan.order], area)
+
+
+@jax.jit
+def _b_bound(temp, pref, x0):
+    """B at the call's largest T, floored at the smallest normal float32:
+    (nw,) float32, an upper bound of every crossing's B that limb_partial's
+    skip needs. B grows with T, and the crossings' T are means of the
+    pairs'; the margin covers the rounding of those means. (Floored: the
+    bound must also hold where B is subnormal or 0, as rounded in the
+    kernels.) Not finite if B is not at that T."""
+    t_max = jnp.maximum(
+        jnp.max(temp).astype(jnp.float64) * (1.0 + _T_MEAN_ROUNDING), _T_FLOOR)
+    inv_t_max = (1.0 / t_max).astype(jnp.float32)
+    return jnp.maximum(pref / jnp.expm1(x0 * inv_t_max), _FLT_TINY)
 
 
 class LimbKernel:
@@ -81,63 +223,12 @@ class LimbKernel:
     """
 
     def __init__(self, idx, wts, first, area2, nl, nt, n_nodes, device):
-        nf, p = -(-nt // 2), nt + 1
-        n_pairs = nl * 2 * nf
-        self.n_rays = 2 * n_pairs
+        plan = _plan(first, nl, nt)
+        self.n_rays, self.n_x = plan.n_rays, plan.n_x
         self.n_nodes = int(n_nodes)
         self.device = device
-        idx, wts = np.asarray(idx), np.asarray(wts, np.float32)
-        n_rows = n_pairs * 2 * p
-        if (idx.ndim != 2 or idx.shape[0] != n_rows or
-                wts.shape != idx.shape or idx.shape[1] > _WIDTH):
-            raise ValueError(f'idx {idx.shape} and wts {wts.shape} must be '
-                             f'({n_rows}, <= {_WIDTH}) for nl {nl} and nt {nt}')
-        # Fewer cells per crossing (no latitude drift): zero-weight padding.
-        pad = ((0, 0), (0, _WIDTH - idx.shape[1]))
-        idx, wts = np.pad(idx, pad), np.pad(wts, pad)
-        # Each pair's crossings: the near side top-down, then the far side
-        # back up; the layout's rows are (nl, limb, nf, side, p), the near
-        # side of limb 0 (east) being side 0. A pair's first ray (a) takes
-        # the crossings that first marks, the other (b) the rest.
-        lay = np.arange(n_rows).reshape(nl, 2, nf, 2, p)
-        limb = np.arange(2)[None, :, None]
-        ll, ff = np.arange(nl)[:, None, None], np.arange(nf)[None, None, :]
-        near = lay[ll, limb, ff, limb].reshape(n_pairs, p)
-        far = lay[ll, limb, ff, 1 - limb].reshape(n_pairs, p)[:, ::-1]
-        crossings = np.concatenate([near, far], 1)  # (pairs, 2 p)
-        first = np.asarray(first, bool)
-        on_a = np.concatenate([first, first[:, ::-1]], 1)  # (nf, 2 p)
-        # Lanes take the rays f-major, then by ray (a or b): a warp's lanes
-        # then share their crossings' places, and see similar optical depths
-        # (so skip together).
-        n_l2 = nl * 2
-        ray_f, ray_side, ray_l2 = (a.reshape(-1) for a in np.meshgrid(
-            np.arange(nf), np.arange(2), np.arange(n_l2), indexing='ij'))
-        mine = on_a[ray_f] == (ray_side == 0)[:, None]  # (rays, 2 p)
-        steps = mine.sum(1)
-        n_steps = int(steps.max())
-        # (rays, n_steps) layout rows, padded with an empty crossing.
-        rank = np.cumsum(mine, 1) - 1
-        order = np.full((self.n_rays, n_steps), n_rows)
-        ray_of, col = np.nonzero(mine)
-        ray_crossings = crossings[ray_l2 * nf + ray_f]  # (rays, 2 p)
-        order[ray_of, rank[ray_of, col]] = ray_crossings[ray_of, col]
-        idx = np.concatenate([idx, np.zeros((1, _WIDTH), idx.dtype)])
-        wts = np.concatenate([wts, np.zeros((1, _WIDTH), np.float32)])
-        order = order.T  # (steps, rays)
-        n_x = order.size
-        if n_x * _SLOTS > _INT32_MAX:
-            raise Unsupported(f'{n_x} limb crossings: too many for the '
-                              'kernels\' int indices')
-        self.n_x = n_x
-        wsum = wts.sum(-1)
-        pos = wsum > 0
-        # Normalized as _limb_kernel normalizes them (float32).
-        what = np.where(pos[:, None],
-                        wts / np.where(pos, wsum, np.float32(1.0))[:, None],
-                        np.float32(0.0)).astype(np.float32)
-        area = np.asarray(area2, np.float64).reshape(n_pairs, 2)[
-            ray_l2 * nf + ray_f, ray_side]
+        layout = _ordered_layout(idx, wts, area2, plan)
+        cell, what, wsum, area = (np.asarray(x) for x in layout)
         self.blocks = -(-self.n_rays // _THREADS)
         self._mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
         _cuda.bind(device.local_hardware_id)
@@ -146,17 +237,17 @@ class LimbKernel:
         self._lock = threading.Lock()
         try:
             keep, buf = self._keep, _cuda.Buffer
-            self.layout = _Layout(*(_cuda.ptr(keep(buf.of(a))) for a in (
-                idx[order].astype(np.int32), what[order], wsum[order])))
-            self.steps = keep(buf.of(steps.astype(np.int32)))
+            self.layout = _Layout(*(_cuda.ptr(keep(buf.of(a)))
+                                    for a in (cell, what, wsum)))
+            self.steps = keep(buf.of(plan.steps))
             self.area = keep(buf.of(area))
-            self.stencils = _Stencils(*(_cuda.ptr(keep(buf(n_x * 4 * k)))
+            self.stencils = _Stencils(*(_cuda.ptr(keep(buf(self.n_x * 4 * k)))
                                         for k in (1, _SLOTS, _SLOTS, 1, 1)))
             self.used, self.remap, self.list = (keep(buf(self.n_nodes * 4))
                                                 for _ in range(3))
             self.n_used = keep(buf(4))
-            self.heads = keep(buf(n_x * 16))
-            self.slots = keep(buf(n_x * _SLOTS * 8))
+            self.heads = keep(buf(self.n_x * 16))
+            self.slots = keep(buf(self.n_x * _SLOTS * 8))
         except Exception:
             self.close()
             raise
@@ -214,22 +305,10 @@ class LimbKernel:
                 raise ValueError(f'{name} must be float32 on {self.device}; '
                                  f'it is {x.dtype} on {x.devices()}')
         jax.block_until_ready((cells, tab, pref, x0))
-        # B at the call's largest T bounds every crossing's B (B grows with
-        # T, and the crossings' T are means of the pairs'; the margin covers
-        # their rounding): the kernels' skip needs it, and needs it finite.
-        t_max = max(float(jnp.max(cells[5])) * (1.0 + _T_MEAN_ROUNDING),
-                    _T_FLOOR)
-        with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
-            b_max = np.asarray(pref) / np.expm1(
-                np.asarray(x0) * np.float32(1.0 / t_max))
+        b_max = np.asarray(_b_bound(cells[5], pref, x0))
         if not np.all(np.isfinite(b_max)):
-            raise Unsupported(f'B(T) is not finite at T = {t_max:.3g} K at '
+            raise Unsupported("B(T) is not finite at the call's largest T at "
                               'some wavelength')
-        # (Floored: the bound must also hold where B is subnormal or 0, as
-        # rounded in the kernels.)
-        # (Kept until the read below: the copy to the device is queued.)
-        b_max = np.maximum(b_max, np.finfo(np.float32).tiny).astype(
-            np.float32)
         # (One call at a time: the buffers are the kernel's own.)
         with self._lock:
             _cuda.bind(self.device.local_hardware_id)
@@ -263,15 +342,14 @@ class LimbKernel:
                        i32(self.n_rays)
                    ])
             n_used = int(self.n_used.read(np.zeros(1, np.int32))[0])
-            smem = max(n_used * (_WAVE + 1) * 4,
-                       _THREADS // _WARP * _WAVE * 8)
+            smem = _cuda.tile_bytes(n_used, _WAVE, _THREADS)
             if smem > self._mod.smem_max:
                 raise Unsupported(
                     f'the limb uses {n_used} table rows: {smem} bytes of '
                     f'shared memory, over the {self._mod.smem_max} a block '
                     'has')
             self._sums_buffers(nw)
-            self.b_max.write(b_max)
+            self.b_max.write(b_max)  # (b_max stays alive until the read)
             launch('limb_partial', (-(-nw // _WAVE), self.blocks), _THREADS,
                    smem, [
                        ptr(tab),
@@ -283,11 +361,12 @@ class LimbKernel:
                        ptr(pref),
                        ptr(x0),
                        ptr(self.b_max),
+                       ptr(self.n_used),
                        ptr(self.partial),
-                       i32(n_used),
                        i32(self.n_rays),
                        i32(nw),
-                       i32(nw_pad)
+                       i32(nw_pad),
+                       i32(n_used)
                    ])
             launch('limb_reduce', (-(-nw // _REDUCE_THREADS), 1),
                    _REDUCE_THREADS, 0, [ptr(self.partial),
@@ -295,6 +374,132 @@ class LimbKernel:
                        i32(self.blocks),
                        i32(nw)])
             return self.total.read(np.empty(nw, np.float64))
+
+
+def _i32(*shape):
+    return jax.ShapeDtypeStruct(shape, jnp.int32)
+
+
+def _f32(*shape):
+    return jax.ShapeDtypeStruct(shape, jnp.float32)
+
+
+def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
+             max_table_rows=None):
+    """The limb sums at every wavelength, as XLA custom calls: usable inside
+    jax.jit, jax.vmap and jax.lax.map, with every input an operand.
+
+    The same kernels as LimbKernel.sums on the same arrays: the results
+    agree bit for bit when the crossing layout is the model's. The sums run
+    on the table's device, or under a tracer on the default device. Each
+    call allocates its stencils (about 300 bytes per crossing, per vmapped
+    sample). The first call of the process builds the FFI launcher (rt/_ffi).
+
+    A jit program cannot read how many table rows the call uses before it
+    sizes the kernels' shared memory, so it is sized for max_table_rows. If
+    the call uses more rows, every sum is NaN (nothing else can signal it
+    in jit). Shared memory sets the speed: the whole table (the default)
+    runs 2.7x slower than the rows a call uses (production grid, RTX 6000
+    Ada).
+
+    Args:
+        tab: (nT, nP, nw_pad) float32 log10 kappa table on the device.
+        prep: TableOpacity.prepare of the pairs: (m, w_temp, q, w_pres,
+            shift) arrays of the same shape.
+        tav: The pairs' temperatures [K], as many as prep's cells.
+        pref: (nw,) float32 2 h nu^3 / c^2.
+        x0: (nw,) float32 h nu / k [K].
+        idx: (n_rows, <= 4) int the layout's crossing cells, as indices
+            into the flattened prep (Transit3D arrs; Emission3D's
+            _limb_layout).
+        wts: (n_rows, <= 4) their weights [m].
+        area2: (nlat, 2 [limb], nf, 2) float64 each pair's two rays' areas /
+            r_star^2.
+        first: (nf, nt + 1) bool numpy array, which crossings are a folded
+            row's first ray's (Transit3D._limb_geometry). Fixed: it shapes
+            the program.
+        max_table_rows: Most table rows (of nT x nP) a call may use; None:
+            all of them.
+
+    Returns:
+        (nw,) float64 sum over the limb rays of I * (projected area) /
+        r_star^2 [W m^-2 Hz^-1 sr^-1].
+
+    Raises:
+        Unsupported: If the table is not on a GPU, NVRTC is missing, the
+            rows do not fit in a block's shared memory, or there are too
+            many crossings for the kernels' int indices.
+        ValueError: If an argument does not fit the others.
+    """
+    n_t, n_p, nw_pad = tab.shape
+    nw, n_nodes = pref.shape[0], n_t * n_p
+    for name, x in (('tab', tab), ('pref', pref), ('x0', x0)):
+        if x.dtype != jnp.float32:
+            raise ValueError(f'{name} must be float32; it is {x.dtype}')
+    if x0.shape != pref.shape or pref.ndim != 1 or nw_pad < nw:
+        raise ValueError(f'tab {tab.shape}, pref {pref.shape} and x0 '
+                         f'{x0.shape} must be (nT, nP, nw_pad), (nw,) and '
+                         '(nw,) with nw <= nw_pad')
+    if not jax.config.jax_enable_x64:
+        raise ValueError('sums_ffi needs float64 (areas, weights): enable '
+                         'jax_enable_x64, as importing striker does')
+    max_rows = n_nodes if max_table_rows is None else int(max_table_rows)
+    if not 1 <= max_rows <= n_nodes:
+        raise ValueError(f'max_table_rows is {max_table_rows}, must be in '
+                         f'[1, {n_nodes}] (the table\'s rows)')
+    device = _cuda.device_of(tab)
+    if (device is None or device.platform != 'gpu' or
+            not _cuda.nvrtc_available()):
+        raise Unsupported(
+            'the limb kernels need NVRTC and a table on one GPU; the table '
+            f'is on {device or "several devices"}')
+    mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
+    smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS)
+    if smem > mod.smem_max:
+        raise Unsupported(
+            f'{max_rows} table rows need {smem} bytes of shared memory, over '
+            f'the {mod.smem_max} a block has: pass max_table_rows')
+    mod.allow_shared('limb_partial', smem)
+
+    nl = area2.shape[0]
+    plan = _plan(first, nl, first.shape[1] - 1)
+    n_steps, n_rays, n_x = plan.n_steps, plan.n_rays, plan.n_x
+    cell, what, wsum, area = _ordered_layout(idx, wts, area2, plan)
+    cells = _cell_arrays(prep, tav)
+    # A bound that is not finite (T beyond float32) only turns the skip off.
+    bound = _b_bound(cells[5], pref, x0)
+    b_max = jnp.where(jnp.isfinite(bound), bound, _FLT_MAX)
+    fn = mod.fn
+    blocks_x = -(-n_x // _STENCIL_THREADS)
+
+    # `used` and the stencils start at zero: the kernel sets only the rows
+    # and slots it uses.
+    count, node, weight, offset, inv_temp, used = _ffi.launch(
+        fn['limb_stencils'], (blocks_x,), (_STENCIL_THREADS,),
+        (cell, what, wsum, *cells),
+        (_i32(n_steps, n_rays), _i32(n_steps, _SLOTS, n_rays),
+         _f32(n_steps, _SLOTS, n_rays), _f32(n_steps, n_rays),
+         _f32(n_steps, n_rays), _i32(n_nodes)),
+        scalars=(n_x, n_rays, n_p), zero_outputs=True)
+    remap, rows, n_used = _ffi.launch(
+        fn['limb_compact'], (1,), (1,), (used,),
+        (_i32(n_nodes), _i32(n_nodes), _i32(1)), scalars=(n_nodes,))
+    heads, slots = _ffi.launch(
+        fn['limb_pack'], (blocks_x,), (_STENCIL_THREADS,),
+        (count, node, weight, offset, inv_temp, remap),
+        (_i32(n_steps, n_rays, 4), _i32(n_steps, _SLOTS, n_rays, 2)),
+        scalars=(n_x, n_rays))
+    blocks = -(-n_rays // _THREADS)
+    partial, = _ffi.launch(
+        fn['limb_partial'], (-(-nw // _WAVE), blocks), (_THREADS,),
+        (tab, rows, heads, slots, plan.steps, area, pref, x0, b_max, n_used),
+        (jax.ShapeDtypeStruct((blocks, nw), jnp.float64),),
+        scalars=(n_rays, nw, nw_pad, max_rows), shared_bytes=smem)
+    total, = _ffi.launch(
+        fn['limb_reduce'], (-(-nw // _REDUCE_THREADS),), (_REDUCE_THREADS,),
+        (partial,), (jax.ShapeDtypeStruct((nw,), jnp.float64),),
+        scalars=(blocks, nw))
+    return total
 
 
 def release(kernels):

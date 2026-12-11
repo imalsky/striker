@@ -222,7 +222,7 @@ def launch(kernel,
             unless the kernel writes them or zero_outputs is set.
         scalars: Ints passed to the kernel as int32 after the pointers.
         shared_bytes: Dynamic shared memory per block, bytes. Above 48 KiB
-            the kernel needs _cuda.Module.launch's opt-in first.
+            the kernel needs _cuda.Module.allow_shared first.
         zero_outputs: Set every result to zero bytes before each launch
             sequence (once per call, not per batch element).
 

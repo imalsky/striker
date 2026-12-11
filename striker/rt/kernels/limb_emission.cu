@@ -10,6 +10,7 @@ constexpr int kWarp = 32;
 constexpr float kDtauMax = 1.0e30f;    // fast_transit's clip of dtau: keeps 0 x inf out of the products
 constexpr float kTempFloor = 1.0f;     // K, fast_transit's floor of the crossing temperature in B(T)
 constexpr double kLn10 = 2.302585092994045684;
+constexpr long long kQuietNan = 0x7ff8000000000000LL;  // float64 bits
 constexpr float kPlanckXMax = 88.7228f;  // expm1f(x) overflows above it, so fast_transit's B is 0 there
 constexpr float kNegligible = 1.4901161193847656e-8f;  // 2^-26: s x 2^-26 is under a quarter of float32 s's ulp
 
@@ -148,18 +149,27 @@ extern "C" __global__ void limb_pack(Stencils s, const int* __restrict__ remap, 
 // depth so far: its transmission is exp(-tau), as in _limb_kernel. (A running product of 1 + expm1(-dtau) is exactly 0
 // in float32 from dtau ~ 17 on, and one of exp(-dtau) drifts by its roundings.)
 // Grid (ceil(nw / kWave), ceil(n_rays / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
-// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes.
+// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. A launch
+// sized for max_rows rows (a jit program cannot read n_used first) fills partial with NaN instead if n_used[0] is more.
+// Pointer parameters come before the int ones, as the FFI launcher (rt/_ffi.py) passes them.
 extern "C" __global__ void limb_partial(const float* __restrict__ table, const int* __restrict__ list,
                                         const int4* __restrict__ heads, const int2* __restrict__ slots,
                                         const int* __restrict__ steps, const double* __restrict__ area,
                                         const float* __restrict__ pref_all, const float* __restrict__ x0_all,
-                                        const float* __restrict__ b_max_all, double* __restrict__ partial,
-                                        int n_used, int n_rays, int nw, int nw_pad) {
+                                        const float* __restrict__ b_max_all, const int* __restrict__ n_used_ptr,
+                                        double* __restrict__ partial, int n_rays, int nw, int nw_pad, int max_rows) {
   extern __shared__ float smem[];
   __shared__ float pref[kWave], x0[kWave], b_max[kWave];
   float* tile = smem;  // [n_used, kStride] log10 kappa
   const int tid = threadIdx.x;
   const int lam0 = blockIdx.x * kWave;
+  const int n_used = n_used_ptr[0];
+  if (n_used > max_rows) {  // the same for every thread of the block
+    if (tid < kWave && lam0 + tid < nw) {
+      partial[static_cast<long long>(blockIdx.y) * nw + lam0 + tid] = __longlong_as_double(kQuietNan);
+    }
+    return;
+  }
   for (int i = tid; i < n_used * kWave; i += blockDim.x) {
     const int u = i / kWave, j = i % kWave;
     tile[u * kStride + j] = table[static_cast<long long>(list[u]) * nw_pad + min(lam0 + j, nw - 1)];

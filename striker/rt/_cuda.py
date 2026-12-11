@@ -11,6 +11,7 @@ import functools
 import pathlib
 import threading
 
+import jax
 import numpy as np
 
 KERNELS = pathlib.Path(__file__).parent / 'kernels'
@@ -24,6 +25,7 @@ _ATTR_CC_MAJOR, _ATTR_CC_MINOR = 75, 76  # CUdevice_attribute
 _ATTR_MAX_SHARED_OPTIN = 97  # CUdevice_attribute
 _STREAM_NON_BLOCKING = 1  # CU_STREAM_NON_BLOCKING
 _STREAM_LOCK = threading.Lock()
+_WARP = 32  # threads per warp
 
 
 def nvrtc_available():
@@ -34,6 +36,47 @@ def nvrtc_available():
     except ImportError:
         return False
     return True
+
+
+def default_device():
+    """The device JAX places new arrays and jit programs on: the one set
+    by jax.default_device, else the first."""
+    chosen = jax.config.jax_default_device
+    if chosen is None:
+        return jax.devices()[0]
+    if isinstance(chosen, str):  # a platform name
+        return jax.devices(chosen)[0]
+    return chosen
+
+
+def device_of(*arrays):
+    """The one device the arrays live on, or None if they are on several.
+
+    Tracers and host arrays do not name a device: a jit program runs on the
+    default device, which stands for them (and for no arrays at all).
+    jax.default_backend() is no substitute: it ignores jax.default_device,
+    so on a GPU machine it says 'gpu' for arrays that live on the CPU.
+    """
+    devices = set()
+    for x in arrays:
+        if isinstance(x, jax.Array) and not isinstance(x, jax.core.Tracer):
+            devices |= x.devices()
+    if not devices:
+        devices = {default_device()}
+    return next(iter(devices)) if len(devices) == 1 else None
+
+
+def on_gpu(*arrays):
+    """Whether the arrays all live on one GPU (see device_of)."""
+    device = device_of(*arrays)
+    return device is not None and device.platform == 'gpu'
+
+
+def tile_bytes(n_rows, wave, threads):
+    """Dynamic shared memory of a kernel that stages n_rows table rows of
+    wave wavelengths (a row's stride is odd, wave + 1 floats, against bank
+    conflicts) and then reuses them for its block's float64 sums, bytes."""
+    return max(n_rows * (wave + 1) * 4, threads // _WARP * wave * 8)
 
 
 @functools.cache
@@ -176,6 +219,7 @@ class Module:
             cu.cuModuleLoadData(ctypes.byref(module),
                                 cubin(source, f'{cc[0].value}{cc[1].value}')),
             f'loading {source.name}')
+        self._shared_allowed = {}
         self.fn = {}
         for name in names:
             fn = ctypes.c_void_p()
@@ -183,15 +227,24 @@ class Module:
                                          name.encode()), name)
             self.fn[name] = fn
 
-    def launch(self, name, grid, block, smem, args):
-        """Launches kernel name on a (gx, gy) grid of block threads with
-        smem bytes of dynamic shared memory (opting in above 48 KiB); args
-        are ctypes values in the kernel's order."""
-        if smem > BYTES_FREE_SHARED:
+    def allow_shared(self, name, smem):
+        """Lets kernel name use smem bytes of dynamic shared memory per
+        block (a launch above 48 KiB needs this first). The limit only
+        grows, so a launch compiled earlier into a jit program (rt/_ffi.py)
+        stays valid after a smaller eager one."""
+        if smem > max(self._shared_allowed.get(name, 0), BYTES_FREE_SHARED):
+            bind(self.ordinal)
             check(
                 driver().cuFuncSetAttribute(self.fn[name],
                                             _ATTR_MAX_DYNAMIC_SHARED, smem),
                 f'{smem} bytes of shared memory')
+            self._shared_allowed[name] = smem
+
+    def launch(self, name, grid, block, smem, args):
+        """Launches kernel name on a (gx, gy) grid of block threads with
+        smem bytes of dynamic shared memory (opting in above 48 KiB); args
+        are ctypes values in the kernel's order."""
+        self.allow_shared(name, smem)
         argv = (ctypes.c_void_p * len(args))(
             *[ctypes.addressof(a) for a in args])
         check(

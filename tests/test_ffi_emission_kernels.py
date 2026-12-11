@@ -1,0 +1,271 @@
+"""The emission kernels as XLA custom calls (limb_cuda.sums_ffi, column_cuda.flux_ffi), on a GPU.
+
+They launch the same kernels as the eager LimbKernel.sums and column_cuda.start, so the results equal those bit
+for bit (the column flux under jit to a float64 rounding: XLA turns the division by the constant solid angle into a
+multiplication), and equal under jit, vmap and lax.map over vmap. The supported() checks decide from the arrays'
+device. Skipped without a GPU.
+"""
+import types
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from striker.rt import _cuda, column_cuda, column_kernel, fast_transit, limb_cuda
+
+pytestmark = pytest.mark.skipif(jax.default_backend() != 'gpu' or not _cuda.nvrtc_available(),
+                                reason='the emission kernels run on a GPU')
+
+NT_NODES, NP_NODES = 30, 30  # table rows: 900 x 17 x 4 bytes is over a block's 48 KiB of free shared memory
+NW, NW_PAD = 40, 48
+N_SAMPLES = 4
+LIMB_NL, LIMB_NT, LIMB_CELLS = 3, 6, 40
+COL_NLAT, COL_NCOL, COL_NTAU = 2, 5, 7
+C, H, K_B = 2.99792458e8, 6.62607015e-34, 1.380649e-23  # SI
+# The jit program divides by the constant solid angle as a multiplication by its inverse: a few float64 ulp.
+JIT_FLUX_RTOL = 1e-15
+
+
+def _cpu():
+    try:
+        return jax.devices('cpu')[0]
+    except RuntimeError:
+        pytest.skip('JAX has no CPU backend here (JAX_PLATFORMS)')
+
+
+def _same(got, want):
+    return np.asarray(got).tobytes() == np.asarray(want).tobytes()
+
+
+def _table(rng, shape):
+    return rng.uniform(-1.0, 1.0, shape).astype(np.float32)
+
+
+def _limb_sample(rng, tab=None):
+    """A small limb layout: random crossings of 4 cells, some empty, in the (latitude, limb, row, side, crossing)
+    order of Transit3D, with a table (unless given) and the call's own brackets, temperatures and weights."""
+    nl, nt = LIMB_NL, LIMB_NT
+    nf, p = -(-nt // 2), nt + 1
+    n_rows = nl * 2 * nf * 2 * p
+    wts = rng.uniform(0.5, 1.5, (n_rows, 4)).astype(np.float32)
+    wts[rng.random(n_rows) < 0.1] = 0.0
+    wts[:, 3] *= rng.random(n_rows) < 0.5
+    nu = C / np.geomspace(1e-6, 1.2e-5, NW)
+    prep = (rng.integers(0, NT_NODES - 1, LIMB_CELLS).astype(np.int32), rng.random(LIMB_CELLS).astype(np.float32),
+            rng.integers(0, NP_NODES - 1, LIMB_CELLS).astype(np.int32), rng.random(LIMB_CELLS).astype(np.float32),
+            rng.uniform(-2.0, 0.0, LIMB_CELLS).astype(np.float32))
+    return dict(tab=jnp.asarray(_table(rng, (NT_NODES, NP_NODES, NW_PAD))) if tab is None else tab,
+                prep=tuple(jnp.asarray(x) for x in prep),
+                tav=jnp.asarray(rng.uniform(300.0, 3000.0, LIMB_CELLS), jnp.float32),
+                pref=jnp.asarray(2.0 * H * nu**3 / C**2, jnp.float32),
+                x0=jnp.asarray(H * nu / K_B, jnp.float32),
+                idx=jnp.asarray(rng.integers(0, LIMB_CELLS, (n_rows, 4)), jnp.int32),
+                wts=jnp.asarray(wts),
+                area2=jnp.asarray(rng.uniform(0.1, 1.0, (nl, 2, nf, 2))),
+                first=fast_transit.limb_fold(nt)[1])
+
+
+@pytest.fixture(name='limb_case', scope='module')
+def _limb_case():
+    return _limb_sample(np.random.default_rng(0))
+
+
+def _eager_limb(c):
+    kernel = limb_cuda.LimbKernel(c['idx'], c['wts'], c['first'], c['area2'], LIMB_NL, LIMB_NT,
+                                  NT_NODES * NP_NODES, jax.devices()[0])
+    try:
+        return kernel.sums(c['tab'], c['prep'], c['tav'], c['pref'], c['x0'], NW)
+    finally:
+        kernel.close()
+
+
+def _limb_ffi(case, tav, wts, **kwargs):
+    return limb_cuda.sums_ffi(case['tab'], case['prep'], tav, case['pref'], case['x0'], case['idx'], wts,
+                              case['area2'], case['first'], **kwargs)
+
+
+def _column_sample(rng, tab=None):
+    """Small visible columns with layers from thin to opaque, with a table (unless given) and the call's own
+    brackets, path lengths, temperatures and disc weights."""
+    shape = (COL_NLAT, COL_NCOL, COL_NTAU)
+    bracket = (rng.integers(0, NT_NODES - 1, shape).astype(np.int32),
+               rng.integers(0, NP_NODES - 1, shape).astype(np.int32),
+               *(rng.random(shape + (1,)).astype(np.float32) for _ in range(2)),
+               rng.uniform(-1.0, 0.0, shape + (1,)).astype(np.float32))
+    weight = rng.random((COL_NLAT, COL_NCOL))
+    real = np.ones(COL_NCOL, bool)
+    real[-1] = False
+    if tab is None:
+        tab = (jnp.asarray(np.linspace(300.0, 3000.0, NT_NODES), jnp.float32),
+               jnp.asarray(np.linspace(-4.0, 8.0, NP_NODES), jnp.float32),
+               jnp.asarray(np.geomspace(1e-6, 1.2e-5, NW), jnp.float32),
+               jnp.asarray(_table(rng, (NT_NODES, NP_NODES, NW)) - 5.0))
+    return dict(bracket=tuple(jnp.asarray(b) for b in bracket),
+                dl=jnp.asarray(rng.uniform(1e4, 1e6, shape), jnp.float32),
+                ts=jnp.asarray(rng.uniform(300.0, 3000.0, shape), jnp.float32),
+                tab=tab, weight=jnp.asarray(weight), real=jnp.asarray(real), solid=float(weight[:, real].sum()))
+
+
+@pytest.fixture(name='column_case', scope='module')
+def _column_case():
+    return _column_sample(np.random.default_rng(1))
+
+
+def _column_ffi(case, dl, ts, **kwargs):
+    return column_cuda.flux_ffi(case['bracket'], dl, ts, case['tab'], case['weight'], case['real'],
+                                case['solid'], **kwargs)
+
+
+def _samples(x, factors):
+    return x[None] * jnp.asarray(factors, jnp.float32).reshape((-1,) + (1,) * x.ndim)
+
+
+def _map_over_vmap(fn, *batched):
+    """lax.map over groups of two samples, each group one vmap."""
+    grouped = tuple(x.reshape((2, 2) + x.shape[1:]) for x in batched)
+    out = jax.lax.map(lambda args: jax.vmap(fn)(*args), grouped)
+    return out.reshape((-1,) + out.shape[2:])
+
+
+def test_limb_ffi_equals_the_eager_kernel(limb_case):
+    """Checks sums_ffi bit for bit against LimbKernel.sums, eagerly and under jit, and the whole-table shared
+    memory it defaults to (over 48 KiB) against a smaller budget."""
+    c = limb_case
+    want = _eager_limb(c)
+    assert np.all(want > 0)
+    assert _same(_limb_ffi(c, c['tav'], c['wts']), want)
+    assert _same(jax.jit(lambda t, w: _limb_ffi(c, t, w))(c['tav'], c['wts']), want)
+    assert _same(jax.jit(lambda t, w: _limb_ffi(c, t, w, max_table_rows=400))(c['tav'], c['wts']), want)
+
+
+def test_limb_ffi_vmap_and_lax_map_equal_single_calls(limb_case):
+    c = limb_case
+    tavs = _samples(c['tav'], [1.0, 0.9, 1.1, 0.8])
+    wtss = _samples(c['wts'], [1.0, 1.2, 0.9, 1.1])
+    one = jax.jit(lambda t, w: _limb_ffi(c, t, w))
+    want = np.stack([np.asarray(one(t, w)) for t, w in zip(tavs, wtss)])
+    assert len({row.tobytes() for row in want}) == N_SAMPLES
+    run = lambda fn, *args: np.asarray(jax.jit(fn)(*args))
+    both = lambda t, w: _limb_ffi(c, t, w)
+    assert _same(run(jax.vmap(both), tavs, wtss), want)
+    # Only the temperatures batched: the layout is shared.
+    shared = run(jax.vmap(lambda t: _limb_ffi(c, t, c['wts'])), tavs)
+    assert _same(shared[0], one(tavs[0], c['wts']))
+    assert _same(run(lambda t, w: _map_over_vmap(both, t, w), tavs, wtss), want)
+
+
+def test_limb_ffi_row_budget_overflow_gives_nan(limb_case):
+    """Checks that a call using more table rows than max_table_rows returns NaN, not a wrong sum."""
+    c = limb_case
+    out = np.asarray(jax.jit(lambda t, w: _limb_ffi(c, t, w, max_table_rows=1))(c['tav'], c['wts']))
+    assert np.all(np.isnan(out))
+
+
+def test_column_ffi_equals_the_eager_kernel(column_case):
+    """Checks flux_ffi against column_cuda.start: bit for bit eagerly, and under jit to a float64 rounding."""
+    c = column_case
+    want = column_cuda.start(c['bracket'], c['dl'], c['ts'], c['tab'], c['weight'], c['real'],
+                             c['solid']).result()
+    assert np.all(want > 0)
+    assert _same(_column_ffi(c, c['dl'], c['ts']), want)
+    for rows in (None, 400):
+        got = jax.jit(lambda d, t: _column_ffi(c, d, t, max_table_rows=rows))(c['dl'], c['ts'])
+        np.testing.assert_allclose(got, want, rtol=JIT_FLUX_RTOL, atol=0.0)
+
+
+def test_column_ffi_vmap_and_lax_map_equal_single_calls(column_case):
+    c = column_case
+    dls = _samples(c['dl'], [1.0, 1.3, 0.8, 1.1])
+    tss = _samples(c['ts'], [1.0, 0.9, 1.1, 0.8])
+    one = jax.jit(lambda d, t: _column_ffi(c, d, t))
+    want = np.stack([np.asarray(one(d, t)) for d, t in zip(dls, tss)])
+    assert len({row.tobytes() for row in want}) == N_SAMPLES
+    run = lambda fn, *args: np.asarray(jax.jit(fn)(*args))
+    both = lambda d, t: _column_ffi(c, d, t)
+    assert _same(run(jax.vmap(both), dls, tss), want)
+    assert _same(run(lambda d, t: _map_over_vmap(both, d, t), dls, tss), want)
+
+
+def test_column_ffi_row_budget_overflow_gives_nan(column_case):
+    c = column_case
+    out = np.asarray(jax.jit(lambda d, t: _column_ffi(c, d, t, max_table_rows=1))(c['dl'], c['ts']))
+    assert np.all(np.isnan(out))
+
+
+def test_limb_ffi_with_every_input_batched(limb_case):
+    """Checks vmap with each sample's own brackets, temperatures, crossings and areas as jit arguments (so each
+    uses its own rows of the table), against the eager kernel on each."""
+    samples = [_limb_sample(np.random.default_rng(seed), limb_case['tab']) for seed in range(10, 10 + N_SAMPLES)]
+    want = np.stack([_eager_limb(x) for x in samples])
+    assert len({row.tobytes() for row in want}) == N_SAMPLES
+    stack = lambda key: jax.tree.map(lambda *xs: jnp.stack(xs), *(x[key] for x in samples))
+
+    def run(tab, prep, tav, pref, x0, idx, wts, area2):
+        return limb_cuda.sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, limb_case['first'])
+
+    got = jax.jit(jax.vmap(run, in_axes=(None,) + (0,) * 7))(limb_case['tab'], *(
+        stack(key) for key in ('prep', 'tav', 'pref', 'x0', 'idx', 'wts', 'area2')))
+    assert _same(got, want)
+
+
+def test_column_ffi_with_every_input_batched(column_case):
+    """As the limb's, with the disc weights and the solid angle traced as well."""
+    samples = [_column_sample(np.random.default_rng(seed), column_case['tab']) for seed in range(10, 10 + N_SAMPLES)]
+    want = np.stack([column_cuda.start(x['bracket'], x['dl'], x['ts'], x['tab'], x['weight'], x['real'],
+                                       x['solid']).result() for x in samples])
+    assert len({row.tobytes() for row in want}) == N_SAMPLES
+    stack = lambda key: jax.tree.map(lambda *xs: jnp.stack(xs), *(x[key] for x in samples))
+    got = jax.jit(jax.vmap(column_cuda.flux_ffi, in_axes=(0, 0, 0, None, 0, 0, 0)))(
+        stack('bracket'), stack('dl'), stack('ts'), column_case['tab'], stack('weight'), stack('real'),
+        jnp.asarray([x['solid'] for x in samples]))
+    assert _same(got, want)
+
+
+def test_ffi_entry_points_refuse_bad_inputs(limb_case, column_case):
+    lim, c = limb_case, column_case
+    with pytest.raises(ValueError, match='tab must be float32'):
+        _limb_ffi({**lim, 'tab': lim['tab'].astype(jnp.float64)}, lim['tav'], lim['wts'])
+    with pytest.raises(ValueError, match='max_table_rows is 0'):
+        _limb_ffi(lim, lim['tav'], lim['wts'], max_table_rows=0)
+    with pytest.raises(ValueError, match='idx .* must be'):
+        _limb_ffi({**lim, 'idx': lim['idx'][:-1]}, lim['tav'], lim['wts'][:-1])
+    with pytest.raises(ValueError, match='max_table_rows is 901'):
+        _column_ffi(c, c['dl'], c['ts'], max_table_rows=NT_NODES * NP_NODES + 1)
+    with pytest.raises(ValueError, match='must be float32'):
+        _column_ffi(c, c['dl'], c['ts'].astype(jnp.float64))
+    cpu = _cpu()
+    with pytest.raises(limb_cuda.Unsupported, match='need NVRTC and a table on one GPU'):
+        _limb_ffi({**lim, 'tab': jax.device_put(lim['tab'], cpu)}, lim['tav'], lim['wts'])
+    cpu_tab = tuple(jax.device_put(x, cpu) for x in c['tab'])
+    with pytest.raises(column_cuda.Unsupported, match='need NVRTC and a table on one GPU'):
+        _column_ffi({**c, 'tab': cpu_tab}, c['dl'], c['ts'])
+    # A traced table names no device: the default one (here the CPU) decides.
+    with jax.default_device(cpu), pytest.raises(limb_cuda.Unsupported, match='(?i)is on .*cpu'):
+        jax.jit(lambda tab: _limb_ffi({**lim, 'tab': tab}, lim['tav'], lim['wts']))(lim['tab'])
+
+
+def test_supported_follows_the_arrays_device(limb_case, column_case):
+    """Checks that the kernels are used where the arrays live, not where jax.default_backend() says: on a GPU
+    machine, a CPU array under jax.default_device(cpu) gets False (the kernels would read host memory as device
+    pointers). Tracers follow the default device."""
+    cpu = _cpu()
+    model = types.SimpleNamespace(doppler=False, kappa_blend='state', dtype=np.float32)
+    gpu_table, gpu_t = column_case['tab'][3], column_case['ts']
+    cpu_table, cpu_t = jax.device_put(gpu_table, cpu), jax.device_put(gpu_t, cpu)
+    assert column_cuda.supported(gpu_t, gpu_table) and column_kernel.supported(gpu_t, gpu_table)
+    assert limb_cuda.supported(model, None, None, False, table=limb_case['tab'])
+    assert not column_cuda.supported(cpu_t, cpu_table)
+    assert not column_kernel.supported(cpu_t, cpu_table)
+    assert not limb_cuda.supported(model, None, None, False, table=jax.device_put(limb_case['tab'], cpu))
+    # Mixed devices name no device.
+    assert not column_cuda.supported(cpu_t, gpu_table)
+    seen = []
+    jax.jit(lambda t, x: seen.append((column_cuda.supported(t, x), column_kernel.supported(t, x))) or t)(
+        gpu_t, gpu_table)
+    with jax.default_device(cpu):
+        assert jax.default_backend() == 'gpu'  # what the old check decided on
+        assert not column_cuda.supported(cpu_t, cpu_table)
+        jax.jit(lambda t, x: seen.append((column_cuda.supported(t, x), column_kernel.supported(t, x))) or t)(
+            cpu_t, cpu_table)
+    assert seen == [(True, True), (False, False)]
