@@ -89,6 +89,9 @@ BLOCK = 64  # wavelengths per 'block' / 'phases' kernel call
 PLAUSIBLE_ORBITAL_DISTANCE = 1e9
 # Stellar effective temperatures [K] outside which t_star warns.
 PLAUSIBLE_T_STAR = (1000.0, 1e5)
+# Star-planet separation [m] standing for no star: the incident flux
+# (r_star / separation)^2 is then 0 to rounding.
+NO_STAR_ORBITAL_DISTANCE = 1e30
 # What usually makes an emission spectrum non-finite, for the error message.
 _LIKELY_CAUSES = (
     'check t_star [K], the units of r_star, r_planet (or meta["r_bottom"]), '
@@ -214,7 +217,7 @@ EMITTING_RADII = ('limb', 'tau=2/3', 'transit', 'top')
 TAU_EMIT = 2.0 / 3.0
 
 
-def _incident_frac_grid(incident_frac, nlat, nlon):
+def incident_frac_grid(incident_frac, nlat, nlon):
     """Returns incident_frac as a float64 (nlat, nlon) array.
 
     Raises:
@@ -229,7 +232,7 @@ def _incident_frac_grid(incident_frac, nlat, nlon):
                          f'{a.shape}') from err
 
 
-def _stellar_mu(lat, lon, phase, stellar_angle):
+def stellar_mu(lat, lon, phase, stellar_angle):
     """Returns the cosine of the star's zenith angle, (nlat, nlon).
 
     'local': each column's own, cos(lat) cos(lon) (longitude 0 is the
@@ -930,16 +933,35 @@ def _chunk_radius(arrs, T, P, u, v, cpairs, r_deck, start, m, r_planet, band):
     """The 'tau=2/3' radii (q, n) for one wavelength batch of model m."""
     pre = m.prepare(T, P, u, v, arrs=arrs)
     tau = m.tau(T, P, start=start, arrs=arrs, pre=pre, cpairs=cpairs)
-    r_lev = r_planet + jnp.asarray(m.alt)
-    nt = m.ntau
-    # (q, l, limb, nt, n): rays from the top down.
-    tau = tau.reshape(tau.shape[:2] + (2, nt) + tau.shape[-1:])
+    return tau_radius(tau.reshape(tau.shape[:2] + (2, m.ntau) + tau.shape[-1:]),
+                      r_planet + jnp.asarray(m.alt), r_planet, band, r_deck)
+
+
+def tau_radius(tau, r_level, r_planet, band, r_deck):
+    """The radius where a limb ray's chord optical depth reaches 2/3.
+
+    Per latitude and limb, log-interpolated in tau between the levels'
+    rays, then averaged as r^2 around the limb.
+
+    Args:
+        tau: (nphase, nlat, 2, ntau, n) chord optical depth of each limb's
+            rays, from the top down.
+        r_level: (ntau,) radius of each level [m], top first.
+        r_planet: Radius of z = 0 [m].
+        band: (nlat,) the limb arc each latitude stands for [rad].
+        r_deck: Radius below which the opaque deck (or the core) bounds the
+            result [m]: a scalar or (nphase, nlat, 2, 1).
+
+    Returns:
+        (nphase, n) radius [m].
+    """
+    nt = tau.shape[3]
     # The first ray at or above 2/3, and the one above it.
     k = jnp.sum(tau < TAU_EMIT, axis=3)
     k1 = jnp.clip(k, 1, nt - 1)
     t0 = jnp.take_along_axis(tau, (k1 - 1)[:, :, :, None], axis=3)[:, :, :, 0]
     t1 = jnp.take_along_axis(tau, k1[:, :, :, None], axis=3)[:, :, :, 0]
-    r0, r1 = r_lev[k1 - 1], r_lev[k1]
+    r0, r1 = r_level[k1 - 1], r_level[k1]
     # Log-linear in tau between the two rays (linear where tau0 = 0).
     lt0 = jnp.log(jnp.where(t0 > 0, t0, 1.0))
     lt1 = jnp.log(jnp.where(t1 > 0, t1, 1.0))
@@ -1339,7 +1361,7 @@ def setup(atmosphere,
     if np.any(P <= 0):
         raise ValueError('atmosphere has P <= 0 cells')
     radius = r_planet + cell_widths(z).sum()
-    incident_frac = _incident_frac_grid(incident_frac, lat.size, lon.size)
+    incident_frac = incident_frac_grid(incident_frac, lat.size, lon.size)
     _check_spectrum_inputs(r_star, t_star, r_planet, radius, phase,
                            orbital_distance, incident_frac)
     opacity.check_covers(T,
@@ -1433,7 +1455,7 @@ def setup(atmosphere,
         nlon=lon.size,
         phase=phase,
         incident_frac=incident_frac[:, vis],
-        mu_0=_stellar_mu(lat, lon[vis], phase, stellar_angle),
+        mu_0=stellar_mu(lat, lon[vis], phase, stellar_angle),
         r_emit=r_emit,
         limb=limb,
         edge=_doppler_edge(opacity, u, v, r_planet + z.max(),
@@ -1442,7 +1464,7 @@ def setup(atmosphere,
         r_star=r_star,
         # No star: no reflected light.
         orb_sep=float(orbital_distance)
-        if orbital_distance is not None else 1e30,
+        if orbital_distance is not None else NO_STAR_ORBITAL_DISTANCE,
         wl=np.asarray(opacity.lambdas, float),
         tab=tab,
         T=(jnp.asarray if early is None else early.on_device)(T_cells, dtype),
@@ -1671,6 +1693,21 @@ def _check_spectrum_inputs(r_star, t_star, r_planet, radius, phase,
                       't_star=%g K is outside %g-%g K: is it in kelvin?',
                       t_star, *PLAUSIBLE_T_STAR)
     _check_phase(phase)
+    check_irradiation(r_star, orbital_distance, incident_frac)
+
+
+def check_irradiation(r_star, orbital_distance, incident_frac):
+    """Checks the arguments that set the starlight on the planet.
+
+    Args:
+        r_star: Stellar radius [m].
+        orbital_distance: Star-planet separation [m], or None.
+        incident_frac: The incident-flux factor, an array.
+
+    Raises:
+        ValueError: If orbital_distance is not finite or not larger than
+            r_star, or incident_frac is not in [0, 1].
+    """
     if orbital_distance is not None:
         if not np.isfinite(orbital_distance) or orbital_distance <= r_star:
             raise ValueError(
@@ -1758,15 +1795,12 @@ def _block_kappa(start, n, br, opacity_log10_table):
     return jnp.moveaxis(10.0**(c0 * (1 - wt) + c1 * wt + shift), -1, 0)
 
 
-@functools.partial(jax.jit, static_argnames=('opts',))
-def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
-                  incident_frac, mu_0, stellar_temperature, r_star, orb_sep,
-                  v_los, clouds, opts):
-    """Solves one wavelength at a time, looking up opacity per cell.
+def scattering_solve(k_gas, cloud_sums, dl, temperature_solve, wl, phase,
+                     incident_frac, mu_0, star, opts):
+    """Solves columns of gas plus clouds with the full two-stream.
 
-    The opacity is looked up at each cell's own (Doppler-shifted)
-    wavelength. With clouds, every cell's extinction is gas + clouds, and
-    its single-scattering albedo and asymmetry are
+    Every cell's extinction is gas + clouds, and its single-scattering
+    albedo and asymmetry are
 
         w0 = sum_c kappa_c albedo_c / kappa_total
              (the gas absorbs; capped at 1 - 1e-6, where the two-stream
@@ -1775,6 +1809,55 @@ def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
              (opts.g0_weighting == 'scattering')
           or sum_c kappa_c g_c / kappa_total
              ('extinction': the C code's convention)
+
+    Args:
+        k_gas: (...cells...) gas extinction [1/m], in the solve's precision.
+        cloud_sums: (k_ext, k_sca, g_sum), each (...cells...) [1/m]: the
+            clouds' summed extinction, scattering and asymmetry-weighted
+            scattering (clouds_lib.cell_optics).
+        dl: Path length through each cell toward the observer [m].
+        temperature_solve: (...cells...) temperatures [K] in the solve's
+            precision.
+        wl: Wavelength [m].
+        phase: Orbital phase [deg].
+        incident_frac: Factor the starlight is scaled by, per column.
+        mu_0: Cosine of the star's zenith angle, per column.
+        star: (stellar temperature [K], stellar radius [m], star-planet
+            separation [m]).
+        opts: The static Options (g0_weighting, reflected, delta_eddington).
+
+    Returns:
+        (thermal, reflected) intensity, each (...columns...).
+    """
+    k_ext, k_sca, g_sum = cloud_sums
+    k_tot = k_gas + k_ext
+    w0 = jnp.minimum(k_sca / jnp.where(k_tot > 0, k_tot, 1.0), 1.0 - 1e-6)
+    weight = k_sca if opts.g0_weighting == 'scattering' else k_tot
+    g0 = g_sum / jnp.where(weight > 0, weight, 1.0)
+    return two_stream.two_stream((k_tot * dl).astype(temperature_solve.dtype),
+                                 w0,
+                                 g0,
+                                 temperature_solve,
+                                 wl,
+                                 phase,
+                                 incident_frac,
+                                 star[0],
+                                 star[1],
+                                 star[2],
+                                 reflected=opts.reflected,
+                                 mu_0=mu_0,
+                                 delta_eddington=opts.delta_eddington)
+
+
+@functools.partial(jax.jit, static_argnames=('opts',))
+def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
+                  incident_frac, mu_0, stellar_temperature, r_star, orb_sep,
+                  v_los, clouds, opts):
+    """Solves one wavelength at a time, looking up opacity per cell.
+
+    The opacity is looked up at each cell's own (Doppler-shifted)
+    wavelength. With clouds, every cell's extinction is gas + clouds
+    (scattering_solve).
 
     Args:
         temperature: The cells' temperatures for the opacity lookup.
@@ -1822,26 +1905,12 @@ def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
 
     def step(x):  # pylint: disable=function-redefined
         wl, ext, alb, g = x
-        k_ext, k_sca, g_sum = clouds_lib.cell_optics(fields, bins, a_scale,
-                                                     g_scale, ext, alb, g,
-                                                     opts.g0_weighting)
-        k_tot = gas_kappa(wl).astype(solve_dtype) + k_ext
-        w0 = jnp.minimum(k_sca / jnp.where(k_tot > 0, k_tot, 1.0), 1.0 - 1e-6)
-        weight = k_sca if opts.g0_weighting == 'scattering' else k_tot
-        g0 = g_sum / jnp.where(weight > 0, weight, 1.0)
-        return two_stream.two_stream((k_tot * dl).astype(solve_dtype),
-                                     w0,
-                                     g0,
-                                     temperature_solve,
-                                     wl,
-                                     phase,
-                                     incident_frac,
-                                     stellar_temperature,
-                                     r_star,
-                                     orb_sep,
-                                     reflected=opts.reflected,
-                                     mu_0=mu_0,
-                                     delta_eddington=opts.delta_eddington)
+        sums = clouds_lib.cell_optics(fields, bins, a_scale, g_scale, ext, alb,
+                                      g, opts.g0_weighting)
+        return scattering_solve(
+            gas_kappa(wl).astype(solve_dtype), sums, dl, temperature_solve, wl,
+            phase, incident_frac, mu_0, (stellar_temperature, r_star, orb_sep),
+            opts)
 
     return jax.lax.map(step, (wls, ext_t, alb_t, g_t),
                        batch_size=opts.batch_size)

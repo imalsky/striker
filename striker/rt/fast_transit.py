@@ -1090,6 +1090,66 @@ def _cloud_kappa(cpairs, start, n):
     return (f[..., None] * rows).sum(axis=0)
 
 
+def crossing_dtau(cell_ln_kappa, klin, idx, wts, log_blend, gas=None):
+    """Each crossing's optical depth (n_rows, n) for one phase.
+
+    Args:
+      cell_ln_kappa: c -> (n_rows, n) gas ln kappa of every crossing's
+        cell c (unused if gas is given).
+      klin: None, or (nlat * A, n) cloud extinction [1/m], blended
+        linearly.
+      idx: (n_rows, width) cell indices (crossing_rows).
+      wts: (n_rows, width) cell weights (path weight x bilinear weight).
+      log_blend: Blend the gas between a crossing's cells in ln kappa (a
+        geometric mean), else linearly.
+      gas: None, or the gas's (n_rows, n) optical depths already computed
+        (kappa_blend='state').
+    """
+    width = idx.shape[-1]
+    if gas is not None:
+        dtau = gas
+    elif log_blend:
+        wsum = wts.sum(-1)
+        pos = wsum > 0
+        what = jnp.where(pos[:, None],
+                         wts / jnp.where(pos, wsum, 1.0)[:, None], 0.0)
+        mix = sum(what[:, c, None] * cell_ln_kappa(c) for c in range(width))
+        dtau = wsum[:, None] * jnp.exp(mix)
+    else:
+        dtau = sum(wts[:, c, None] * jnp.exp(cell_ln_kappa(c))
+                   for c in range(width))
+    if klin is not None:
+        dtau = dtau + sum(wts[:, c, None] * klin[idx[:, c]]
+                          for c in range(width))
+    return dtau
+
+
+def ray_sums(dtau, first, nlat, precision='highest'):
+    """Sums each ray's crossings: (n_rows, n) -> (nlat, 2 ntau, n).
+
+    Args:
+      dtau: (n_rows, n) crossing optical depths (crossing_dtau), in the
+        rows' order (crossing_rows).
+      first: (nf, ntau + 1) 1 / 0 (or bool), which crossings are ray r's
+        (limb_fold).
+      nlat: Number of latitudes.
+      precision: The sums' matrix-product precision.
+
+    Returns:
+      (nlat, 2 ntau, n): rows [east levels, west levels], rays from the top
+      down.
+    """
+    nf, nt = first.shape[0], first.shape[1] - 1
+    d = dtau.reshape(nlat, 2, nf, 2, nt + 1, -1).sum(axis=3)
+    in_a = jnp.asarray(first, d.dtype)
+    ia = jnp.einsum('fp,lkfpn->lkfn', in_a, d, precision=precision)
+    ib = jnp.einsum('fp,lkfpn->lkfn', 1.0 - in_a, d, precision=precision)
+    # Rays 0..nf-1 are the rows' first rays; nt-1-r their second (with nt
+    # odd the middle ray pairs with itself and its second copy is 0).
+    rays = jnp.concatenate([ia, ib[:, :, :nt - nf][:, :, ::-1]], axis=2)
+    return rays.reshape(nlat, 2 * nt, -1)
+
+
 def _cell_los(vs, vc, idx, xlon, phase, obs):
     """Each crossing cell's line-of-sight velocity [m/s] (n_rows, width).
 
@@ -1540,19 +1600,8 @@ class Transit3D:
 
         Rows [east levels, west levels], rays from the top down.
         """
-        nl, nt = self.nlat, self.ntau
-        in_a, nf = self._fold_static()
-        d = dtau.reshape(nl, 2, nf, 2, nt + 1, -1).sum(axis=3)
-        in_a = jnp.asarray(in_a, d.dtype)
-        ia = jnp.einsum('fp,lkfpn->lkfn', in_a, d, precision=self.precision)
-        ib = jnp.einsum('fp,lkfpn->lkfn',
-                        1.0 - in_a,
-                        d,
-                        precision=self.precision)
-        # Rays 0..nf-1 are the rows' first rays; nt-1-r their second (with nt
-        # odd the middle ray pairs with itself and its second copy is 0).
-        rays = jnp.concatenate([ia, ib[:, :, :nt - nf][:, :, ::-1]], axis=2)
-        return rays.reshape(nl, 2 * nt, -1)
+        return ray_sums(dtau, self._fold_static()[0], self.nlat,
+                        self.precision)
 
     def _kappa_parts(self, pre, arrs, start, cpairs=None, gas=None):
         """The pairs' opacities for one wavelength batch.
@@ -1691,23 +1740,8 @@ class Transit3D:
             computed (kappa_blend='state': _state_gas_dtau).
           sh: With Doppler, _cell_shifts(...) of this phase.
         """
-        if gas is not None:
-            dtau = gas
-        elif self.kappa_blend == 'log':
-            wsum = wts.sum(-1)
-            pos = wsum > 0
-            what = jnp.where(pos[:, None],
-                             wts / jnp.where(pos, wsum, 1.0)[:, None], 0.0)
-            mix = sum(what[:, c, None] * self._cell_rows(lk, idx, sh, c)
-                      for c in range(self.width))
-            dtau = wsum[:, None] * jnp.exp(mix)
-        else:
-            dtau = sum(wts[:, c, None] * jnp.exp(self._cell_rows(lk, idx, sh, c))
-                       for c in range(self.width))
-        if klin is not None:
-            dtau = dtau + sum(wts[:, c, None] * klin[idx[:, c]]
-                              for c in range(self.width))
-        return dtau
+        return crossing_dtau(lambda c: self._cell_rows(lk, idx, sh, c), klin,
+                             idx, wts, self.kappa_blend == 'log', gas)
 
     def _tau_batch(self, lnk, klin, arrs, pre=None, start=None):
         """Optical depths (nphase, nlat, 2 ntau, n) from the pairs' opacities.

@@ -227,16 +227,40 @@ class RMClouds:
             rm_clouds.remap_species(tau, z_nat, altitude),
             rm_clouds.mie_rows(pressure_pa, self._table_pressure_pa))
 
-    def __call__(self, cloud_state, start, n, arrs=None):
-        """The clouds' optics of a wavelength batch, per cell.
+    def cell_sums(self, cloud_state, start, n, arrs=None):
+        """The clouds' summed optics of a wavelength batch, per cell.
 
         Args:
-          cloud_state: A CloudState from state().
+          cloud_state: A CloudState from state(), or the same with a subset
+            of the columns.
           start: First padded wavelength of the batch.
           n: Number of wavelengths.
           arrs: pad()'s arrays (default self.arrs). Pass them explicitly
             inside jitted functions, so they are arguments rather than
             compiled-in constants.
+
+        Returns:
+          (k_ext, k_sca, g_sum), each (nlat, nlon, nlev, n) [1/m]: the
+          summed extinction, the summed scattering, and the sum over
+          species of g weighted by scattering (default) or by extinction
+          (asymmetry_weighting). These are the arguments of
+          rt.emission.scattering_solve.
+        """
+        arrs = self.arrs if arrs is None else arrs
+        fields = cloud_state.extinction
+        bins = jnp.broadcast_to(cloud_state.row, fields.shape)
+        ones = jnp.ones(fields.shape, fields.dtype)
+        tables = [
+            lax.dynamic_slice_in_dim(arrs[k], start, n, axis=2)
+            for k in ('ext', 'albedo', 'asymmetry')
+        ]
+        return clouds_lib.cell_optics(fields, bins, ones, ones, *tables,
+                                      self.asymmetry_weighting)
+
+    def __call__(self, cloud_state, start, n, arrs=None):
+        """The clouds' optics of a wavelength batch, per cell.
+
+        Args: as cell_sums.
 
         Returns:
           (extinction, albedo, asymmetry), each (nlat, nlon, nlev, n): the
@@ -248,16 +272,7 @@ class RMClouds:
           (gas + extinction). Add the gas to the extinction to get
           w0 = albedo * extinction / total, as the forward emission does.
         """
-        arrs = self.arrs if arrs is None else arrs
-        fields = cloud_state.extinction
-        bins = jnp.broadcast_to(cloud_state.row, fields.shape)
-        ones = jnp.ones(fields.shape, fields.dtype)
-        tables = [
-            lax.dynamic_slice_in_dim(arrs[k], start, n, axis=2)
-            for k in ('ext', 'albedo', 'asymmetry')
-        ]
-        k_ext, k_sca, g_sum = clouds_lib.cell_optics(
-            fields, bins, ones, ones, *tables, self.asymmetry_weighting)
+        k_ext, k_sca, g_sum = self.cell_sums(cloud_state, start, n, arrs)
         weight = k_sca if self.asymmetry_weighting == 'scattering' else k_ext
         albedo = k_sca / jnp.where(k_ext > 0, k_ext, 1.0)
         asymmetry = g_sum / jnp.where(weight > 0, weight, 1.0)

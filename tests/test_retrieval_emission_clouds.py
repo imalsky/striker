@@ -1,0 +1,437 @@
+"""Emission3D with Roman & Rauscher clouds and reflected starlight.
+
+The references are the forward spectra.emission (slant_sampling=False) on the
+same atmosphere, with the clouds placed by the same functions: RMClouds.state
+gives each species' extinction on the sample's levels, and the forward code
+gets it as a BinnedCloud with the same Mie tables. The synthetic Mie tables
+are those of tests/data/rm_clouds_columns.npz.
+"""
+import os
+
+import jax
+import jax.numpy as jnp
+import jax.test_util
+import numpy as np
+import pytest
+
+import analytic_emission as ae
+from striker import spectra
+from striker.atmosphere import clouds as clouds_lib
+from striker.atmosphere import rm_clouds
+from striker.opacity import table
+from striker.retrieval import clouds as rclouds
+from striker.retrieval import state as state_lib
+from striker.retrieval.emission import Emission3D
+from striker.rt import emission as forward_emission
+from striker.rt import fast_transit
+from striker.rt import two_stream
+from striker.utils import constants
+
+REF = os.path.join(os.path.dirname(__file__), 'data', 'rm_clouds_columns.npz')
+SPECIES = ['KCl', 'ZnS', 'MnS', 'Mg2SiO4', 'Fe', 'Al2O3']
+GAS_CONSTANT, MTLX, LAYERS, MET, QEXT_REFERENCE = 3523.0, 0.7, 6, 1.0, 2
+NLAT, NLON, NLEV, Z_TOP = 8, 16, 20, 1.2e7
+LAM = np.array([0.5e-6, 0.8e-6, 1.2e-6, 2e-6])
+T_STAR = 5000.0
+PHASES = [0.0, 70.0, 180.0]
+GRAVITY = 6.0
+
+
+def _hot(lat, lon, z):
+    return (900.0 + 900.0 * np.exp(-z / 2e6) + 150.0 * np.cos(np.radians(lon)) +
+            100.0 * np.sin(np.radians(lat)))
+
+
+@pytest.fixture(scope='module')
+def ref():
+    return dict(np.load(REF))
+
+
+@pytest.fixture(scope='module')
+def mie_dir(ref, tmp_path_factory):
+    """Writes the reference's Mie tables as the files read_mie_tables reads."""
+    d = tmp_path_factory.mktemp('mie')
+    np.savetxt(d / 'pressure_array_for_cloud_scattering_data_in_pascals.txt',
+               ref['p_tab'])
+    np.savetxt(d / 'wavelength_array_for_cloud_scattering_data_in_microns.txt',
+               ref['w_tab'])
+    for s in SPECIES:
+        for q in ('qext', 'pi0', 'gg'):
+            np.savetxt(d / f'{s}_wav_{q}.txt', ref[f'mie_{s}_{q}'])
+    return str(d)
+
+
+@pytest.fixture(scope='module')
+def atm():
+    return ae.atmosphere(NLAT, NLON, NLEV, _hot, Z_TOP)
+
+
+SIGMA = np.array([1e-31, 1e-30, 1e-29, 1e-28])  # cross sections [m^2]
+
+
+def _table(lam, sigma):
+    """kappa = sigma(wavelength) P / (k T), as analytic_emission's."""
+    temps = np.arange(50.0, 4001.0, 2.0)
+    pressures = np.logspace(-30, 9, 79)
+    log_k = (np.log10(sigma)[None, None, :] +
+             np.log10(pressures)[None, :, None] -
+             np.log10(ae.K_B * temps)[:, None, None])
+    return table.OpacityTable(temps, pressures, lam, log_k)
+
+
+@pytest.fixture(scope='module')
+def opac():
+    return _table(LAM, SIGMA)
+
+
+def _native(ref, nlat=NLAT, nlon=NLON):
+    """The native columns, deepest level first: (temperature, altitude).
+
+    Hot columns whose temperature varies with longitude, on the reference's
+    native levels, so that several species condense.
+    """
+    lon = np.radians(np.arange(nlon) * 360.0 / nlon)
+    t_profile = ref['T'][0, 0][::-1]
+    temperature = (t_profile[None, None] *
+                   (1.0 + 0.1 * np.cos(lon))[None, :, None] *
+                   np.ones((nlat, 1, 1)))
+    altitude = np.broadcast_to(ref['z_nat'][0, 0][::-1],
+                               temperature.shape).copy()
+    return temperature, altitude
+
+
+def _clouds(ref, mie_dir, wavelength_um, **kw):
+    return rclouds.RMClouds(mie_dir,
+                            ref['p_bar'][::-1] * 1e5,
+                            ref['molef'],
+                            MTLX,
+                            LAYERS,
+                            MET,
+                            GAS_CONSTANT,
+                            wavelength_um,
+                            qext_reference=QEXT_REFERENCE,
+                            dtype=np.float64,
+                            **kw)
+
+
+def _model(atm, opac, clouds, dtype=np.float64, phases=PHASES, **kw):
+    provider = fast_transit.TableOpacity(opac.log10_kappa,
+                                         opac.temperatures,
+                                         opac.pressures_log10,
+                                         dtype=dtype)
+    return Emission3D(atm.lat,
+                      atm.lon,
+                      atm.z.size,
+                      ae.R_STAR,
+                      T_STAR,
+                      phases,
+                      opac.wavelength_um,
+                      provider,
+                      1.0,
+                      dtype=dtype,
+                      clouds=clouds,
+                      **kw)
+
+
+def _state(atm, scale=1.0):
+    state = state_lib.from_atmosphere(atm, ae.R0)
+    return state_lib.AtmosphereState(scale * state.temperature,
+                                     state.pressure_pa, state.vel_ew,
+                                     state.vel_ns, state.altitude,
+                                     state.r_planet)
+
+
+def _cloud_state(ref, clouds, state, scale=1.0):
+    """The sample's clouds on its levels, from its native temperatures."""
+    temperature, altitude = _native(ref, *state.temperature.shape[:2])
+    return clouds.state(scale * temperature, altitude, state.altitude,
+                        state.pressure_pa, GRAVITY)
+
+
+def _forward_clouds(mie_dir, ref, clouds, cloud_state):
+    """The forward code's BinnedClouds for a CloudState."""
+    return [
+        clouds_lib.BinnedCloud(np.asarray(cloud_state.extinction[i]),
+                               np.asarray(cloud_state.row),
+                               *rm_clouds.read_mie_tables(mie_dir, name),
+                               ref['w_tab'], name)
+        for i, name in enumerate(clouds.species)
+    ]
+
+
+def _star_flux(lam):
+    return np.pi * np.asarray(two_stream.planck_nu(constants.C / lam, T_STAR))
+
+
+def _forward(atm, opac, phase, forward_clouds, dtype=np.float64, **kw):
+    return spectra.emission(atm,
+                            opac,
+                            ae.R_STAR,
+                            T_STAR,
+                            phase=phase,
+                            dtype=dtype,
+                            slant_sampling=False,
+                            clouds=forward_clouds,
+                            verbose=False,
+                            **kw)
+
+
+@pytest.fixture
+def forward_log_blend(monkeypatch):
+    """The forward radii's gas blend set to the limb kernel's (ln kappa):
+    Emission3D uses the limb's blend for the reflected light's radius."""
+    monkeypatch.setattr(fast_transit, 'DEFAULT_KAPPA_BLEND', 'log')
+
+
+# name -> the clouds' weighting, Emission3D's and spectra.emission's keywords,
+# the model's dtype and the tolerance of the disc's flux (the lookup's
+# rounding in float32).
+CASES = {
+    'scattering': ('scattering', {}, {}, np.float64, 1e-12),
+    'extinction': ('extinction',
+                   dict(delta_eddington=False,
+                        stellar_angle='phase',
+                        incident_frac=0.5),
+                   dict(delta_eddington=False,
+                        stellar_angle='phase',
+                        incident_frac=0.5), np.float64, 1e-12),
+    'float32': ('scattering', {}, {}, np.float32, 1e-5),
+}
+
+
+@pytest.mark.parametrize('case', CASES)
+def test_disc_and_limb_match_forward_with_clouds_and_reflected_light(
+        atm, opac, ref, mie_dir, forward_log_blend, case):
+    """With RM clouds and orbital_distance, the disc's thermal flux, its
+    reflected light and the limb equal spectra.emission, at three phases.
+
+    The thermal disc is the same solve (float64, whatever the model's
+    dtype): 1e-12 in float64, the lookup's rounding in float32. The
+    reflected light is the same solve spread over the tau = 2/3 radius of
+    the limb's chords: it is the difference between the models with and
+    without orbital_distance, against the forward reflected flux times
+    emitting_radii (the forward radii with the limb kernel's gas blend: the
+    default 'state' blend moves the reflected light by 5e-7 to 2e-6). The limb to
+    1e-7 of the peak (float32 kernel). The cases use both weightings of the
+    asymmetry, and the other options of the starlight.
+    """
+    weighting, kw, fwd_kw, dtype, tol = CASES[case]
+    star_kw = dict(kw, orbital_distance=ae.ORBIT)
+    state64 = _state(atm)
+    state = state64.astype(dtype)
+    clouds = _clouds(ref, mie_dir, opac.wavelength_um,
+                     asymmetry_weighting=weighting)
+    cloud_state = _cloud_state(ref, clouds, state64)
+    with_star = _model(atm, opac, clouds, dtype, **star_kw)
+    without = _model(
+        atm, opac,
+        _clouds(ref, mie_dir, opac.wavelength_um,
+                asymmetry_weighting=weighting), dtype, **kw)
+    got = with_star.model(state, cloud_state=cloud_state)
+    dark = without.model(state, cloud_state=cloud_state)
+    reflected_ppm = np.asarray(got.disc_ppm - dark.disc_ppm)
+    forward_clouds = _forward_clouds(mie_dir, ref, clouds, cloud_state)
+    f_star = _star_flux(LAM)
+    for q, phase in enumerate(PHASES):
+        fwd = _forward(atm,
+                       opac,
+                       phase,
+                       forward_clouds,
+                       dtype=dtype,
+                       orbital_distance=ae.ORBIT,
+                       asymmetry_weighting=weighting,
+                       **fwd_kw)
+        radius = forward_emission.emitting_radii(atm,
+                                                 opac,
+                                                 ae.R_STAR,
+                                                 ae.R0, [phase],
+                                                 clouds=forward_clouds)[0]
+        thermal = 1e6 * fwd.thermal_flux * (ae.R0 / ae.R_STAR)**2 / f_star
+        reflected = (1e6 * fwd.reflected_flux * (radius / ae.R_STAR)**2 /
+                     f_star)
+        limb = fwd.fp_fs_ppm - thermal - reflected
+        peak = np.abs(fwd.fp_fs_ppm).max()
+        np.testing.assert_allclose(dark.disc_ppm[q], thermal, rtol=tol,
+                                   atol=tol * peak)
+        np.testing.assert_allclose(reflected_ppm[q], reflected,
+                                   rtol=max(tol, 1e-7), atol=1e-9 * peak)
+        np.testing.assert_allclose(got.limb_ppm[q], limb, rtol=1e-7,
+                                   atol=1e-7 * peak)
+        np.testing.assert_allclose(got.fp_fs_ppm[q], fwd.fp_fs_ppm,
+                                   rtol=max(tol, 1e-6), atol=1e-6 * peak)
+        # The test can fail: the starlight is a large share of the signal
+        # at the shortest wavelength where the star lights the disc (the
+        # 'phase' angle lights it only between quadratures).
+        lit = phase == 180.0 or (phase == 70.0 and
+                                 fwd_kw.get('stellar_angle') != 'phase')
+        if lit:
+            assert reflected[0] / fwd.fp_fs_ppm[0] > 0.1
+        else:
+            assert np.all(reflected == 0.0)
+        # And the clouds change the thermal flux.
+        clear = _forward(atm, opac, phase, [], dtype=dtype)
+        assert np.abs(1.0 - fwd.thermal_flux / clear.thermal_flux).max() > 1e-2
+
+
+def test_jit_vmap_and_lax_map_equal_an_eager_call(atm, opac, ref, mie_dir):
+    """jit, vmap and lax.map over two samples (their own temperatures and
+    cloud states, the arrays passed as arguments) give the eager numbers:
+    the disc to 1e-12, the limb to 1e-6 of the peak."""
+    clouds = _clouds(ref, mie_dir, opac.wavelength_um)
+    model = _model(atm, opac, clouds, orbital_distance=ae.ORBIT)
+    samples = [_state(atm, scale) for scale in (1.0, 0.9)]
+    cloud_states = [
+        _cloud_state(ref, clouds, s, scale)
+        for s, scale in zip(samples, (1.0, 0.9))
+    ]
+    stack = lambda a, b: jax.tree_util.tree_map(lambda x, y: jnp.stack([x, y]),
+                                                a, b)
+    batch = (stack(*samples), stack(*cloud_states))
+
+    def call(state, cloud_state, arrs, cloud_arrs):
+        return model.model(state, arrs=arrs, cloud_state=cloud_state,
+                           cloud_arrs=cloud_arrs)
+
+    arrays = (model.arrs, model.cloud_arrs)
+    eager = [call(s, c, *arrays) for s, c in zip(samples, cloud_states)]
+    mapped = (jax.vmap(call, in_axes=(0, 0, None, None)),
+              lambda *a: jax.lax.map(lambda sc: call(*sc, *a[2:]),
+                                     (a[0], a[1])),
+              jax.jit(jax.vmap(call, in_axes=(0, 0, None, None))))
+    for fn in mapped:
+        got = fn(*batch, *arrays)
+        for i, expected in enumerate(eager):
+            peak = np.abs(expected.fp_fs_ppm).max()
+            np.testing.assert_allclose(got.disc_ppm[i], expected.disc_ppm,
+                                       rtol=1e-12, atol=1e-12 * peak)
+            np.testing.assert_allclose(got.limb_ppm[i], expected.limb_ppm,
+                                       rtol=1e-6, atol=1e-6 * peak)
+    # The samples differ, so the batch axis is really mapped.
+    assert np.abs(eager[0].disc_ppm / eager[1].disc_ppm - 1).max() > 1e-3
+
+
+@pytest.mark.parametrize('part', ['disc_ppm', 'limb_ppm'])
+def test_gradients_with_clouds_and_reflected_light(ref, mie_dir, part):
+    """Reverse-mode gradients of the disc (thermal, scattering clouds and
+    reflected light spread over the tau = 2/3 radius) and of the limb with
+    respect to temperature, ln pressure and an altitude scale agree with
+    central differences (jax.test_util.check_grads, order 1, float64) and
+    are finite. The clouds are recomputed from the sample inside the
+    function (RMClouds.state), so the native temperature's scale is one more
+    argument.
+
+    The grid is small, as in test_retrieval_emission's gradient test.
+    """
+    atm = ae.atmosphere(4, 8, 8, _hot, Z_TOP)
+    opac = _table(LAM[1::2], SIGMA[1::2])
+    clouds = _clouds(ref, mie_dir, opac.wavelength_um)
+    model = _model(atm, opac, clouds, phases=[70.0, 180.0],
+                   orbital_distance=ae.ORBIT)
+    state = _state(atm)
+    native_temperature, native_altitude = _native(
+        ref, *state.temperature.shape[:2])
+
+    def result(temperature, ln_pressure, scale, native_scale):
+        s = state_lib.AtmosphereState(temperature, jnp.exp(ln_pressure),
+                                      state.vel_ew, state.vel_ns,
+                                      scale * state.altitude, state.r_planet)
+        cloud_state = clouds.state(native_scale * native_temperature,
+                                   native_altitude, s.altitude, s.pressure_pa,
+                                   GRAVITY)
+        return getattr(model.model(s, cloud_state=cloud_state), part)
+
+    args = (state.temperature, jnp.log(state.pressure_pa),
+            jnp.ones_like(state.altitude), jnp.ones(()))
+    assert float(clouds.state(native_temperature, native_altitude,
+                              state.altitude, state.pressure_pa,
+                              GRAVITY).extinction.max()) > 0
+    grads = jax.jacrev(result, argnums=(0, 1, 2, 3))(*args)
+    for g in grads:
+        assert np.all(np.isfinite(np.asarray(g)))
+        assert np.abs(np.asarray(g)).max() > 0
+    jax.test_util.check_grads(lambda t, p: result(t, p, *args[2:]),
+                              args[:2],
+                              order=1,
+                              modes=['rev'],
+                              atol=1e-5,
+                              rtol=1e-5)
+    # The limb's altitude differences are noisy (see test_retrieval_emission).
+    jax.test_util.check_grads(lambda sc: result(*args[:2], sc, args[3]),
+                              args[2:3],
+                              order=1,
+                              modes=['rev'],
+                              eps=1e-3,
+                              atol=2e-4,
+                              rtol=2e-4)
+    jax.test_util.check_grads(lambda sc: result(*args[:3], sc),
+                              args[3:],
+                              order=1,
+                              modes=['rev'],
+                              atol=1e-5,
+                              rtol=1e-5)
+
+
+def test_memory_estimate_bounds_the_cloudy_program(atm, opac, ref, mie_dir):
+    """The model's per-wavelength working-memory estimate is above the
+    measured growth of the compiled program's temporaries with the chunk,
+    with clouds and reflected light (float32 and float64)."""
+    for dtype in (np.float32, np.float64):
+        temps = []
+        for chunk in (2, 4):
+            clouds = _clouds(ref, mie_dir, opac.wavelength_um)
+            model = _model(atm, opac, clouds, dtype=dtype, chunk=chunk,
+                           orbital_distance=ae.ORBIT)
+            state = _state(atm).astype(dtype)
+            cloud_state = _cloud_state(ref, clouds, state)
+            compiled = jax.jit(model.model).lower(
+                state, cloud_state=cloud_state).compile()
+            temps.append(compiled.memory_analysis().temp_size_in_bytes)
+        assert (temps[1] - temps[0]) / 2 <= model._memory_per_wavelength()
+
+
+def test_arguments_are_checked_and_a_clear_atmosphere_reflects_nothing(
+        atm, opac, ref, mie_dir):
+    """The model refuses clouds that do not match its construction, and a
+    bad starlight; without clouds orbital_distance changes nothing (the gas
+    does not scatter), as in the forward code."""
+    state = _state(atm)
+    clouds = _clouds(ref, mie_dir, opac.wavelength_um)
+    cloud_state = _cloud_state(ref, clouds, state)
+    cloudy = _model(atm, opac, clouds)
+    with pytest.raises(ValueError, match='cloud_state'):
+        cloudy.model(state)
+    clear = _model(atm, opac, None)
+    with pytest.raises(ValueError, match='without clouds'):
+        clear.model(state, cloud_state=cloud_state)
+    bad = rclouds.CloudState(cloud_state.extinction[:1], cloud_state.row)
+    with pytest.raises(ValueError, match='cloud_state.extinction'):
+        cloudy.model(state, cloud_state=bad)
+    with pytest.raises(ValueError, match='clouds have'):
+        _model(atm, opac,
+               _clouds(ref, mie_dir, opac.wavelength_um[:2]))
+    with pytest.raises(ValueError, match='orbital_distance'):
+        _model(atm, opac, None, orbital_distance=ae.R_STAR / 2)
+    with pytest.raises(ValueError, match='incident_frac'):
+        _model(atm, opac, None, orbital_distance=ae.ORBIT, incident_frac=2.0)
+    with pytest.raises(ValueError, match='stellar_angle'):
+        _model(atm, opac, None, stellar_angle='sub')
+    with_star = _model(atm, opac, None, orbital_distance=ae.ORBIT)
+    np.testing.assert_array_equal(with_star.model(state).fp_fs_ppm,
+                                  clear.model(state).fp_fs_ppm)
+
+
+def test_gray_deck_adds_to_the_clouds(atm, opac, ref, mie_dir):
+    """A gray deck and the RM clouds work together: the deck's extinction
+    adds to the clouds' on the limb and to the gas's on the disc."""
+    state = _state(atm)
+    clouds = _clouds(ref, mie_dir, opac.wavelength_um)
+    cloud_state = _cloud_state(ref, clouds, state)
+    model = _model(atm, opac, clouds, orbital_distance=ae.ORBIT)
+    p_mid = float(np.median(np.asarray(state.pressure_pa)))
+    plain = model.model(state, cloud_state=cloud_state)
+    decked = model.model(state, cloud_state=cloud_state, cloud_top_pa=p_mid)
+    assert np.all(np.isfinite(np.asarray(decked.fp_fs_ppm)))
+    assert np.abs(decked.fp_fs_ppm / plain.fp_fs_ppm - 1).max() > 1e-3
+    # No cell is at or below a top of 1e30 Pa.
+    same = model.model(state, cloud_state=cloud_state, cloud_top_pa=1e30)
+    np.testing.assert_allclose(same.fp_fs_ppm, plain.fp_fs_ppm, rtol=1e-7)
