@@ -145,6 +145,27 @@ The PCA tables' layers are often in bar. Multiply them by
 ``striker.constants.PA_PER_BAR`` when you build the provider. The provider
 interpolates in log10 of the pressure in bar and converts once per call.
 
+Clouds that follow each sample
+------------------------------
+
+``RMClouds`` (:mod:`striker.retrieval.clouds`) computes the Roman & Rauscher
+condensate clouds inside the jitted model, so the clouds follow each
+sample's temperature. It calls the same functions as ``gcm.read_rm``
+(``rm_clouds.rm_cloud_tau``, ``remap_species``, ``mie_rows``,
+``clouds.cell_optics``); the forward results are unchanged.
+
+- Build it once with the Mie table directory, the native pressures [Pa],
+  ``molef``, the metallicity settings and the model's wavelengths.
+  ``pad(lo, total)`` moves the tables to the device, as for the opacity
+  providers.
+- Per sample, ``state(temperature_native, altitude_native, altitude,
+  pressure_pa, gravity_m_s2)`` gives a ``CloudState``. The native
+  temperature sets where each species condenses. The remap onto the
+  sample's altitude levels keeps each column's optical depth.
+- Per wavelength batch, ``model(cloud_state, start, n, arrs)`` gives the
+  clouds' extinction [1/m], single-scattering albedo and asymmetry per cell,
+  each (nlat, nlon, nlev, n).
+
 Moving from tran3d.py
 ---------------------
 

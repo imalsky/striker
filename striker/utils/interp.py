@@ -1,12 +1,15 @@
 """Interpolation helpers shared by the readers and the opacity builders (NumPy).
 
-    interp_columns: np.interp along the last axis of many columns at once.
+    interp_columns: np.interp along the last axis of many columns at once
+        (traceable with JAX arrays).
     bracket_clamped: linear-interpolation brackets, held at a grid's edges.
     bilinear: combines two bracket_clamped brackets on a 2-D table.
 
 opacity.lookup.bracket is a different function (for the JAX opacity lookup):
 it returns only the index, and the lookup clamps its weights to the edges.
 """
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 
@@ -17,6 +20,10 @@ def interp_columns(x, xq, *ys, left=None, right=None):
     x[..., :]; the queries xq are shared by all columns ((nq,)) or given per
     column ((..., nq)). The formula is np.interp's; results agree with it to
     rounding (np.interp may fuse the multiply-add, a 1-ulp difference).
+
+    With any JAX array among the arguments the same formula runs in jax.numpy
+    and returns JAX arrays, so it can be traced (jit, vmap, grad). The
+    ascending check is then skipped for tracers, whose values are not known.
 
     Args:
         x: (..., n) nodes, ascending along the last axis (n >= 2).
@@ -32,38 +39,46 @@ def interp_columns(x, xq, *ys, left=None, right=None):
         ValueError: If x has fewer than 2 nodes or is not ascending
             (non-decreasing) along its last axis.
     """
-    x = np.asarray(x, float)
+    use_jax = any(isinstance(a, jax.Array) for a in (x, xq) + ys)
+    xp = jnp if use_jax else np
+    x = xp.asarray(x, float)
     n = x.shape[-1]
     if n < 2:
         raise ValueError(f'interp_columns needs >= 2 nodes, got {n}')
-    if np.any(np.diff(x, axis=-1) < 0):
+    if not isinstance(x, jax.core.Tracer) and np.any(
+            np.diff(np.asarray(x), axis=-1) < 0):
         raise ValueError('interp_columns: the nodes x must be ascending '
                          'along the last axis (reverse descending columns)')
-    xq = np.asarray(xq, float)
+    xq = xp.asarray(xq, float)
     if xq.ndim == 1:
-        xq = np.broadcast_to(xq, x.shape[:-1] + xq.shape)
-    # Node j with x[j] <= xq < x[j + 1], as np.interp's binary search. One
-    # leading index (e.g. latitude row) at a time keeps the (nq x n)
-    # comparison small.
-    j = np.empty(xq.shape, int)
-    for row in (np.ndindex(x.shape[:1]) if x.ndim > 1 else [Ellipsis]):
-        j[row] = (x[row][..., None, :] <= xq[row][..., :, None]).sum(-1) - 1
-    j = np.clip(j, 0, n - 2)
-    x0 = np.take_along_axis(x, j, -1)
-    x1 = np.take_along_axis(x, j + 1, -1)
+        xq = xp.broadcast_to(xq, x.shape[:-1] + xq.shape)
+    # Node j with x[j] <= xq < x[j + 1], as np.interp's binary search.
+    if use_jax:
+        j = jax.vmap(lambda xc, qc: jnp.searchsorted(xc, qc, side='right'))(
+            x.reshape(-1, n), xq.reshape(-1, xq.shape[-1])).reshape(
+                xq.shape) - 1
+    else:
+        # One leading index (e.g. latitude row) at a time keeps the
+        # (nq x n) comparison small.
+        j = np.empty(xq.shape, int)
+        for row in (np.ndindex(x.shape[:1]) if x.ndim > 1 else [Ellipsis]):
+            j[row] = (x[row][..., None, :] <= xq[row][..., :, None]).sum(-1) - 1
+    j = xp.clip(j, 0, n - 2)
+    x0 = xp.take_along_axis(x, j, -1)
+    x1 = xp.take_along_axis(x, j + 1, -1)
     below = xq < x[..., :1]
     above = xq > x[..., -1:]
     at_end = xq == x[..., -1:]
     out = []
     for y in ys:
-        y = np.broadcast_to(np.asarray(y, float), x.shape)
-        y0 = np.take_along_axis(y, j, -1)
-        y1 = np.take_along_axis(y, j + 1, -1)
+        y = xp.broadcast_to(xp.asarray(y, float), x.shape)
+        y0 = xp.take_along_axis(y, j, -1)
+        y1 = xp.take_along_axis(y, j + 1, -1)
         slope = (y1 - y0) / (x1 - x0)
         v = slope * (xq - x0) + y0
-        v = np.where(at_end, y[..., -1:], v)
-        v = np.where(below, y[..., :1] if left is None else left, v)
-        v = np.where(above, y[..., -1:] if right is None else right, v)
+        v = xp.where(at_end, y[..., -1:], v)
+        v = xp.where(below, y[..., :1] if left is None else left, v)
+        v = xp.where(above, y[..., -1:] if right is None else right, v)
         out.append(v)
     return tuple(out)
 

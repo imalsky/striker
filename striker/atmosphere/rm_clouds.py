@@ -12,6 +12,8 @@ verbatim.
 """
 import os
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 from striker.atmosphere import clouds
@@ -659,6 +661,10 @@ def rm_cloud_tau(T_nat, p_bar, gravity, gas_constant, molef, mtlx,
         * corfact, with the particle radius r and correction factor corfact
         set by the level's pressure.
 
+    Traceable: T_nat and gravity may be JAX tracers (jit, vmap, grad). The
+    rest (p_bar, molef, mtlx, aerosol_layers, met_x_solar, gas_constant)
+    selects the code path and must be concrete.
+
     Args:
         T_nat: (nlat, nlon, nlev) temperature [K], top level first.
         p_bar: (nlev,) the levels' pressures [bar], ascending.
@@ -676,16 +682,16 @@ def rm_cloud_tau(T_nat, p_bar, gravity, gas_constant, molef, mtlx,
             curves.
 
     Returns:
-        (nspecies, nlat, nlon, nlev) optical depth of each level's layer at
-        Q_ext = 1 (the cloud's geometric optical depth), in CLOUD_SPECIES
-        order (zeros for species with molef 0).
+        (nspecies, nlat, nlon, nlev) JAX array: optical depth of each
+        level's layer at Q_ext = 1 (the cloud's geometric optical depth), in
+        CLOUD_SPECIES order (zeros for species with molef 0).
 
     Raises:
         ValueError: If T_nat is not 3-D, or p_bar is not a strictly
             ascending 1-D array of at least 2 levels matching T_nat's last
             axis.
     """
-    T_nat = np.asarray(T_nat, float)
+    T_nat = jnp.asarray(T_nat, float)
     pres = np.asarray(p_bar, float)
     if T_nat.ndim != 3:
         raise ValueError(f'T_nat must be (nlat, nlon, nlev), not shape '
@@ -697,23 +703,24 @@ def rm_cloud_tau(T_nat, p_bar, gravity, gas_constant, molef, mtlx,
     if np.any(np.diff(pres) <= 0) or pres[0] <= 0:
         raise ValueError('p_bar must be positive and strictly ascending '
                          '(top level first)')
-    nlat, nlon, nlay = T_nat.shape
+    nlay = T_nat.shape[-1]
     layer_index = np.abs(
         np.asarray(INPUT_PRESSURE_ARRAY_CGS)[None, :] -
         pres[:, None] * 1e6).argmin(1)
     particle_size = np.asarray(PARTICLE_SIZE_VS_LAYER_ARRAY_M)[layer_index]
     corfact = np.asarray(CORFACT)[layer_index]
     delta_pres = np.concatenate([[(pres[1] - pres[0]) / 2], np.diff(pres)])
-    dpg = 1e5 / np.asarray(gravity, float) * delta_pres
+    dpg = 1e5 / jnp.asarray(gravity, float) * delta_pres
     fmolw = [
         mm / (constants.R_GAS / gas_constant)
         for mm in CLOUD_MOLAR_MASSES_KG_PER_MOL
     ]
     curves = CONDENSATION_CURVES[_condensation_curve_bin(met_x_solar)]
-    out = np.zeros((len(CLOUD_SPECIES), nlat, nlon, nlay))
     k = np.arange(nlay)
+    out = []
     for c, key in enumerate(CLOUD_TCON_KEYS):
         if c >= len(molef) or molef[c] == 0:
+            out.append(jnp.zeros(T_nat.shape))
             continue
         tcond = np.asarray(curves[key])[layer_index]  # (nlay,)
         cond = T_nat <= tcond
@@ -724,12 +731,12 @@ def rm_cloud_tau(T_nat, p_bar, gravity, gas_constant, molef, mtlx,
         # Deep enough to have a base.
         tapered = (botlay > aerosol_layers)[..., None]
         for j, t in enumerate((0.01, 0.03, 0.1, 0.3)):
-            f = np.where(tapered & (k == (base + j)[..., None]), f * t, f)
+            f = jnp.where(tapered & (k == (base + j)[..., None]), f * t, f)
         partial = (f != 0) & (T_nat > tcond - 10)
-        f = np.where(partial, f * (tcond - T_nat) / 10, f)
-        out[c] = (dpg * molef[c] * 3.0 / 4.0 / particle_size /
-                  CLOUD_DENSITY_SI[c] * fmolw[c] * f * mtlx * corfact)
-    return out
+        f = jnp.where(partial, f * (tcond - T_nat) / 10, f)
+        out.append(dpg * molef[c] * 3.0 / 4.0 / particle_size /
+                   CLOUD_DENSITY_SI[c] * fmolw[c] * f * mtlx * corfact)
+    return jnp.stack(out)
 
 
 def table_path(cdir, species, quantity):
@@ -753,6 +760,32 @@ def table_path(cdir, species, quantity):
     return path
 
 
+def _native_layer_heights(z_nat):
+    """Returns the native layers' heights [m], (nlat, nlon, nlev), top first.
+
+    Level k's layer spans z_nat[k] to z_nat[k] + dz[k]; the top layer is half
+    a spacing, as rm_cloud_tau's dp.
+    """
+    z_nat = jnp.asarray(z_nat, float)
+    return jnp.concatenate([
+        0.5 * (z_nat[..., :1] - z_nat[..., 1:2]),
+        z_nat[..., :-1] - z_nat[..., 1:]
+    ],
+                           axis=-1)
+
+
+def _cumsum_in_order(x):
+    """Cumulative sum along the last axis, adding level by level from the top.
+
+    jnp.cumsum may add in a different order (a parallel scan), which changes
+    the last digits from NumPy's; the cloud columns keep NumPy's rounding.
+    """
+    _, total = jax.lax.scan(lambda acc, v: (acc + v, acc + v),
+                            jnp.zeros(x.shape[:-1], x.dtype),
+                            jnp.moveaxis(x, -1, 0))
+    return jnp.moveaxis(total, 0, -1)
+
+
 def _conservative_remap(tau, z_nat, dz, zq_abs):
     """Remaps native-layer optical depths to kappa on uniform levels.
 
@@ -760,7 +793,7 @@ def _conservative_remap(tau, z_nat, dz, zq_abs):
     (each native layer's tau evenly spread over it); each uniform level's
     cell runs halfway to its neighbours (half a spacing beyond the end
     levels), and its kappa is C's change across the cell over the cell's
-    height.
+    height. Traceable: every argument may be a JAX tracer.
 
     Args:
         tau: (nlat, nlon, nlev) native layer optical depths, top first.
@@ -770,27 +803,131 @@ def _conservative_remap(tau, z_nat, dz, zq_abs):
         zq_abs: (ntau,) uniform level altitudes [m], descending.
 
     Returns:
-        (nlat, nlon, ntau) kappa [1/m].
+        (nlat, nlon, ntau) JAX array: kappa [1/m].
     """
+    tau, z_nat, dz = (jnp.asarray(a, float) for a in (tau, z_nat, dz))
     # Layer edges, top first: the top layer's upper edge, then each level.
-    edges = np.concatenate([z_nat[..., :1] + dz[..., :1], z_nat], axis=-1)
-    cum = np.concatenate(
-        [np.zeros(tau.shape[:-1] + (1,)),
-         np.cumsum(tau, axis=-1)], axis=-1)
-    zq = np.asarray(zq_abs, float)
-    h = np.abs(zq[0] - zq[1]) if zq.size > 1 else 1.0
+    edges = jnp.concatenate([z_nat[..., :1] + dz[..., :1], z_nat], axis=-1)
+    cum = jnp.concatenate(
+        [jnp.zeros(tau.shape[:-1] + (1,)),
+         _cumsum_in_order(tau)], axis=-1)
+    zq = jnp.asarray(zq_abs, float)
+    h = jnp.abs(zq[0] - zq[1]) if zq.size > 1 else 1.0
     # Cell edges, descending: half a spacing above the top level, the
     # midpoints, half a spacing below the bottom level.
-    cell = np.concatenate([[zq[0] + 0.5 * h], 0.5 * (zq[1:] + zq[:-1]),
-                           [zq[-1] - 0.5 * h]])
+    cell = jnp.concatenate([
+        zq[:1] + 0.5 * h, 0.5 * (zq[1:] + zq[:-1]), zq[-1:] - 0.5 * h
+    ])
     total = cum[..., -1:]
     # C(z) at the cell edges: ascending z for interp_columns; 0 above the
     # top, the column total below the deepest level.
     c_cell = interp.interp_columns(edges[..., ::-1], cell[::-1],
                                    cum[..., ::-1])[0][..., ::-1]
-    c_cell = np.where(cell > edges[..., :1], 0.0, c_cell)
-    c_cell = np.where(cell < edges[..., -1:], total, c_cell)
-    return np.maximum(np.diff(c_cell, axis=-1), 0.0) / -np.diff(cell)
+    c_cell = jnp.where(cell > edges[..., :1], 0.0, c_cell)
+    c_cell = jnp.where(cell < edges[..., -1:], total, c_cell)
+    return jnp.maximum(jnp.diff(c_cell, axis=-1), 0.0) / -jnp.diff(cell)
+
+
+def mie_rows(pressure_pa, table_pressure_pa):
+    """Picks each cell's row of the Mie tables from its pressure.
+
+    The C code's Locate: the last row whose pressure is at or below the
+    cell's, so the deepest row from its pressure down and row 0 above the
+    table. Traceable.
+
+    Args:
+        pressure_pa: (...,) cell pressures [Pa].
+        table_pressure_pa: (nrow,) the tables' pressures [Pa], ascending.
+
+    Returns:
+        (...,) int rows, in [0, nrow).
+    """
+    table_pressure_pa = jnp.asarray(table_pressure_pa)
+    return jnp.clip(
+        jnp.searchsorted(table_pressure_pa, pressure_pa, side='right') - 1, 0,
+        table_pressure_pa.size - 1)
+
+
+def remap_species(tau, z_nat, zq_abs):
+    """Remaps every species' native-layer optical depth onto uniform levels.
+
+    The traceable core of binned_clouds: each species goes through
+    _conservative_remap, the native layer heights coming from z_nat.
+
+    Args:
+        tau: (nspecies, nlat, nlon, nlev) native layer optical depths, top
+            level first (rm_cloud_tau's, times any Q_ext scaling).
+        z_nat: (nlat, nlon, nlev) native level altitudes [m], top first.
+        zq_abs: (ntau,) uniform level altitudes [m], descending.
+
+    Returns:
+        (nspecies, nlat, nlon, ntau) JAX array: extinction at Q_ext = 1 [1/m].
+    """
+    dz = _native_layer_heights(z_nat)
+    return jax.vmap(_conservative_remap, in_axes=(0, None, None, None))(
+        tau, z_nat, dz, zq_abs)
+
+
+def native_qext_scale(table_pressure_pa, native_pressure_pa, qext_table,
+                      reference_column):
+    """Q_ext at each native level's nearest table pressure, one column.
+
+    The factor the C pipeline's cloud files (add_cloud_tracers) multiply each
+    native layer's tau by; read_rm's cloud_qext_reference.
+
+    Args:
+        table_pressure_pa: (nrow,) the tables' pressures [Pa].
+        native_pressure_pa: (nlev,) native level pressures [Pa].
+        qext_table: (nrow, nwavelength) one species' Q_ext table.
+        reference_column: Table wavelength column to read.
+
+    Returns:
+        (nlev,) Q_ext, a NumPy array.
+    """
+    near = np.abs(
+        np.asarray(table_pressure_pa)[None, :] -
+        np.asarray(native_pressure_pa, float)[:, None]).argmin(1)
+    return qext_table[near, int(reference_column)]
+
+
+def read_mie_pressures_wavelengths(cdir):
+    """Reads the Mie tables' pressure [Pa] and wavelength [um] axes.
+
+    Args:
+        cdir: Directory of the Mie scattering tables.
+
+    Returns:
+        (pressure_pa (nrow,), wavelength_um (nw,)), both ascending.
+
+    Raises:
+        ValueError: If either axis is not ascending (the row lookup and the
+            wavelength interpolation need that).
+    """
+    p_tab = np.loadtxt(
+        os.path.join(cdir,
+                     'pressure_array_for_cloud_scattering_data_in_pascals.txt'))
+    w_tab = np.loadtxt(
+        os.path.join(
+            cdir, 'wavelength_array_for_cloud_scattering_data_in_microns.txt'))
+    checks.check_ascending(f'{cdir}: cloud scattering pressures', p_tab)
+    checks.check_ascending(f'{cdir}: cloud scattering wavelengths', w_tab)
+    return p_tab, w_tab
+
+
+def read_mie_tables(cdir, species):
+    """Reads one species' Mie tables.
+
+    Args:
+        cdir: Directory of the Mie scattering tables.
+        species: A name from CLOUD_SPECIES.
+
+    Returns:
+        (qext, pi0, gg), each (nrow, nw): extinction efficiency,
+        single-scattering albedo and asymmetry.
+    """
+    return tuple(
+        np.loadtxt(table_path(cdir, species, q))
+        for q in ('qext', 'pi0', 'gg'))
 
 
 def binned_clouds(tau,
@@ -842,36 +979,20 @@ def binned_clouds(tau,
     if qext_reference is not None and p_native is None:
         raise ValueError('qext_reference needs p_native_pa (the native '
                          'levels\' pressures [Pa])')
-    dz = np.empty_like(z_nat)
-    dz[..., 1:] = z_nat[..., :-1] - z_nat[..., 1:]
-    dz[..., 0] = 0.5 * (z_nat[..., 0] - z_nat[..., 1])
-    p_tab = np.loadtxt(
-        os.path.join(cdir,
-                     'pressure_array_for_cloud_scattering_data_in_pascals.txt'))
-    w_tab = np.loadtxt(
-        os.path.join(
-            cdir, 'wavelength_array_for_cloud_scattering_data_in_microns.txt'))
-    # searchsorted and the tables' wavelength interpolation need both
-    # ascending.
-    checks.check_ascending(f'{cdir}: cloud scattering pressures', p_tab)
-    checks.check_ascending(f'{cdir}: cloud scattering wavelengths', w_tab)
-    # (nlat, nlon, ntau) Mie-table row: the C code's Locate (the last row
-    # with p_tab <= P, so the deepest row from its pressure down; row 0
-    # above the table).
-    row = np.clip(
-        np.searchsorted(p_tab, P, side='right') - 1, 0, p_tab.size - 1)
+    tau = np.asarray(tau)
+    p_tab, w_tab = read_mie_pressures_wavelengths(cdir)
+    row = np.asarray(mie_rows(P, p_tab))
     out = []
     for c, species in enumerate(CLOUD_SPECIES):
         if not np.any(tau[c] > 0):
             continue
         tau_c = tau[c]
-        q_full = np.loadtxt(table_path(cdir, species, 'qext'))
+        q_full, pi0, gg = read_mie_tables(cdir, species)
         if qext_reference is not None:
             # As add_cloud_tracers.
-            near = np.abs(p_tab[None, :] -
-                          np.asarray(p_native, float)[:, None]).argmin(1)
-            tau_c = tau_c * q_full[near, int(qext_reference)]
-        kap = _conservative_remap(tau_c, z_nat, dz, zq_abs)
+            tau_c = tau_c * native_qext_scale(p_tab, p_native, q_full,
+                                              qext_reference)
+        kap = np.asarray(remap_species(tau_c[None], z_nat, zq_abs)[0])
         if not np.any(kap > 0):
             _logger.warning(
                 '%s: its cloud is entirely outside the altitude grid (e.g. '
@@ -881,14 +1002,12 @@ def binned_clouds(tau,
         used = np.unique(row[kap > 0])
         remap = np.zeros(p_tab.size, int)
         remap[used] = np.arange(used.size)
-        tables = [q_full[used]] + [
-            np.loadtxt(table_path(cdir, species, q))[used]
-            for q in ('pi0', 'gg')
-        ]
         out.append(
             clouds.BinnedCloud(kap,
                                remap[row],
-                               *tables,
+                               q_full[used],
+                               pi0[used],
+                               gg[used],
                                w_tab,
                                species,
                                column_tau_native=tau_c.sum(-1)))

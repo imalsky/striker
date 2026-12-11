@@ -42,6 +42,8 @@ extinction would put its top at the highest neighbouring cell's.
 import dataclasses
 from typing import Callable, Optional, Union
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 from striker.utils import checks
@@ -585,3 +587,46 @@ def prepare(clouds, T, P, wavelength_um):
                        albedo_scale=np.stack([p[3] for p in parts]),
                        asymmetry_scale=np.stack([p[4] for p in parts]),
                        names=[c.name for c in cloud_list])
+
+
+def cell_optics(fields, bins, albedo_scale, asymmetry_scale, ext, albedo,
+                asymmetry, g0_weighting):
+    """Combines the clouds' optics in each cell (traceable).
+
+    The sums behind the emission solve's cell properties, for the layout of
+    CloudArrays (see there for the per-cloud formulas). With the gas's
+    extinction k_gas added to k_ext (the gas does not scatter), a cell's
+    single-scattering albedo is k_sca / (k_gas + k_ext) and its asymmetry
+    g_sum / k_sca ('scattering') or g_sum / (k_gas + k_ext) ('extinction':
+    the C code's convention).
+
+    Args:
+        fields: (ncloud, ...cells...) extinction [1/m].
+        bins: (ncloud, ...cells...) int table rows.
+        albedo_scale: (ncloud, ...cells...) spatial factor on the albedo.
+        asymmetry_scale: (ncloud, ...cells...) spatial factor on g.
+        ext: (ncloud, nbin, ...batch...) extinction efficiency, with any
+            trailing batch axes (e.g. wavelengths).
+        albedo: (ncloud, nbin, ...batch...) single-scattering albedo.
+        asymmetry: (ncloud, nbin, ...batch...) asymmetry parameter.
+        g0_weighting: 'scattering' (each cloud's g weighted by its
+            scattering) or 'extinction' (by its extinction).
+
+    Returns:
+        (k_ext, k_sca, g_sum), each (...cells..., ...batch...): the summed
+        extinction [1/m], the summed scattering [1/m], and the sum over
+        clouds of g weighted as g0_weighting says [1/m].
+    """
+    batch = ext.ndim - 2
+
+    def cells(a):
+        return a.reshape(a.shape + (1,) * batch)
+
+    def pick(table):
+        return jax.vmap(lambda rows, b: rows[b])(table, bins)
+
+    k_c = cells(fields) * pick(ext)
+    k_sca_c = k_c * jnp.clip(pick(albedo) * cells(albedo_scale), 0.0, 1.0)
+    g_c = jnp.clip(pick(asymmetry) * cells(asymmetry_scale), -1.0, 1.0)
+    weights = k_sca_c if g0_weighting == 'scattering' else k_c
+    return k_c.sum(axis=0), k_sca_c.sum(axis=0), (weights * g_c).sum(axis=0)

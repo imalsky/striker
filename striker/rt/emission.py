@@ -1816,29 +1816,16 @@ def _point_kernel(wls, temperature, temperature_solve, pressure, dl, tab, phase,
         return jax.lax.map(step, wls, batch_size=opts.batch_size)
 
     (fields, bins, a_scale, g_scale), (ext_t, alb_t, g_t) = clouds
-    flat_bins = bins.reshape(bins.shape[0], -1)
-
-    def per_cell(table):
-        """Maps (ncloud, nbin) at one wavelength to each cell's own row.
-
-        Returns:
-            (ncloud, ...cells..., ntau).
-        """
-        return jnp.take_along_axis(table, flat_bins,
-                                   axis=1).reshape(fields.shape)
 
     def step(x):  # pylint: disable=function-redefined
         wl, ext, alb, g = x
-        k_c = fields * per_cell(ext)
-        k_tot = gas_kappa(wl).astype(solve_dtype) + k_c.sum(axis=0)
-        k_sca_c = k_c * jnp.clip(per_cell(alb) * a_scale, 0.0, 1.0)
-        g_c = jnp.clip(per_cell(g) * g_scale, -1.0, 1.0)
-        k_sca = k_sca_c.sum(axis=0)
+        k_ext, k_sca, g_sum = clouds_lib.cell_optics(fields, bins, a_scale,
+                                                     g_scale, ext, alb, g,
+                                                     opts.g0_weighting)
+        k_tot = gas_kappa(wl).astype(solve_dtype) + k_ext
         w0 = jnp.minimum(k_sca / jnp.where(k_tot > 0, k_tot, 1.0), 1.0 - 1e-6)
-        if opts.g0_weighting == 'scattering':
-            g0 = (k_sca_c * g_c).sum(axis=0) / jnp.where(k_sca > 0, k_sca, 1.0)
-        else:
-            g0 = (k_c * g_c).sum(axis=0) / jnp.where(k_tot > 0, k_tot, 1.0)
+        weight = k_sca if opts.g0_weighting == 'scattering' else k_tot
+        g0 = g_sum / jnp.where(weight > 0, weight, 1.0)
         return two_stream.two_stream((k_tot * dl).astype(solve_dtype),
                                      w0,
                                      g0,
