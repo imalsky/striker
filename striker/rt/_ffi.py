@@ -9,7 +9,6 @@ module compiles and loads nothing. See docs/installation.rst.
 """
 import ctypes
 import hashlib
-import importlib
 import operator
 import os
 import pathlib
@@ -32,8 +31,6 @@ _SOURCE = _cuda.KERNELS / 'ffi_launch.cc'
 _SYMBOL = 'LaunchKernel'  # the handler's name in the library
 _COMPILER = 'g++'
 _CPP_FLAGS = ('-std=c++17', '-O2', '-fPIC', '-shared', '-Wall', '-Wextra')
-_METADATA_DEFINE = '-DFFI_HAS_METADATA_EXTENSION'
-_METADATA_MARK = 'XLA_FFI_Metadata_Extension'  # in c_api.h of newer jaxlib
 _HEADER = pathlib.Path('xla') / 'ffi' / 'api' / 'c_api.h'
 _CACHE_ENV = 'STRIKER_FFI_CACHE_DIR'
 _DEFAULT_CACHE = '~/.cache/striker_ffi'
@@ -55,22 +52,14 @@ class FFIError(RuntimeError):
     """The FFI launcher could not be built, loaded or registered."""
 
 
-def _ffi_module():
-    """jax.ffi, or jax.extend.ffi before JAX 0.4.35, and which one it is."""
-    try:
-        return importlib.import_module('jax.ffi'), True
-    except ImportError:
-        return importlib.import_module('jax.extend.ffi'), False
-
-
-def _include_dir(module):
+def _include_dir():
     """The directory with jaxlib's xla/ffi/api/c_api.h."""
     try:
-        include = pathlib.Path(module.include_dir())
+        include = pathlib.Path(jax.ffi.include_dir())
     except Exception as exc:  # pylint: disable=broad-exception-caught
         raise FFIError('could not find the FFI headers of jaxlib '
                        f'{jaxlib.__version__}: {exc}. Install a jaxlib '
-                       'that ships them (JAX >= 0.4.31).') from exc
+                       'that ships them.') from exc
     if not (include / _HEADER).is_file():
         raise FFIError(f'{include / _HEADER} does not exist. Install a '
                        'jaxlib that ships its FFI headers.')
@@ -94,11 +83,8 @@ def _build_library():
             f'the FFI launcher needs a C++ compiler and {_COMPILER} is not '
             f'on PATH. Install one (for example "apt install g++" or '
             f'"conda install gxx_linux-64") and run again.')
-    module, _ = _ffi_module()
-    include = _include_dir(module)
+    include = _include_dir()
     flags = list(_CPP_FLAGS)
-    if _METADATA_MARK in (include / _HEADER).read_text():
-        flags.append(_METADATA_DEFINE)
     try:
         version = subprocess.run([compiler, '--version'],
                                  capture_output=True,
@@ -161,14 +147,13 @@ def _ensure_registered():
         if jax.devices()[0].platform != 'gpu':
             raise FFIError('CUDA kernels in jit need a CUDA GPU backend; '
                            f'JAX runs on {jax.default_backend()!r}.')
-        module, _ = _ffi_module()
         path = _build_library()
         try:
             library = ctypes.CDLL(str(path))
-            module.register_ffi_target(TARGET,
-                                       module.pycapsule(
-                                           getattr(library, _SYMBOL)),
-                                       platform=_PLATFORM)
+            jax.ffi.register_ffi_target(TARGET,
+                                        jax.ffi.pycapsule(
+                                            getattr(library, _SYMBOL)),
+                                        platform=_PLATFORM)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             raise FFIError(f'could not load or register {path}: {exc}. '
                            f'Delete the cache directory {_cache_dir()} and '
@@ -278,21 +263,9 @@ def launch(kernel,
 
 
 def _call(results, operands, attrs):
-    """The FFI call on this JAX version; the one place the versions differ.
-
-    Newer JAX batches by adding size-1 leading dimensions to unbatched
-    operands ('expand_dims'). JAX 0.4.31 hands the handler the batched
-    operands as they are, which the handler also accepts, except an operand
-    batched at only some levels of nested vmaps (an error from the handler).
-    """
+    """The FFI call. Under vmap, unbatched operands get size-1 leading
+    dimensions ('expand_dims'), which the handler reads as shared."""
     _ensure_registered()
     attrs = {**attrs, 'session': _session}
-    module, new = _ffi_module()
-    if new:
-        return module.ffi_call(TARGET, results,
-                               vmap_method='expand_dims')(*operands, **attrs)
-    return module.ffi_call(TARGET,
-                           results,
-                           *operands,
-                           vectorized=True,
-                           **attrs)
+    return jax.ffi.ffi_call(TARGET, results,
+                            vmap_method='expand_dims')(*operands, **attrs)

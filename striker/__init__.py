@@ -27,10 +27,10 @@ import re
 
 import jax
 
-# lax.map(batch_size=...) needs JAX >= 0.4.31 (pyproject pins it; a source
-# tree on sys.path bypasses the pin, and the failure would come deep inside
-# emission).
-MIN_JAX = (0, 4, 31)
+# The JAX release line striker is written and tested for (pyproject pins it;
+# a source tree on sys.path bypasses the pin, and the failure would come
+# deep inside a model).
+MIN_JAX = (0, 12, 1)
 
 
 def _check_jax_version(version):

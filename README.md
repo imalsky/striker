@@ -38,7 +38,7 @@ data (see Data below).
 pip install -e .            # from this directory; add [test] for pytest, [docs] for the documentation
 ```
 
-Python ≥ 3.10 with `jax` ≥ 0.4.31 (`jax[cuda12]` for NVIDIA GPUs), `numpy`, `matplotlib`, `h5py` and `tqdm` (and `pandas` to build opacity tables from raw files: `pip install -e .[tables]`).
+Python ≥ 3.10 with `jax` 0.12 (≥ 0.12.1) (`jax[cuda12]` for NVIDIA GPUs), `numpy`, `matplotlib`, `h5py` and `tqdm` (and `pandas` to build opacity tables from raw files: `pip install -e .[tables]`).
 On Apple silicon, use `JAX_PLATFORMS=cpu`: JAX's Metal backend has no float64, which the opacity tables need.
 
 Tests: `pytest` from this directory (~3–4 min on a laptop CPU, peaking at ~3.5 GB of RAM; they use the tutorial data).

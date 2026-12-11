@@ -300,7 +300,7 @@ def test_stdlib_set_level_during_another_threads_at_level_is_kept():
 
 # ------------------------------------------------- TU-7: JAX version
 def test_old_jax_is_refused_clearly():
-    with pytest.raises(ImportError, match='0.4.31'):
-        striker._check_jax_version('0.4.28')  # pylint: disable=protected-access
-    striker._check_jax_version('0.4.31')  # pylint: disable=protected-access
-    striker._check_jax_version('0.10.0rc1')  # pylint: disable=protected-access
+    with pytest.raises(ImportError, match='0.12.1'):
+        striker._check_jax_version('0.4.31')  # pylint: disable=protected-access
+    striker._check_jax_version('0.12.1')  # pylint: disable=protected-access
+    striker._check_jax_version('0.12.2rc1')  # pylint: disable=protected-access

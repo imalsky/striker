@@ -9,7 +9,7 @@ striker needs Python 3.10 or later. From a clone of the repository:
    cd striker
    pip install -e .            # add [test] for pytest, [tables] for pandas
 
-The dependencies are ``jax`` >= 0.4.31 (``jax[cuda12]`` for NVIDIA GPUs),
+The dependencies are ``jax`` 0.12 (>= 0.12.1) (``jax[cuda12]`` for NVIDIA GPUs),
 ``numpy``, ``matplotlib``, ``h5py`` and ``tqdm``. Building opacity tables from
 raw files also needs ``pandas`` (``pip install -e .[tables]``).
 

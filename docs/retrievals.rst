@@ -151,7 +151,8 @@ Moving from tran3d.py
 This module is a port of ``tran3d.py`` (``Transit3DLive``,
 ``columns_on_levels``, ``PCAOpacity``, ``GridOpacity`` and their geometry),
 with SI units and new names. It replaces ``striker.rt.live_transit``, which
-no longer exists.
+no longer exists. striker needs JAX 0.12 (>= 0.12.1); tran3d.py was written
+for JAX 0.4.31.
 
 .. list-table::
    :header-rows: 1

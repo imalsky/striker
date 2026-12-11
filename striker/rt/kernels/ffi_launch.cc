@@ -284,8 +284,7 @@ bool BatchStrides(const std::vector<XLA_FFI_Buffer*>& bufs,
 
 extern "C" XLA_FFI_Error* LaunchKernel(XLA_FFI_CallFrame* frame) {
   const XLA_FFI_Api* api = frame->api;
-#ifdef FFI_HAS_METADATA_EXTENSION
-  // Newer XLA calls a handler once at registration to read its API version.
+  // XLA calls a handler once at registration to read its API version.
   if (frame->extension_start != nullptr &&
       frame->extension_start->type == XLA_FFI_Extension_Metadata) {
     auto* ext =
@@ -295,7 +294,6 @@ extern "C" XLA_FFI_Error* LaunchKernel(XLA_FFI_CallFrame* frame) {
     ext->metadata->traits = 0;
     return nullptr;
   }
-#endif
   const Driver& driver = GetDriver();
   if (!driver.error.empty()) return Invalid(api, driver.error);
 

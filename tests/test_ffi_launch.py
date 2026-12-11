@@ -20,8 +20,6 @@ NAMES = ('axpy', 'double_and_shift', 'accumulate')
 N = 1000
 BLOCK = 256
 BATCH = 5
-# Nested vmaps with operands batched at only some levels need JAX >= 0.4.35.
-NESTED_MIXED = hasattr(jax, 'ffi')
 # float32 sums in another order (atomics) differ by a few ulp.
 RTOL = 1e-5
 
@@ -99,10 +97,6 @@ def test_nested_vmap(kernels):
     f = lambda *x: _axpy(kernels, *x)
     both = jax.vmap(jax.vmap(f, in_axes=(0, None, 0)), in_axes=(0, 0, None))
     run = jax.jit(both)
-    if not NESTED_MIXED:
-        with pytest.raises(Exception, match='batch dimensions'):
-            run(a3, w[:2], b[:3]).block_until_ready()
-        return
     want = a3 * w[:2, 0][:, None, None] + b[:3][None]
     _same(run(a3, w[:2], b[:3]), want)
 
@@ -151,10 +145,7 @@ def test_two_results_and_zeroed_outputs(kernels):
 
 def _raw_call(spec, operands, **attrs):
     """A call of the registered handler with attributes as given."""
-    if hasattr(jax, 'ffi'):
-        return jax.ffi.ffi_call(_ffi.TARGET, spec)(*operands, **attrs)
-    from jax.extend import ffi  # pylint: disable=import-outside-toplevel
-    return ffi.ffi_call(_ffi.TARGET, spec, *operands, **attrs)
+    return jax.ffi.ffi_call(_ffi.TARGET, spec)(*operands, **attrs)
 
 
 @on_gpu
