@@ -23,7 +23,7 @@ test = ["pytest"]
 docs = ["sphinx>=7", "sphinx-book-theme>=1.1", "myst-parser", "nbsphinx", "ipython"]
 
 [tool.setuptools]
-packages = ["striker", "striker.atmosphere", "striker.opacity", "striker.plotting", "striker.rt", "striker.utils"]
+packages = ["striker", "striker.atmosphere", "striker.opacity", "striker.plotting", "striker.retrieval", "striker.rt", "striker.utils"]
 
 [tool.setuptools.package-data]
 "striker.plotting" = ["*.mplstyle"]

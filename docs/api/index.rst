@@ -14,5 +14,6 @@ The public modules. Start with :mod:`striker.spectra`.
    clouds
    rm_clouds
    results
+   retrieval
    plotting
    log

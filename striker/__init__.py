@@ -91,12 +91,13 @@ __version__ = _version()
 # matplotlib; striker.plotting still works (lazily, below).
 __all__ = [
     'clouds', 'constants', 'enable_compilation_cache', 'gcm', 'log', 'logo',
-    'opacity', 'results', 'rm_clouds', 'rt', 'set_log_level', 'spectra'
+    'opacity', 'results', 'retrieval', 'rm_clouds', 'rt', 'set_log_level',
+    'spectra'
 ]
 
 # Imported on first use (PEP 562), so `import striker` stays light and
 # `striker.spectra` works without importing it first.
-_LAZY = ('spectra', 'opacity', 'plotting', 'results', 'rt')
+_LAZY = ('spectra', 'opacity', 'plotting', 'results', 'retrieval', 'rt')
 
 
 def __getattr__(name):

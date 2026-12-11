@@ -10,7 +10,6 @@ opacity lookups and file readers (striker.opacity). Most users do not need these
    transmission
    emission
    fast_transit
-   live_transit
    providers
    raystrike
    two_stream

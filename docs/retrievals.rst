@@ -1,27 +1,72 @@
 Retrievals: per-call 3D transmission
 ====================================
 
-:mod:`striker.rt.live_transit` computes 3D transmission inside a retrieval,
-where every sample brings a new atmosphere. It differs from
+:mod:`striker.retrieval` computes 3D transmission inside a retrieval, where
+every sample brings a new atmosphere. It is pure JAX. You can jit it and
+vmap it over samples. It differs from
 :class:`striker.rt.fast_transit.Transit3D` in three ways.
 
-- **The geometry is an input of each call.** ``Transit3DLive.channels`` takes
-  the level altitudes and the planet radius, so the levels can follow each
-  sample's hydrostatics (:func:`striker.rt.live_transit.columns_on_levels`).
-  The (column, level) pairs are fixed when the model is built: every pair a
-  ray reaches for any atmosphere up to ``z_top / r_planet = zmax_ratio``.
+- **The geometry is an input of each call.** :meth:`Transmission3D.model
+  <striker.retrieval.transmission.Transmission3D.model>` takes an
+  :class:`~striker.retrieval.state.AtmosphereState`. It holds the level
+  altitudes and the planet radius, so the levels can follow each sample's
+  hydrostatics (:func:`~striker.retrieval.state.on_altitude_levels`). The
+  (column, level) pairs are fixed when the model is built. They are every
+  pair a ray reaches for any atmosphere up to ``z_top / r_planet =
+  zmax_ratio``.
 - **The optical depth is a dense product.** ``tau[lat, limb, phase, ray] =
   sum_pairs W[...] kappa[lat, pair]``, one batched matrix product per
-  wavelength batch. ``W`` is rebuilt in every call (``weights``).
-- **The output is per limb sector.** ``channels`` returns the absorbing area
-  of each sector (east = evening, west = morning, per latitude band) at each
-  phase node, in units of the stellar disc, and the wavelength-mean absorbing
-  area per tangent level. A retrieval combines them into per-exposure spectra
-  through ingress and egress. The transit depth is the opaque core plus the
-  sum over sectors.
+  wavelength batch. ``W`` is rebuilt in every call.
+- **The output is per limb sector.** The model returns the absorbing area of
+  each sector (east = evening, west = morning, per latitude band) at each
+  phase node, in units of the stellar disc. It also returns the
+  wavelength-mean absorbing area per tangent level. A retrieval combines them
+  into per-exposure spectra through ingress and egress. The transit depth is
+  the opaque core plus the sum over sectors
+  (:func:`~striker.retrieval.results.depth_ppm`).
 
-``channels`` is pure JAX. It can be jitted and vmapped over samples, with the
-opacity arrays passed as ``arrs=``.
+Quick start
+-----------
+
+Every unit is SI: K, Pa, m, m/s, kg. Wavelengths are in um, phases in deg and
+the rotation period in days.
+
+.. code-block:: python
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from striker.opacity.providers import GridOpacity, PCAOpacity
+    from striker.retrieval import (AtmosphereState, Transmission3D,
+                                   depth_ppm, level_altitudes,
+                                   on_altitude_levels)
+    from striker.rt.fast_transit import fine_lon
+
+    pca = PCAOpacity(op, layer_pressure_pa, abundances, dtype=np.float64)
+    opacity = GridOpacity(pca, temperature_nodes)
+    model = Transmission3D(lat, fine_lon(10.0), 30, r_star, phases_deg,
+                           wavelength_um, opacity, zmax_ratio=0.6,
+                           doppler='second', rotation_period_days=2.0,
+                           ref_phases_deg=(-7.5, 7.5), dtype=np.float64)
+
+    def sample(temperature, wind_ew, wind_ns, ln_abundances):
+        # temperature, wind_*: (nlat, nlon, nP) on the native pressure levels
+        _, _, z = on_altitude_levels(temperature[:, model.cols], pressure_pa,
+                                     jnp.zeros(2), r_planet, mass_kg, mu_amu)
+        altitude = level_altitudes(z, r_planet, 0.6, 30)
+        t, p, _ = on_altitude_levels(temperature, pressure_pa, altitude,
+                                     r_planet, mass_kg, mu_amu)
+        # winds are given on the levels here; interpolate them for real use
+        state = AtmosphereState(t, p, wind_ew, wind_ns, altitude, r_planet)
+        return model.model(state, arrs=opacity.arrs,
+                           abundances=ln_abundances, cloud_top_pa=1e4)
+
+    result = jax.jit(jax.vmap(sample))(...)
+    depth = depth_ppm(result)  # (sample, nphase, nw) [ppm]
+
+``on_altitude_levels`` is called twice: the first call finds the highest
+column top, and the second puts the columns on the levels that follow from
+it. Check ``result.diagnostics`` after a run (see below).
 
 Vertical scheme
 ---------------
@@ -32,6 +77,11 @@ disc integral uses the trapezoid rule in r^2. In the convergence study made
 with tran3d.py (a toy ultra-hot Jupiter), 30 levels gave 0.7% of the line
 signal, where the C code's scheme needed more than 120 levels for the same
 accuracy.
+
+The level geometry is :func:`striker.rt.fast_transit.level_geometry`. The
+disc weights (:func:`striker.retrieval.geometry.disc_weights`) are the numbers
+of :func:`striker.rt.fast_transit.limb_weights_levels`, written so they can
+be traced. A test checks that they are bitwise equal.
 
 Doppler shifts across phases
 ----------------------------
@@ -51,56 +101,119 @@ Opacity providers
 
 :mod:`striker.opacity.providers` evaluates PCA-compressed cross sections
 (cortecs-style: per species and component, a vector in log T times a
-coefficient spectrum on the layer pressures), weighted by per-call ln mixing
-ratios (``rows``).
+coefficient spectrum on the layer pressures). They are weighted by per-call
+ln mixing ratios (``abundances``).
 
 - ``PCAOpacity`` evaluates the full expansion at every cell.
 - ``GridOpacity`` evaluates it on a (T, P) node grid in each call and
   interpolates bilinearly in (log T, log P) per cell. This is much cheaper,
-  and it lets the rows vary per node, for example equilibrium abundances. On
-  the PCA's own temperature nodes, the only approximation is interpolating
+  and it lets the abundances vary per node, for example equilibrium
+  abundances (``temperature_grid`` and ``pressure_grid_pa`` give the nodes).
+  On the PCA's own temperature nodes, the only approximation is interpolating
   the species' sum in log.
 
 :class:`striker.rt.fast_transit.TableOpacity` also works with
-``Transit3DLive``.
+``Transmission3D``. It has no abundances, so the model does not pass them.
+A provider must have the same ``dtype`` as the model. The model refuses it
+otherwise.
+
+Results and diagnostics
+-----------------------
+
+``model`` returns a :class:`~striker.retrieval.results.TransmissionResult`, a
+named tuple of arrays. It passes through ``jit``, ``vmap`` and ``lax.map``.
+Its ``diagnostics`` count the clamps that cannot raise an error inside jitted
+code.
+
+- ``doppler_over_vmax``: line-of-sight speeds above ``vmax``. Their shifts
+  read past the padded wavelength edge. Raise ``vmax``.
+- ``top_above_zmax``: 1 if the state's top level is above ``zmax_ratio *
+  r_planet``. The pair superset may miss pairs. Raise ``zmax_ratio``.
+
+:func:`~striker.retrieval.state.floor_columns` counts the columns whose
+hydrostatic radius reached the cap of 20 ``r_planet`` (unbound gas). Call it
+on the native altitudes that ``on_altitude_levels`` returns.
 
 Units
 -----
 
-T is in K and P in bar (the unit of the PCA tables' layer pressures). Lengths
-are in m, wavelengths in um, and phases in deg. The wavelength grid must be
-ln-uniform.
+Everything is SI: T in K, P in Pa, lengths in m, winds in m/s. Wavelengths are
+in um, phases in deg and the rotation period in days. The wavelength grid
+must be ln-uniform.
+
+The PCA tables' layers are often in bar. Multiply them by
+``striker.constants.PA_PER_BAR`` when you build the provider. The provider
+interpolates in log10 of the pressure in bar and converts once per call.
 
 Moving from tran3d.py
 ---------------------
 
 This module is a port of ``tran3d.py`` (``Transit3DLive``,
-``columns_on_levels``, ``PCAOpacity``, ``GridOpacity`` and their geometry). On
-the same inputs it gives bitwise the same results, except for one constant
-(below). To use it, replace the import::
+``columns_on_levels``, ``PCAOpacity``, ``GridOpacity`` and their geometry),
+with SI units and new names. It replaces ``striker.rt.live_transit``, which
+no longer exists.
 
-    import tran3d as T3                        # before
-    from striker.rt import live_transit as T3  # after
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
 
-``fine_lon``, ``PCAOpacity``, ``GridOpacity``, ``Transit3DLive`` and
-``columns_on_levels`` keep their names, signatures and outputs. ``opac.arrs``,
-``opac.Tg``, ``opac.Pg``, ``tr.cols`` and ``tr.npair`` are unchanged. The
-results stay the same under ``jax.jit`` and ``lax.map`` over ``jax.vmap``,
-in float32 and float64.
+   * - tran3d.py / live_transit
+     - striker.retrieval
+   * - ``Transit3DLive(lat, lon, nlev, r_star, phases, wl, opacity,
+       zmax_ratio, ...)``
+     - ``Transmission3D(lat, lon, n_levels, r_star, phases_deg,
+       wavelength_um, opacity, zmax_ratio, *, ...)``. Everything after
+       ``zmax_ratio`` is keyword-only.
+   * - ``p_rot``, ``ref_phases``
+     - ``rotation_period_days``, ``ref_phases_deg``
+   * - ``tr.channels(T, P, u, v, alt, r_planet, p_cloud=, rows=, arrs=)``
+     - ``tr.model(state, arrs=, abundances=, cloud_top_pa=)``, with
+       ``state = AtmosphereState(T, P, u, v, alt, r_planet)``
+   * - ``(S, rho)``
+     - ``TransmissionResult(sector_area, level_area, core_area,
+       diagnostics)``. ``S`` is ``sector_area``, ``rho`` is ``level_area``.
+   * - ``columns_on_levels(T_nat, P_nat, z_levels, r_planet, mass, mu)``
+     - ``on_altitude_levels(temperature, pressure_pa, altitude, r_planet,
+       mass_kg, mu_amu)``
+   * - ``z_top = min(max(z[..., -1]), zmax * r_planet); alt = z_top *
+       linspace(1, 0, nlev)``
+     - ``level_altitudes(z, r_planet, zmax_ratio, n_levels)``
+   * - ``PCAOpacity(op, p_lay, rows, dtype, tonly)``; ``.rows``; ``.lay``
+     - ``PCAOpacity(op, layer_pressure_pa, abundances, dtype, tonly)``;
+       ``.abundances``; ``.log10_layer_bar``
+   * - ``GridOpacity(base, T_nodes, P_nodes)``; ``.Tg``, ``.Pg``
+     - ``GridOpacity(base, temperature_nodes, pressure_nodes_pa)``;
+       ``.temperature_grid``, ``.pressure_grid_pa``
+   * - ``tr.nh``, ``tr.pm``, ``tr.pk``, ``tr.pair_valid``
+     - ``tr.pairs.nh``, ``.column``, ``.level``, ``.valid``
+   * - ``fine_lon``, ``TableOpacity``, ``Transit3D``
+     - Import them from :mod:`striker.rt.fast_transit`.
+   * - ``level_weights_levels``, ``limb_weights_levels_j``
+     - ``fast_transit.level_geometry``;
+       :func:`striker.retrieval.geometry.disc_weights`
 
-The differences are:
+Pressures change from bar to Pa. Multiply the native pressures and the cloud
+top by ``1e5``.
 
-- ``columns_on_levels`` uses striker's gravitational constant, 6.67430e-11
+Other differences:
+
+- ``on_altitude_levels`` uses striker's gravitational constant, 6.67430e-11
   (CODATA 2018), not 6.674e-11. Altitudes change by about 5e-5 relative, and
   so does the absorbing area.
 - ``pad`` returns the padded arrays as well as keeping them in ``.arrs``. A
-  ``PCAOpacity`` frees its host tables when padded, so pad it only once; a
-  second ``pad`` raises an error instead of failing later.
-- An unknown ``doppler`` mode raises ``ValueError``, not ``AssertionError``.
-- ``TableOpacity`` and ``Transit3D`` are striker's
-  (:mod:`striker.rt.fast_transit`), re-exported here. ``TableOpacity`` clamps
-  outside the table, and below the lowest pressure kappa falls in proportion
-  to P. The tran3d version extrapolated linearly. ``Transit3D`` matches
-  ``Transit3DLive`` without Doppler when built with ``shell='linear'``,
-  ``kappa_blend='linear'`` and ``latitude_drift=False``; the test suite checks
-  this to 1e-10.
+  ``PCAOpacity`` frees its host tables when padded, so pad it only once. A
+  second ``pad`` raises an error.
+- Bad arguments raise ``ValueError`` when the model is built (an unknown
+  ``doppler`` mode, a missing ``rotation_period_days``, a provider of another
+  dtype). The older code raised ``AssertionError``, or failed inside the
+  first call.
+- ``TableOpacity`` clamps outside the table, and below the lowest pressure
+  kappa falls in proportion to P. The tran3d version extrapolated linearly.
+- The model gives the same results under ``jax.jit`` and ``lax.map`` over
+  ``jax.vmap``, in float32 and float64. Against the last ``live_transit``
+  (same inputs, pressures converted) the sector areas agree to 3e-15 of the
+  peak in float64. In float32 they agree to 2e-6 of the peak. The
+  difference is rounding of the pressure unit.
+- ``Transit3D`` matches ``Transmission3D`` without Doppler when built with
+  ``shell='linear'``, ``kappa_blend='linear'`` and ``latitude_drift=False``.
+  The test suite checks this to 1e-10.

@@ -1,0 +1,149 @@
+"""AtmosphereState, the hydrostatic level builders and the PCA providers."""
+import numpy as np
+import jax
+import jax.numpy as jnp
+import pytest
+
+from striker.atmosphere import gcm
+from striker.opacity.providers import GridOpacity, PCAOpacity
+from striker.retrieval import state as state_lib
+from striker.utils import constants
+
+R_P, MASS = 8.6e7, 1.7e27
+PA_PER_BAR = float(constants.PA_PER_BAR)
+
+
+def test_hydrostatic_levels_match_the_isothermal_closed_form():
+    """Checks an isothermal column against P(r) = P0 exp(-(1/r0 - 1/r) mu
+    m_u G M / (k T)), on the levels and above the native top (where the
+    columns are extrapolated isothermally)."""
+    t_iso, mu = 1500.0, 2.3
+    p_nat = np.logspace(1, -6, 400) * PA_PER_BAR
+    t_nat = jnp.full((2, 3, p_nat.size), t_iso)
+    _, _, z = state_lib.on_altitude_levels(t_nat, p_nat, jnp.zeros(2), R_P,
+                                           MASS, mu)
+    alt = 1.3 * float(z[0, 0, -1]) * np.linspace(1.0, 0.0, 30)
+    t, p, _ = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS, mu)
+    scale = (mu * float(constants.AMU) * float(constants.G) * MASS /
+             (float(constants.K_B) * t_iso))
+    want = p_nat[0] * np.exp(-(1.0 / R_P - 1.0 / (R_P + alt)) * scale)
+    np.testing.assert_allclose(np.asarray(p[1, 2]), want, rtol=2e-4)
+    np.testing.assert_allclose(np.asarray(t), t_iso, rtol=1e-12)
+
+
+def test_levels_cap_and_floor_count():
+    """Checks level_altitudes (top = min(highest column top, zmax_ratio *
+    r_planet)) and floor_columns (a column whose gas is unbound counts)."""
+    z_native = jnp.asarray([[0.0, 1e6], [0.0, 2e6]])
+    alt = state_lib.level_altitudes(z_native, R_P, 10.0, 5)
+    np.testing.assert_allclose(np.asarray(alt), 2e6 * np.linspace(1, 0, 5))
+    alt = state_lib.level_altitudes(z_native, R_P, 1e6 / R_P, 5)
+    np.testing.assert_allclose(np.asarray(alt), 1e6 * np.linspace(1, 0, 5))
+    with pytest.raises(ValueError, match='n_levels'):
+        state_lib.level_altitudes(z_native, R_P, 1.0, 1)
+    # Hot, light gas over a short pressure range stays bound; a huge scale
+    # height (no gravity) hits the cap of 20 r_planet.
+    p_nat = np.logspace(1, -6, 50) * PA_PER_BAR
+    t_nat = jnp.stack([jnp.full(p_nat.size, 1000.0),
+                       jnp.full(p_nat.size, 1e9)])
+    _, _, z = state_lib.on_altitude_levels(t_nat, p_nat, jnp.zeros(2), R_P,
+                                           MASS, 2.3)
+    assert int(state_lib.floor_columns(z, R_P)) == 1
+
+
+def test_state_is_a_pytree_through_jit_and_vmap():
+    """Checks a state passes through jit and vmap with its fields batched,
+    and that astype changes the precision of the fields but not the
+    geometry."""
+    shape = (2, 3, 4)
+    one = state_lib.AtmosphereState(
+        jnp.ones(shape), 2.0 * jnp.ones(shape), jnp.zeros(shape),
+        jnp.zeros(shape), jnp.linspace(3.0, 0.0, 4), jnp.asarray(5.0))
+    batch = jax.tree_util.tree_map(lambda x: jnp.stack([x, 2.0 * x]), one)
+    out = jax.jit(jax.vmap(lambda s: s.temperature * s.r_planet))(batch)
+    np.testing.assert_allclose(np.asarray(out),
+                               np.stack([5.0 * np.ones(shape),
+                                         20.0 * np.ones(shape)]))
+    low = one.astype(np.float32)
+    assert low.temperature.dtype == np.float32
+    assert low.altitude.dtype == one.altitude.dtype
+    assert low.r_planet.dtype == one.r_planet.dtype
+
+
+def test_from_atmosphere_copies_the_fields_and_refuses_bad_altitudes():
+    """Checks from_atmosphere keeps the gcm fields in SI and rejects a
+    column grid that does not descend to 0."""
+    shape = (2, 3, 4)
+    rng = np.random.default_rng(0)
+    fields = {n: rng.uniform(1.0, 2.0, shape) for n in
+              ('pressure', 'temperature', 'vel_ew', 'vel_ns')}
+    atm = gcm.Atmosphere(lat=np.array([-30.0, 30.0]),
+                         lon=np.array([0.0, 120.0, 240.0]),
+                         z=np.linspace(3e6, 0.0, 4), **fields)
+    st = state_lib.from_atmosphere(atm, R_P)
+    np.testing.assert_array_equal(np.asarray(st.pressure_pa),
+                                  fields['pressure'])
+    np.testing.assert_array_equal(np.asarray(st.vel_ns), fields['vel_ns'])
+    np.testing.assert_array_equal(np.asarray(st.altitude), atm.z)
+    assert float(st.r_planet) == R_P
+    atm.z = np.linspace(3e6, 1e5, 4)
+    with pytest.raises(ValueError, match='descend to 0'):
+        state_lib.from_atmosphere(atm, R_P)
+
+
+def _pca(dtype=np.float64, n_sp=2, n_c=3, nw=40, seed=2):
+    rng = np.random.default_rng(seed)
+    p_lay_bar = np.logspace(-6, 2, 9)
+    log_t = np.linspace(np.log10(800.0), np.log10(3000.0), 7)
+    coef = rng.normal(size=(n_sp, n_c, p_lay_bar.size, nw)) * 0.2
+    coef[:, 0] -= 27.0
+    vec = np.stack([np.ones_like(log_t), log_t - 3.0, (log_t - 3.0)**2], -1)
+    op = dict(coefT=coef, vec=np.stack([vec] * n_sp), logT=log_t)
+    rows = np.log([1e-3, 1e-5])
+    return op, p_lay_bar, log_t, vec, coef, rows
+
+
+def test_pca_and_grid_providers_match_the_expansion_at_nodes():
+    """Checks PCAOpacity (pressures in Pa) against the PCA sum written out
+    at a (T, P) node, and GridOpacity against PCAOpacity there (the grid is
+    exact at its nodes)."""
+    op, p_lay_bar, log_t, vec, coef, rows = _pca()
+    n_sp, nw = coef.shape[0], coef.shape[-1]
+    p_lay_pa = p_lay_bar * PA_PER_BAR
+    pca = PCAOpacity(op, p_lay_pa, rows, dtype=np.float64)
+    grid = GridOpacity(PCAOpacity(op, p_lay_pa, rows, dtype=np.float64),
+                       10.0**log_t[1:5])
+    pca.pad(0, nw)
+    grid.pad(0, nw)
+    i_t, i_p = 2, 4
+    t, p = jnp.asarray([10.0**log_t[i_t]]), jnp.asarray([p_lay_pa[i_p]])
+    ln_sigma = np.log(10.0) * np.einsum('sc,scw->sw', vec[i_t] * np.ones(
+        (n_sp, 1)), coef[:, :, i_p])
+    n = p_lay_pa[i_p] / (float(constants.K_B) * 10.0**log_t[i_t])
+    want = np.log(np.exp(ln_sigma + rows[:, None]).sum(0)) + np.log(n)
+    np.testing.assert_allclose(np.asarray(pca(t, p, 0, nw))[0], want,
+                               rtol=1e-12)
+    np.testing.assert_allclose(np.asarray(grid(t, p, 0, nw)),
+                               np.asarray(pca(t, p, 0, nw)), rtol=1e-12)
+    assert grid.pressure_grid_pa.shape == (4, p_lay_pa.size)
+    np.testing.assert_allclose(np.asarray(grid.pressure_grid_pa[0]),
+                               p_lay_pa, rtol=1e-14)
+
+
+def test_providers_take_abundances_per_call_and_check_their_layers():
+    """Checks that abundances passed to a call replace the default (adding
+    ln 2 to every row doubles kappa), and that layer pressures in the wrong
+    unit are refused."""
+    op, p_lay_bar, log_t, _, _, rows = _pca()
+    nw = op['coefT'].shape[-1]
+    pca = PCAOpacity(op, p_lay_bar * PA_PER_BAR, rows, dtype=np.float64)
+    pca.pad(0, nw)
+    t, p = jnp.asarray([1500.0]), jnp.asarray([1e4])
+    base = pca(t, p, 0, nw)
+    doubled = pca(t, p, 0, nw, abundances=jnp.asarray(rows) + np.log(2.0))
+    np.testing.assert_allclose(np.asarray(doubled - base), np.log(2.0),
+                               atol=1e-12)
+    with pytest.raises(ValueError, match='layer_pressure_pa'):
+        PCAOpacity(op, p_lay_bar[::-1] * PA_PER_BAR, rows)
+    with pytest.raises(ValueError, match='pressure_nodes_pa'):
+        GridOpacity(pca, 10.0**log_t[1:5], np.array([1.0]))

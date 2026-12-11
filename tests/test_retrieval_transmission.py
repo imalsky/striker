@@ -1,0 +1,212 @@
+"""Transmission3D: the dense path-weight model against the fixed-geometry
+model, the Doppler modes, batching and the argument checks."""
+import dataclasses
+
+import numpy as np
+import jax
+import jax.numpy as jnp
+import pytest
+
+from striker.opacity.providers import PCAOpacity
+from striker.retrieval import (AtmosphereState, Transmission3D, depth_ppm,
+                               geometry)
+from striker.rt import fast_transit
+
+R_P, R_STAR = 8.6e7, 7.6e8
+PA_PER_BAR = 1e5
+LAT = np.array([-67.5, -22.5, 22.5, 67.5])
+LON = fast_transit.fine_lon(10.0)
+
+
+def _table(nw=96, seed=0):
+    """A non-gray log10 kappa [1/m] table on (T, log10 P [Pa]) nodes: a
+    continuum and lines a few pixels wide."""
+    rng = np.random.default_rng(seed)
+    t_nodes = np.linspace(800.0, 3000.0, 6)
+    logp_pa = np.linspace(-8.0, 2.0, 11) + 5.0
+    lines = np.convolve(rng.normal(size=nw + 2), np.ones(3) / 3.0, 'valid')
+    table = (-6.0 + 0.6 * (logp_pa[None, :, None] - 5.0) + 4e-4 *
+             (t_nodes[:, None, None] - 1500.0) + 1.5 * lines[None, None, :])
+    return table, t_nodes, logp_pa
+
+
+def _state(nlev, z_top=4.0e6):
+    """A day-night planet on nlev levels, as an AtmosphereState (SI)."""
+    alt = z_top * np.linspace(1.0, 0.0, nlev)
+    lonr, latr = np.radians(LON), np.radians(LAT)
+    shape = (LAT.size, LON.size, nlev)
+    t = (1300.0 + 500.0 * np.cos(lonr)[None, :, None] *
+         np.cos(latr)[:, None, None]) * np.ones(shape)
+    p = 10.0 * PA_PER_BAR * np.exp(-alt / 5.0e5)[None, None, :] * np.ones(
+        shape)
+    u = 4.0e3 * np.ones(shape)
+    v = 1.0e3 * np.sin(lonr)[None, :, None] * np.ones(shape)
+    return AtmosphereState(*(jnp.asarray(x, float) for x in (t, p, u, v, alt,
+                                                              R_P)))
+
+
+def _model(table_args, nlev, phases, doppler, chunk, **kw):
+    table, t_nodes, logp_pa = table_args
+    wl = 0.5 * np.exp(np.arange(table.shape[-1]) * kw.pop('dlnl', 3e-5))
+    opac = fast_transit.TableOpacity(table, t_nodes, logp_pa, dtype=np.float64)
+    return Transmission3D(LAT, LON, nlev, R_STAR, phases, wl, opac,
+                          kw.pop('zmax_ratio', 0.1), chunk=chunk,
+                          doppler=doppler, dtype=np.float64, **kw)
+
+
+def test_model_equals_the_fixed_geometry_model_without_doppler():
+    """Checks the dense path-weight product against Transit3D's crossing
+    sums (shell='linear', linear blend in longitude, no latitude drift): the
+    same quadrature, so the same depths to rounding, at three phases. The
+    depth includes the opaque core (depth_ppm)."""
+    table, t_nodes, logp = _table()
+    wl = 0.5 * np.exp(np.arange(table.shape[-1]) * 3e-5)
+    state = _state(24)
+    phases = np.array([-12.0, 0.0, 9.0])
+    opac = fast_transit.TableOpacity(table, t_nodes, logp, dtype=np.float64)
+    live = Transmission3D(LAT, LON, 24, R_STAR, phases, wl, opac,
+                          1.2 * float(state.altitude[0]) / R_P, chunk=32,
+                          doppler='off', dtype=np.float64)
+    got = np.asarray(depth_ppm(live.model(state)))
+    for k, ph in enumerate(phases):
+        fixed = fast_transit.Transit3D(LAT, LON, np.asarray(state.altitude),
+                                       R_P, R_STAR, [ph], wl, opac,
+                                       dtype=np.float64, shell='linear',
+                                       kappa_blend='linear',
+                                       latitude_drift=False)
+        want = np.asarray(
+            fixed.depth(state.temperature, state.pressure_pa))[0]
+        np.testing.assert_allclose(got[k], want, rtol=1e-10)
+
+
+def test_second_order_doppler_approaches_exact_shifts():
+    """Checks that the expansion around reference phases is far closer to
+    exact per-phase shifts than ignoring the Doppler shift: 'second' is
+    within 0.5% of the Doppler signal (exact - off; 0.18% here), 'first'
+    within 1% (0.31%), and 'second' is the closer."""
+    table = _table(nw=160, seed=1)
+    state = _state(20)
+    phases = np.linspace(-15.0, 15.0, 5)
+    depth = {}
+    for mode in ('off', 'exact', 'first', 'second'):
+        model = _model(table, 20, phases, mode, 64, dlnl=1e-5,
+                       zmax_ratio=1.2 * float(state.altitude[0]) / R_P,
+                       rotation_period_days=2.0, ref_phases_deg=(-7.5, 7.5))
+        depth[mode] = np.asarray(model.model(state).sector_area).sum((1, 2))
+    signal = np.abs(depth['exact'] - depth['off']).max()
+    lines = depth['exact'] - depth['exact'].mean(-1, keepdims=True)
+    assert signal > 0.05 * np.abs(lines).max()
+    error = {m: np.abs(depth[m] - depth['exact']).max() / signal
+             for m in ('first', 'second')}
+    assert error['second'] < min(0.005, error['first'])
+    assert error['first'] < 0.01
+
+
+def test_disc_weights_equal_the_fixed_backends():
+    """Checks the traceable disc weights against fast_transit's (same
+    numbers, bitwise), with and without explicit latitude weights."""
+    alt = 1.7e6 * np.linspace(1, 0, 25)
+    for lat in (LAT, LAT[:1]):
+        w, core = geometry.disc_weights(alt, R_P, R_STAR,
+                                        geometry.band_widths(lat))
+        want_w, want_core = fast_transit.limb_weights_levels(
+            alt, R_P, R_STAR, lat)
+        np.testing.assert_array_equal(np.asarray(w), want_w)
+        assert float(core) == float(want_core)
+    gl = np.array([0.6, 0.97, 0.97, 0.6])
+    np.testing.assert_array_equal(geometry.band_widths(LAT, gl), gl)
+
+
+def _pca_model(dtype, doppler, **kw):
+    rng = np.random.default_rng(4)
+    nw, n_sp, n_c = 48, 2, 3
+    p_lay = np.logspace(-6, 2, 9) * PA_PER_BAR
+    log_t = np.linspace(np.log10(800.0), np.log10(3000.0), 7)
+    coef = rng.normal(size=(n_sp, n_c, p_lay.size, nw)) * 0.3
+    coef[:, 0] -= 27.0
+    vec = np.stack([np.ones_like(log_t), log_t - 3.0, (log_t - 3.0)**2], -1)
+    op = dict(coefT=coef, vec=np.stack([vec] * n_sp), logT=log_t)
+    abund = np.log([1e-3, 1e-5])
+    opac = PCAOpacity(op, p_lay, abund, dtype=dtype)
+    wl = 0.5 * np.exp(np.arange(nw) * 2e-5)
+    return Transmission3D(LAT, LON, 12, R_STAR, [-10.0, 0.0, 10.0], wl, opac,
+                          0.1, chunk=32, doppler=doppler, dtype=dtype,
+                          rotation_period_days=2.0, ref_phases_deg=(0.0,),
+                          **kw), abund
+
+
+@pytest.mark.parametrize('doppler', ['off', 'exact', 'second'])
+def test_jit_and_vmap_equal_eager_calls(doppler):
+    """Checks lax.map over vmap under jit (how a retrieval calls the model)
+    gives the eager per-sample results, with a cloud deck and per-call
+    abundances, and that a clean run counts no clamps."""
+    model, abund = _pca_model(np.float64, doppler)
+    state = _state(12, z_top=3.0e6)
+    states = [
+        dataclasses.replace(state, temperature=state.temperature * f)
+        for f in (1.0, 1.2, 0.9, 1.1)
+    ]
+    batch = jax.tree_util.tree_map(lambda *x: jnp.stack(x), *states)
+    shift = jnp.asarray([0.0, 0.3, -0.2, 0.1])
+
+    def run(s, a):
+        return model.model(s, arrs=model.arrs,
+                           abundances=jnp.asarray(abund) + a,
+                           cloud_top_pa=1e4)
+
+    f = jax.jit(lambda b, a: jax.lax.map(
+        lambda x: jax.vmap(run)(*x),
+        (jax.tree_util.tree_map(lambda x: x.reshape((2, 2) + x.shape[1:]), b),
+         a.reshape(2, 2))))
+    got = f(batch, shift)
+    for i in range(4):
+        one = run(jax.tree_util.tree_map(lambda x: x[i], batch), shift[i])
+        np.testing.assert_allclose(np.asarray(got.sector_area)[i // 2, i % 2],
+                                   np.asarray(one.sector_area), rtol=1e-10)
+        np.testing.assert_allclose(np.asarray(got.level_area)[i // 2, i % 2],
+                                   np.asarray(one.level_area), rtol=1e-10)
+    assert int(np.sum(got.diagnostics.doppler_over_vmax)) == 0
+    assert int(np.sum(got.diagnostics.top_above_zmax)) == 0
+    assert np.asarray(depth_ppm(got)).shape == (2, 2, 3, 48)
+
+
+def test_diagnostics_count_the_clamps():
+    """Checks the counts of Doppler shifts past vmax and of a top level above
+    zmax_ratio * r_planet."""
+    model, _ = _pca_model(np.float64, 'exact', vmax=1.0)
+    state = _state(12, z_top=3.0e6)
+    diag = model.model(state).diagnostics
+    assert int(diag.doppler_over_vmax) > 0  # 4 km/s winds, vmax 1 m/s
+    assert int(diag.top_above_zmax) == 0
+    high = _state(12, z_top=2.0e7)  # 0.23 r_planet > zmax_ratio 0.1
+    assert int(model.model(high).diagnostics.top_above_zmax) == 1
+
+
+def test_construction_and_call_checks_name_the_value_and_the_fix():
+    """Checks the errors of bad arguments: provider dtype, Doppler mode,
+    rotation period, lon grid, wavelength grid, and a state of the wrong
+    shape."""
+    table, t_nodes, logp = _table()
+    wl = 0.5 * np.exp(np.arange(table.shape[-1]) * 3e-5)
+    opac64 = fast_transit.TableOpacity(table, t_nodes, logp, dtype=np.float64)
+
+    def build(**kw):
+        args = dict(lat=LAT, lon=LON, n_levels=8, r_star=R_STAR,
+                    phases_deg=[0.0], wavelength_um=wl, opacity=opac64,
+                    zmax_ratio=0.1, doppler='off', dtype=np.float64)
+        args.update(kw)
+        return Transmission3D(**args)
+
+    with pytest.raises(ValueError, match='opacity provider'):
+        build(dtype=np.float32)
+    with pytest.raises(ValueError, match='doppler must be'):
+        build(doppler='third')
+    with pytest.raises(ValueError, match='rotation_period_days'):
+        build(doppler='exact')
+    with pytest.raises(ValueError, match='uniform periodic'):
+        build(lon=LON + 0.1 * np.arange(LON.size))
+    with pytest.raises(ValueError, match='ln-uniform'):
+        build(wavelength_um=np.linspace(0.5, 0.6, wl.size))
+    model = build()
+    with pytest.raises(ValueError, match='state.temperature'):
+        model.model(_state(9))
