@@ -245,7 +245,7 @@ def _crossing_angle(r_tangent, r_cross, lat):
             r_cross[None, None, :]**2 - (r_tangent[None, :, None] * s)**2,
             1e-30))
     return jnp.degrees(
-        jnp.arccos(jnp.clip(r_tangent[None, :, None] * c / den, -1.0, 1.0)))
+        geometry.arccos_le1(r_tangent[None, :, None] * c / den))
 
 
 def crossing_latitude(r_tangent, r_cross, lat):
@@ -261,8 +261,7 @@ def crossing_latitude(r_tangent, r_cross, lat):
     s = jnp.sin(jnp.radians(jnp.asarray(lat)))[:, None, None]
     y = jnp.asarray(r_tangent)[None, :, None] * s
     return jnp.degrees(
-        jnp.arcsin(jnp.clip(y / jnp.asarray(r_cross)[None, None, :], -1.0,
-                            1.0)))
+        geometry.arcsin_le1(y / jnp.asarray(r_cross)[None, None, :]))
 
 
 def lat_bracket(lat, target):
@@ -358,7 +357,7 @@ def level_geometry(alt, r_planet, lat):
 
     def s_of(rr):
         """Half-chord: distance along the ray from its tangent point to rr."""
-        return jnp.sqrt(jnp.maximum(rr**2 - a**2, 0.0))
+        return geometry.sqrt_pos(rr**2 - a**2)
 
     def F(rr, ss):
         """Antiderivative of r ds along the ray.

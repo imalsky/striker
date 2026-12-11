@@ -15,8 +15,8 @@ and no in-place mutation. Because jnp arrays are immutable, the
 diagonal-override and last-column tricks that an item-assignment version
 would use are expressed here with jnp.where/concatenate instead, so the
 module is jit/vmap/grad-able as-is. The square roots and arccos that
-vanish at a ray's tangent point use the double-where pattern (_sqrt_pos,
-_arccos_le1), so gradients are finite there: 0 at exactly the tangent
+vanish at a ray's tangent point use the double-where pattern (sqrt_pos,
+arccos_le1, arcsin_le1), so gradients are finite there: 0 at exactly the tangent
 point, where the true derivative is infinite. Precision (float32/float64)
 follows the process-global JAX setting (importing striker enables float64; see
 opacity/lookup.py's docstring); this module does not touch dtype itself.
@@ -25,18 +25,25 @@ import numpy as np
 import jax.numpy as jnp
 
 
-def _sqrt_pos(x):
+def sqrt_pos(x):
     """sqrt(max(x, 0)) with a finite gradient (0) where x <= 0."""
     pos = x > 0
     return jnp.where(pos, jnp.sqrt(jnp.where(pos, x, 1.0)), 0.0)
 
 
-def _arccos_le1(x):
+def arccos_le1(x):
     """arccos(clip(x, -1, 1)) with a finite gradient (0) where |x| >= 1."""
     inside = jnp.abs(x) < 1
     # Outside: arccos(+-1) = 0 or pi, as constants (no gradient path).
     return jnp.where(inside, jnp.arccos(jnp.where(inside, x, 0.0)),
                      jnp.where(x > 0, 0.0, jnp.pi))
+
+
+def arcsin_le1(x):
+    """arcsin(clip(x, -1, 1)) with a finite gradient (0) where |x| >= 1."""
+    inside = jnp.abs(x) < 1
+    return jnp.where(inside, jnp.arcsin(jnp.where(inside, x, 0.0)),
+                     jnp.where(x > 0, jnp.pi / 2, -jnp.pi / 2))
 
 
 def check_lat_lon(lat, lon):
@@ -121,7 +128,7 @@ def transmission_path_length(ds, r_planet):
 
     # raw[j, k] = half-chord length from the tangent plane out to the outer
     # radius of shell k, for a ray tangent at level j.
-    raw = _sqrt_pos(b[None, :]**2 - a[:, None]**2)
+    raw = sqrt_pos(b[None, :]**2 - a[:, None]**2)
 
     # dl[j, k] = raw[j, k] - raw[j, k+1] for k < ntau-1 (differenced), or
     # raw[j, j] on the diagonal (the innermost shell of a ray is not
@@ -199,7 +206,7 @@ def transmission_ray_strike_phi(ds, r_planet, lat):
     b_k = b[None, None, :]
 
     denom = jnp.sqrt(jnp.maximum(b_k**2 - (a_j * sin_lat)**2, 1e-30))
-    return jnp.degrees(_arccos_le1((a_j * cos_lat) / denom))
+    return jnp.degrees(arccos_le1((a_j * cos_lat) / denom))
 
 
 def emission_path_length(ds, r_planet, lat, lon, phase):
@@ -239,7 +246,7 @@ def emission_path_length(ds, r_planet, lat, lon, phase):
         jnp.cos(-jnp.pi / 2.0 + lon_rad + phase_rad))**2
     offset_sq = jnp.asarray(offset_sq)[..., None]
 
-    raw = _sqrt_pos(b**2 - offset_sq)
+    raw = sqrt_pos(b**2 - offset_sq)
 
     # Differenced increments for all but the last layer, then the last
     # layer's bottom-boundary correction, concatenated (no item
@@ -297,8 +304,8 @@ def transmission_level_weights(r_levels, lat):
     a = r[:, None]
     # Segment i = 1..n-1: levels i-1 (up) and i (lo).
     r_up, r_lo = r[None, :-1], r[None, 1:]
-    s_up = _sqrt_pos(r_up**2 - a**2)
-    s_lo = _sqrt_pos(r_lo**2 - a**2)
+    s_up = sqrt_pos(r_up**2 - a**2)
+    s_lo = sqrt_pos(r_lo**2 - a**2)
     L = s_up - s_lo
     # int_{lo}^{up} r ds. w_up below subtracts r_lo * L from it, i.e. works
     # relative to r_lo to keep precision: int (r - r_lo) ds.
@@ -318,5 +325,5 @@ def transmission_level_weights(r_levels, lat):
     cos_lat = jnp.cos(lat_rad)[:, None, None]
     a_j, r_i = r[None, :, None], r[None, None, :]
     denom = jnp.sqrt(jnp.maximum(r_i**2 - (a_j * sin_lat)**2, 1e-30))
-    phi = jnp.degrees(_arccos_le1(a_j * cos_lat / denom))
+    phi = jnp.degrees(arccos_le1(a_j * cos_lat / denom))
     return w, phi
