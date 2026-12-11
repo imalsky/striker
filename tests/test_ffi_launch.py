@@ -160,11 +160,20 @@ def test_handler_rejects_bad_attributes(kernels):
                  bx=BLOCK,
                  scalars=str(N))
     _same(_raw_call(spec, (a, w, b), **attrs), a * w[0] + b)
-    with pytest.raises(Exception, match='ranks has 2 entries for 4 buffers'):
-        _raw_call(spec, (a, w, b), **{**attrs, 'ranks': '1,1'}
-                  ).block_until_ready()
+    bad = {
+        'ranks has 2 entries for 4 buffers': {'ranks': '1,1'},
+        'rank -1 is negative': {'ranks': '1,-1,1,1'},
+        'scalars is not comma-separated integers': {'scalars': '12x'},
+        'gx is 0, outside': {'gx': 0},
+        'smem is -1, outside': {'smem': -1},
+    }
+    for message, change in bad.items():
+        with pytest.raises(jax.errors.JaxRuntimeError, match=message):
+            _raw_call(spec, (a, w, b), **{**attrs, **change}
+                      ).block_until_ready()
     del attrs['function']
-    with pytest.raises(Exception, match='attributes function and ranks'):
+    with pytest.raises(jax.errors.JaxRuntimeError,
+                       match='attributes function and ranks'):
         _raw_call(spec, (a, w, b), **attrs).block_until_ready()
 
 

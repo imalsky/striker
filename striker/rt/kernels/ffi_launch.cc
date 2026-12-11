@@ -56,6 +56,8 @@ void* const kLaunchParamBufferSize = reinterpret_cast<void*>(2);
 constexpr size_t kPointerBytes = sizeof(uint64_t);
 constexpr size_t kScalarBytes = sizeof(int32_t);
 constexpr int kDecimal = 10;
+// Largest grid, block or shared-memory size cuLaunchKernel takes (unsigned).
+constexpr int64_t kMaxLaunchValue = UINT32_MAX;
 constexpr const char* kDriverLibrary = "libcuda.so.1";
 
 struct Driver {
@@ -132,16 +134,17 @@ struct Attrs {
   bool has_ranks = false;
 };
 
-std::vector<int64_t> ParseInts(const std::string& text) {
-  std::vector<int64_t> values;
+// Parses comma-separated decimal integers; false on any other text.
+bool ParseInts(const std::string& text, std::vector<int64_t>* values) {
   const char* p = text.c_str();
   while (*p != '\0') {
     char* end = nullptr;
-    values.push_back(std::strtoll(p, &end, kDecimal));
-    if (end == p) break;
+    const int64_t v = std::strtoll(p, &end, kDecimal);
+    if (end == p || (*end != ',' && *end != '\0')) return false;
+    values->push_back(v);
     p = (*end == ',') ? end + 1 : end;
   }
-  return values;
+  return true;
 }
 
 // Stores an integer attribute; false if the name is not one of them.
@@ -173,17 +176,56 @@ bool SetInteger(const std::string& name, int64_t v, Attrs* a) {
   return true;
 }
 
-// Returns false and sets *bad if an attribute is unknown or has a wrong type.
+// cuLaunchKernel takes unsigned 32-bit grid, block and shared-memory sizes.
+bool CheckLaunchShape(const Attrs& a, std::string* bad) {
+  const char* names[] = {"gx", "gy", "gz", "bx", "by", "bz"};
+  const int64_t sizes[] = {a.grid[0],  a.grid[1],  a.grid[2],
+                           a.block[0], a.block[1], a.block[2]};
+  for (int i = 0; i < 6; ++i) {
+    if (sizes[i] < 1 || sizes[i] > kMaxLaunchValue) {
+      *bad = std::string(names[i]) + " is " + std::to_string(sizes[i]) +
+             ", outside [1, " + std::to_string(kMaxLaunchValue) + "]";
+      return false;
+    }
+  }
+  if (a.smem < 0 || a.smem > kMaxLaunchValue) {
+    *bad = "smem is " + std::to_string(a.smem) + ", outside [0, " +
+           std::to_string(kMaxLaunchValue) + "]";
+    return false;
+  }
+  return true;
+}
+
+// Returns false and sets *bad if an attribute is unknown or has a wrong type,
+// or a launch size does not fit cuLaunchKernel.
 bool ReadAttrs(const XLA_FFI_Attrs& in, Attrs* a, std::string* bad) {
   for (int64_t i = 0; i < in.size; ++i) {
     const XLA_FFI_ByteSpan* n = in.names[i];
     const std::string name(n->ptr, n->len);
     if (in.types[i] == XLA_FFI_AttrType_STRING) {
       const auto* s = static_cast<const XLA_FFI_ByteSpan*>(in.attrs[i]);
-      const std::vector<int64_t> v = ParseInts(std::string(s->ptr, s->len));
+      const std::string text(s->ptr, s->len);
+      std::vector<int64_t> v;
+      if (!ParseInts(text, &v)) {
+        *bad = "attribute " + name + " is not comma-separated integers: '" +
+               text + "'";
+        return false;
+      }
       if (name == "scalars") {
-        for (int64_t x : v) a->scalars.push_back(static_cast<int32_t>(x));
+        for (int64_t x : v) {
+          if (x < INT32_MIN || x > INT32_MAX) {
+            *bad = "scalar " + std::to_string(x) + " does not fit in int32";
+            return false;
+          }
+          a->scalars.push_back(static_cast<int32_t>(x));
+        }
       } else if (name == "ranks") {
+        for (int64_t x : v) {
+          if (x < 0) {
+            *bad = "rank " + std::to_string(x) + " is negative";
+            return false;
+          }
+        }
         a->ranks = v;
         a->has_ranks = true;
       } else {
@@ -207,7 +249,7 @@ bool ReadAttrs(const XLA_FFI_Attrs& in, Attrs* a, std::string* bad) {
       return false;
     }
   }
-  return true;
+  return CheckLaunchShape(*a, bad);
 }
 
 // Bytes per element, 0 for a type the launcher does not handle.
@@ -254,9 +296,7 @@ bool BatchStrides(const std::vector<XLA_FFI_Buffer*>& bufs,
     }
     if (batch_dims < 0 || (batch_dims != 0 && batch_dims != m)) {
       *bad = who + " has " + std::to_string(batch_dims) +
-             " batch dimensions, the first result has " + std::to_string(m) +
-             " (an operand batched at only some levels of nested vmap needs "
-             "a JAX with vmap_method)";
+             " batch dimensions, the first result has " + std::to_string(m);
       return false;
     }
     std::vector<int64_t> stride(m, 0);

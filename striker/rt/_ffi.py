@@ -158,8 +158,9 @@ def _ensure_registered():
             raise FFIError(f'could not load or register {path}: {exc}. '
                            f'Delete the cache directory {_cache_dir()} and '
                            'run again.') from exc
-        _library, _registered = library, True
+        # _session is set first: other threads read _registered unlocked.
         _session = secrets.randbits(_SESSION_BITS)
+        _library, _registered = library, True
 
 
 def _dims(values, what):
