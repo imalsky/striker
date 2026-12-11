@@ -200,6 +200,10 @@ Other differences:
 - ``on_altitude_levels`` uses striker's gravitational constant, 6.67430e-11
   (CODATA 2018), not 6.674e-11. Altitudes change by about 5e-5 relative, and
   so does the absorbing area.
+- ``level_area`` is the mean over the real wavelengths only. The earlier code
+  also averaged the padded wavelengths of the last batch whenever the number
+  of wavelengths was not a multiple of ``chunk``. ``sector_area`` was not
+  affected.
 - ``pad`` returns the padded arrays as well as keeping them in ``.arrs``. A
   ``PCAOpacity`` frees its host tables when padded, so pad it only once. A
   second ``pad`` raises an error.

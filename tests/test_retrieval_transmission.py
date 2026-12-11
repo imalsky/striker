@@ -102,6 +102,23 @@ def test_second_order_doppler_approaches_exact_shifts():
     assert error['first'] < 0.01
 
 
+def test_wavelength_padding_stays_out_of_the_level_area_mean():
+    """Checks the results do not depend on the batch size when the last
+    batch is padded past the wavelength grid: 96 wavelengths in batches of
+    96 (no padding) and 40 (24 padded). The padded wavelengths used to enter
+    level_area's mean."""
+    table = _table()
+    state = _state(16)
+    res = {
+        chunk: _model(table, 16, [0.0], 'off', chunk).model(state)
+        for chunk in (96, 40)
+    }
+    np.testing.assert_allclose(res[40].sector_area, res[96].sector_area,
+                               rtol=1e-10)
+    np.testing.assert_allclose(res[40].level_area, res[96].level_area,
+                               rtol=1e-10)
+
+
 def test_disc_weights_equal_the_fixed_backends():
     """Checks the traceable disc weights against fast_transit's (same
     numbers, bitwise), with and without explicit latitude weights."""

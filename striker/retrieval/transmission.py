@@ -379,7 +379,11 @@ class Transmission3D:
                 tau = tau + tau_cloud
             occ = -jnp.expm1(-jnp.maximum(tau, 0.0))  # (l, 2, q, j, n)
             S = jnp.einsum('lkqjw,lj->qklw', occ, wgt)
-            rho = jnp.einsum('lkjw,lj->klj', occ[:, :, self.q_ref], wgt)
+            # The last batch is padded past nw: those wavelengths stay out
+            # of the mean.
+            real = (start + jnp.arange(n) < self.nw).astype(self.dtype)
+            rho = jnp.einsum('lkjw,lj,w->klj', occ[:, :, self.q_ref], wgt,
+                             real)
             return S, rho
 
         starts = jnp.arange(self.nchunk) * self.chunk
@@ -387,6 +391,5 @@ class Transmission3D:
         S = jnp.moveaxis(S, 0, 3).reshape(S.shape[1:4] + (-1,))[..., :self.nw]
         top_above = (jnp.asarray(altitude)[0] >
                      self.zmax_ratio * r_planet).astype(jnp.int32)
-        rho = rho.sum(0) / (self.nchunk * self.chunk)
-        return TransmissionResult(S, rho, core,
+        return TransmissionResult(S, rho.sum(0) / self.nw, core,
                                   Diagnostics(over_vmax, top_above))
