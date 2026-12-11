@@ -23,3 +23,13 @@ striker.retrieval.transmission
 ------------------------------
 
 .. automodule:: striker.retrieval.transmission
+
+striker.retrieval.emission
+--------------------------
+
+.. automodule:: striker.retrieval.emission
+
+striker.retrieval.clouds
+------------------------
+
+.. automodule:: striker.retrieval.clouds

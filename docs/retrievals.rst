@@ -201,8 +201,8 @@ geometry computed in the call:
   (``fast_transit.limb_sweep``). The crossing layout is
   ``fast_transit.crossing_rows`` with this call's level geometry. The gas is
   blended in ln kappa between a crossing's cells, with latitude drift, as
-  ``Transit3D.limb_emission`` does by default. The limb is float32, whatever
-  ``dtype`` is.
+  ``Transit3D.limb_emission`` does by default. The kernel runs in the
+  precision of ``dtype``. With float32 it is the forward code's own.
 
 Every (column, level) cell is a pair, so one opacity lookup on all cells
 serves the disc and the limb. ``chunk`` is the number of wavelengths per
@@ -218,9 +218,10 @@ The test suite compares with ``spectra.emission(slant_sampling=False)`` on
 the same atmosphere and table. The numbers are the largest relative
 differences over three phases and four wavelengths.
 
-- float64: the disc agrees to 2e-16. The limb agrees to 5e-9. The forward
-  limb kernel is float32, and its crossing weights come from a different XLA
-  program here, which moves a few of them by one float32 rounding.
+- float64: the disc agrees to 2e-16. The limb agrees to 7e-9 of the peak
+  of the spectrum. The forward limb kernel is float32, and its crossing
+  weights come from a different XLA program here, which moves a few of them
+  by one float32 rounding.
 - float32: the disc agrees to 2e-7 (the lookup is ``exp(ln kappa)`` here and
   ``10**log10 kappa`` there).
 - An isothermal atmosphere gives ``fp_fs_ppm * B(t_star) / B(T)`` equal to
@@ -228,6 +229,33 @@ differences over three phases and four wavelengths.
 - A thin gray atmosphere with B linear in tau gives a disc flux of
   ``pi (B0 + 2 B1 / 3)``. The error falls from 2e-4 at 8 levels to 8e-6 at
   64.
+
+Gradients
+^^^^^^^^^
+
+``model`` is differentiable with ``jax.grad`` and ``jax.jacrev`` with respect
+to ``temperature``, ``pressure_pa`` and ``altitude`` of the state, and to
+``abundances``. It runs on plain JAX; there is no custom derivative.
+Gradients are finite wherever the value is. The ray geometry has square
+roots, arccos and arcsin that are singular at a ray's tangent point and at
+the clipped edges of the crossing layout. They use the double-where forms in
+``striker.rt.geometry`` (``sqrt_pos``, ``arccos_le1``, ``arcsin_le1``). Their
+values are bitwise those of the clipped forms. Their gradient is 0 where the
+true one is infinite.
+
+The test suite compares reverse-mode gradients of the disc and of the limb
+with central differences in float64 (``jax.test_util.check_grads``, order 1)
+on a small model, with respect to temperature, pressure and altitude, and
+with respect to the ln mixing ratios of a ``PCAOpacity``. They agree to
+1e-5 or better, except the limb's gradient with respect to altitude, which
+agrees to 5e-5. Its crossing lengths are differences of squares of radii of
+about 1e7 m, so the value carries about 1e-8 of rounding noise that a small
+step turns into error in the slope. Pressure is perturbed as a ratio,
+because it spans many decades.
+
+The forward code clips a layer's optical depth at ``two_stream.DTAU_MAX``.
+The result has a kink where a layer reaches it, and the gradient there is
+one-sided: 0 for the clipped layer.
 
 Not in Emission3D yet
 ^^^^^^^^^^^^^^^^^^^^^
@@ -241,7 +269,6 @@ The forward emission has these. Emission3D does not.
   kappa = 1 / m in the cells at or below the top, as in ``Transmission3D``.
   It is not a continuous deck.
 - The disc's latitude weights follow the grid's cells, not ``lat_weights``.
-- Gradients are not tested.
 
 Moving from tran3d.py
 ---------------------

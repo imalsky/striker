@@ -4,11 +4,13 @@
     clouds: RMClouds, the condensate clouds of each sample's temperature.
     geometry: the ray geometry rebuilt in every call.
     transmission: Transmission3D.
+    emission: Emission3D.
     results: the result tuples and depth_ppm.
 
 See docs/retrievals.rst.
 """
 from striker.retrieval.clouds import CloudState, RMClouds
+from striker.retrieval.emission import Emission3D
 from striker.retrieval.results import (Diagnostics, EmissionResult,
                                        TransmissionResult, depth_ppm)
 from striker.retrieval.state import (AtmosphereState, floor_columns,
@@ -18,7 +20,7 @@ from striker.retrieval.transmission import DOPPLER_MODES, Transmission3D
 
 __all__ = [
     'AtmosphereState', 'CloudState', 'Diagnostics', 'DOPPLER_MODES',
-    'EmissionResult', 'RMClouds', 'Transmission3D', 'TransmissionResult',
-    'depth_ppm', 'floor_columns', 'from_atmosphere', 'level_altitudes',
-    'on_altitude_levels'
+    'Emission3D', 'EmissionResult', 'RMClouds', 'Transmission3D',
+    'TransmissionResult', 'depth_ppm', 'floor_columns', 'from_atmosphere',
+    'level_altitudes', 'on_altitude_levels'
 ]
