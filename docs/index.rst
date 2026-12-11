@@ -14,6 +14,7 @@ formulation of the transmission geometry.
 
    installation
    quickstart
+   retrievals
 
 .. toctree::
    :maxdepth: 1
