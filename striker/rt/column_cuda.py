@@ -9,7 +9,6 @@ thin-layer terms that would cancel in float32.
 import collections
 import ctypes
 import functools
-import threading
 import weakref
 
 import jax
@@ -84,21 +83,16 @@ class _Workspace:
 # Idle workspaces by (device ordinal, blocks, wavelengths), kept for the
 # process so that a launch allocates nothing; a Pending holds one until its
 # result is read or it is dropped. Reuse is safe once a workspace is back:
-# every launch on a device runs on one stream, in order.
+# every launch on a device runs on one stream, in order. (No lock: list
+# append and pop are atomic, and the return also runs from finalizers.)
 _IDLE = collections.defaultdict(list)
-_IDLE_LOCK = threading.Lock()
 
 
 def _take_workspace(key):
-    with _IDLE_LOCK:
-        if _IDLE[key]:
-            return _IDLE[key].pop()
-    return _Workspace(*key[1:])
-
-
-def _return_workspace(key, workspace):
-    with _IDLE_LOCK:
-        _IDLE[key].append(workspace)
+    try:
+        return _IDLE[key].pop()
+    except IndexError:
+        return _Workspace(*key[1:])
 
 
 class Pending:
@@ -107,8 +101,8 @@ class Pending:
     def __init__(self, key, workspace, nw, solid, keep):
         self._ws, self._nw, self._solid = workspace, nw, solid
         self._keep = keep  # inputs the kernels read until they finish
-        self._release = weakref.finalize(self, _return_workspace, key,
-                                         workspace)
+        self._ordinal = key[0]
+        self._release = weakref.finalize(self, _IDLE[key].append, workspace)
 
     def result(self):
         """(nw,) float64 thermal flux of the visible disc, W m^-2 Hz^-1
@@ -119,6 +113,7 @@ class Pending:
         """
         if not self._release.alive:
             raise RuntimeError('this column_cuda result was already taken')
+        _cuda.bind(self._ordinal)
         out = self._ws.total.read(np.empty(self._nw, np.float64))
         self._keep = None
         self._release()

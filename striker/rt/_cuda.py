@@ -9,6 +9,7 @@ inputs must be ready before a launch and kept alive until it finishes.
 import ctypes
 import functools
 import pathlib
+import threading
 
 import numpy as np
 
@@ -22,6 +23,7 @@ _ATTR_MAX_DYNAMIC_SHARED = 8  # CUfunction_attribute
 _ATTR_CC_MAJOR, _ATTR_CC_MINOR = 75, 76  # CUdevice_attribute
 _ATTR_MAX_SHARED_OPTIN = 97  # CUdevice_attribute
 _STREAM_NON_BLOCKING = 1  # CU_STREAM_NON_BLOCKING
+_STREAM_LOCK = threading.Lock()
 
 
 def nvrtc_available():
@@ -104,7 +106,8 @@ def stream():
     """The stream of the device whose context is current."""
     dev = ctypes.c_int()
     check(driver().cuCtxGetDevice(ctypes.byref(dev)), 'current device')
-    return _stream_of(dev.value)
+    with _STREAM_LOCK:  # one stream per device, even on a first race
+        return _stream_of(dev.value)
 
 
 def synchronize():
@@ -224,8 +227,8 @@ class Buffer:
 
     def write(self, array):
         """Copies a host array into the buffer's start, after the kernels
-        launched before (from pageable memory: array may change once this
-        returns)."""
+        launched before. The copy is queued: keep array alive and unchanged
+        until the stream is next waited for (read() or synchronize())."""
         array = np.ascontiguousarray(array)
         check(
             driver().cuMemcpyHtoDAsync_v2(self.ptr, array.ctypes.data,

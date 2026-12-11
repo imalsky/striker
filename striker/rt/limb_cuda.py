@@ -227,7 +227,9 @@ class LimbKernel:
                               'some wavelength')
         # (Floored: the bound must also hold where B is subnormal or 0, as
         # rounded in the kernels.)
-        b_max = np.maximum(b_max, np.finfo(np.float32).tiny)
+        # (Kept until the read below: the copy to the device is queued.)
+        b_max = np.maximum(b_max, np.finfo(np.float32).tiny).astype(
+            np.float32)
         # (One call at a time: the buffers are the kernel's own.)
         with self._lock:
             _cuda.bind(self.device.local_hardware_id)
@@ -269,7 +271,7 @@ class LimbKernel:
                     f'shared memory, over the {self._mod.smem_max} a block '
                     'has')
             self._sums_buffers(nw)
-            self.b_max.write(b_max.astype(np.float32))
+            self.b_max.write(b_max)
             launch('limb_partial', (-(-nw // _WAVE), self.blocks), _THREADS,
                    smem, [
                        ptr(tab),

@@ -1969,11 +1969,15 @@ class _Early:
       returns them) and bitwise the same sampled T.
 
     A temperature that is not finite and positive starts nothing: setup
-    then refuses it.
+    then refuses it. Work that is not taken is waited for and dropped (with
+    any error of the limb's: setup then runs _r_emit itself). No Setup is
+    kept: a Setup refers to its _Early, and the cycle would hold the
+    device arrays of a dropped model until a full garbage collection.
     """
 
     def __init__(self):
-        self._setup = None  # the last call's Setup
+        # The last call's Setup arrays the columns use (see columns()).
+        self._last = None
         # Its _r_emit arguments after the atmosphere: (positional, keyword).
         self._limb_arguments = None
         self._limb = None  # (atmosphere, arguments, Future)
@@ -1982,7 +1986,7 @@ class _Early:
     def start(self, atmosphere):
         """Starts the limb and the columns of atmosphere, a copy of the
         last call's with a new temperature (nlat, nlon, nz) [K]."""
-        self._limb = self._columns = None
+        self._drop()
         temperature = atmosphere.temperature
         if not np.all(np.isfinite(temperature) & (temperature > 0)):
             return
@@ -2002,14 +2006,15 @@ class _Early:
 
             threading.Thread(target=run, daemon=True).start()
             self._limb = (atmosphere, self._limb_arguments, future)
-        st = self._setup
-        if st is None:
+        if self._last is None:
             return
-        cells = st.ray(temperature)
-        t_solve = jnp.asarray(cells, st.T_solve.dtype)
+        last = self._last
+        cells = last['ray'](temperature)
+        t_solve = jnp.asarray(cells, last['t_solve_dtype'])
         try:
-            pending = _start_columns(jnp.asarray(cells, st.dtype), t_solve,
-                                     st.P, st.dl, st.tab, _visible_disc(st))
+            pending = _start_columns(jnp.asarray(cells, last['dtype']),
+                                     t_solve, last['P'], last['dl'],
+                                     last['tab'], last['disc'])
         except column_cuda.Unsupported:
             return  # _solve launches again, falls back and counts it
         self._columns = (pending, t_solve)
@@ -2024,25 +2029,41 @@ class _Early:
                 started[1], self._limb_arguments))
             if same:
                 return started[2].result()
-            # Not used, but let it finish before the limb runs again.
             concurrent.futures.wait([started[2]])
         return _r_emit(atmosphere, *arguments, **keywords)
 
     def columns(self, st, dl):
         """The started columns if they are st's with path lengths dl, else
-        None; keeps st for the next start."""
-        started, last = self._columns, self._setup
-        self._columns, self._setup = None, st
-        if started is None or last is None or dl is not st.dl:
+        None; keeps st's arrays for the next start."""
+        started, last = self._columns, self._last
+        self._columns = None
+        objects = ('P', 'dl', 'tab', 'weight', 'vis', 'ray')
+        values = ('nvis', 'solid', 'dtype')
+        same = (last is not None and
+                all(getattr(st, k) is last[k] for k in objects) and
+                all(getattr(st, k) == last[k] for k in values) and
+                st.T_solve.dtype == last['t_solve_dtype'])
+        if not same:
+            self._last = {k: getattr(st, k) for k in objects + values}
+            self._last.update(t_solve_dtype=st.T_solve.dtype,
+                              disc=_visible_disc(st))
+        if started is None:
             return None
-        pending, t_solve = started
-        same = (st.P is last.P and st.dl is last.dl and st.tab is last.tab and
-                st.weight is last.weight and st.vis is last.vis and
-                st.nvis == last.nvis and st.solid == last.solid and
-                st.dtype == last.dtype and st.ray is last.ray)
-        if not same or not bool(jnp.array_equal(t_solve, st.T_solve)):
+        if (not same or dl is not st.dl or
+                not bool(jnp.array_equal(started[1], st.T_solve))):
+            started[0].result()  # the kernels read its inputs till done
             return None
-        return pending
+        return started[0]
+
+    def _drop(self):
+        """Waits for and drops work started but not taken (a call that
+        failed after start())."""
+        limb, columns = self._limb, self._columns
+        self._limb = self._columns = None
+        if limb is not None:
+            concurrent.futures.wait([limb[2]])
+        if columns is not None:
+            columns[0].result()
 
 
 def _visible_disc(st):
