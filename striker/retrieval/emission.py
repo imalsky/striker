@@ -24,17 +24,17 @@ from jax import lax
 from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import geometry as retrieval_geometry
 from striker.retrieval.results import PPM, Diagnostics, EmissionResult
+from striker.retrieval.settings import DopplerSettings, check_opacity
 from striker.rt import emission as forward
 from striker.rt import fast_transit
 from striker.rt import flux
 from striker.rt import geometry as rt_geometry
 from striker.utils import log
 
-__all__ = ['Emission3D', 'DOPPLER_MODES']
+__all__ = ['Emission3D']
 
 _logger = log.get_logger(__name__)
 
-DOPPLER_MODES = ('off',)
 M_PER_UM = 1e-6
 # Wavelengths the disc's thermal solve takes together (lax.map's batch_size).
 # 1 is what the forward code uses on a CPU: the solve is memory-bound there.
@@ -84,7 +84,7 @@ class Emission3D:
                  opacity,
                  zmax_ratio,
                  *,
-                 doppler='off',
+                 doppler=DopplerSettings(),
                  chunk=None,
                  dtype=np.float32,
                  lat_weights=None,
@@ -110,7 +110,8 @@ class Emission3D:
           zmax_ratio: Largest z_top / r_planet a call should use, as in
             Transmission3D. Emission3D has no pair superset, so only
             diagnostics.top_above_zmax reports it.
-          doppler: 'off'. Doppler shifts are not implemented yet.
+          doppler: A DopplerSettings. Only mode 'off' is implemented in
+            Emission3D yet.
           chunk: Wavelengths per batch. None picks the most whose
             estimated working memory (_memory_per_wavelength) fits
             CHUNK_MEMORY_FRACTION of WORKING_MEMORY_GB.
@@ -193,10 +194,13 @@ class Emission3D:
     def _check(self, n_levels, r_star, t_star, zmax_ratio, doppler, dtype,
                opacity, lat_weights, chunk, clouds, stellar_angle):
         """Raises ValueError for an argument outside its range."""
-        if doppler not in DOPPLER_MODES:
+        if not isinstance(doppler, DopplerSettings):
+            raise TypeError(f'doppler must be a DopplerSettings, not '
+                            f'{type(doppler).__name__}')
+        if doppler.mode != 'off':
             raise ValueError(
-                f'doppler={doppler!r} is not implemented in Emission3D yet; '
-                "use doppler='off'")
+                f'doppler mode {doppler.mode!r} is not implemented in '
+                'Emission3D yet; use the default DopplerSettings() (off)')
         rt_geometry.check_lat_lon(self.lat, self.lon)
         wl = self.wavelength_um
         if wl.ndim != 1 or not wl.size or not np.all(np.isfinite(wl) & (wl > 0)):
@@ -221,15 +225,7 @@ class Emission3D:
                              f'match lat {self.lat.shape}')
         if np.dtype(dtype) not in (np.float32, np.float64):
             raise ValueError(f'dtype must be float32 or float64, not {dtype}')
-        provider_dtype = getattr(opacity, 'dtype', dtype)
-        if np.dtype(provider_dtype) != np.dtype(dtype):
-            raise ValueError(
-                f'dtype {dtype} must equal the opacity provider\'s dtype '
-                f'({provider_dtype}); build the provider with the same dtype')
-        n_provider = getattr(opacity, 'nw', wl.size)
-        if n_provider != wl.size:
-            raise ValueError(f'wavelength_um has {wl.size} values; the '
-                             f'opacity provider has {n_provider}')
+        check_opacity(opacity, dtype, wl)
         if clouds is not None and clouds.nw != wl.size:
             raise ValueError(f'wavelength_um has {wl.size} values; the '
                              f'clouds have {clouds.nw}: build the RMClouds '
@@ -392,11 +388,10 @@ class Emission3D:
           cloud_arrs: The clouds' padded arrays (default self.cloud_arrs).
 
         Returns:
-          An EmissionResult: fp_fs_ppm = disc_ppm + limb_ppm, each
-          (nphase, nw) [ppm]. disc_ppm holds the disc's thermal emission
-          and, with orbital_distance and clouds, its reflected starlight
-          (the difference between two models, with and without
-          orbital_distance, is the reflected light). The diagnostics count
+          An EmissionResult: fp_fs_ppm = disc_ppm + limb_ppm +
+          reflected_ppm, each (nphase, nw) [ppm]. reflected_ppm is the
+          disc's reflected starlight, exactly 0 without orbital_distance or
+          clouds. The diagnostics count
           the states whose top level is above zmax_ratio * r_planet
           (top_above_zmax); the Doppler count is 0.
 
@@ -439,15 +434,17 @@ class Emission3D:
         linear = self._linear_kappa(cloud_sums, cloud_state, deck)
         limb = self._limb(ln_kappa, linear, temperature, layouts)
         disc_ppm = PPM * thermal * (r_planet / self.r_star)**2 / self._f_star
+        reflected_ppm = jnp.zeros_like(disc_ppm)
         if reflected is not None:
             radius = self._emitting_radius(ln_kappa, linear, layouts, altitude,
                                            r_planet)
-            disc_ppm += (PPM * reflected * (radius / self.r_star)**2 /
-                         self._f_star)
+            reflected_ppm = (PPM * reflected * (radius / self.r_star)**2 /
+                             self._f_star)
         limb_ppm = PPM * limb / self._f_star
         top_above = (altitude[0] > self.zmax_ratio * r_planet).astype(
             jnp.int32)
-        return EmissionResult(disc_ppm + limb_ppm, disc_ppm, limb_ppm,
+        return EmissionResult(disc_ppm + limb_ppm + reflected_ppm, disc_ppm,
+                              limb_ppm, reflected_ppm,
                               Diagnostics(jnp.zeros((), jnp.int32), top_above))
 
     def _linear_kappa(self, cloud_sums, cloud_state, deck):

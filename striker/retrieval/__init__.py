@@ -6,6 +6,7 @@
     transmission: Transmission3D.
     emission: Emission3D.
     results: the result tuples and depth_ppm.
+    settings: DopplerSettings and the provider check shared by the models.
 
 See docs/retrievals.rst.
 """
@@ -13,14 +14,16 @@ from striker.retrieval.clouds import CloudState, RMClouds
 from striker.retrieval.emission import Emission3D
 from striker.retrieval.results import (Diagnostics, EmissionResult,
                                        TransmissionResult, depth_ppm)
+from striker.retrieval.settings import DOPPLER_MODES, DopplerSettings
 from striker.retrieval.state import (AtmosphereState, floor_columns,
                                      from_atmosphere, level_altitudes,
                                      native_altitudes, on_altitude_levels)
-from striker.retrieval.transmission import DOPPLER_MODES, Transmission3D
+from striker.retrieval.transmission import Transmission3D
 
 __all__ = [
     'AtmosphereState', 'CloudState', 'Diagnostics', 'DOPPLER_MODES',
-    'Emission3D', 'EmissionResult', 'RMClouds', 'Transmission3D',
-    'TransmissionResult', 'depth_ppm', 'floor_columns', 'from_atmosphere',
-    'level_altitudes', 'native_altitudes', 'on_altitude_levels'
+    'DopplerSettings', 'Emission3D', 'EmissionResult', 'RMClouds',
+    'Transmission3D', 'TransmissionResult', 'depth_ppm', 'floor_columns',
+    'from_atmosphere', 'level_altitudes', 'native_altitudes',
+    'on_altitude_levels'
 ]

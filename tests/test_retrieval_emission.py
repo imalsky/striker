@@ -19,6 +19,7 @@ from striker.opacity.providers import PCAOpacity
 from striker.retrieval import geometry as retrieval_geometry
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
+from striker.retrieval.settings import DopplerSettings
 from striker.rt import fast_transit
 from striker.rt import two_stream
 from striker.utils import constants
@@ -325,7 +326,8 @@ def test_memory_estimate_bounds_the_compiled_program(hot_atm, opac):
 
 def test_construction_refuses_bad_input(hot_atm, opac):
     with pytest.raises(ValueError, match='not implemented in Emission3D yet'):
-        _model(hot_atm, opac, doppler='exact')
+        _model(hot_atm, opac,
+               doppler=DopplerSettings('exact', rotation_period_days=2.0))
     with pytest.raises(ValueError, match='dtype'):
         Emission3D(hot_atm.lat, hot_atm.lon, NLEV, ae.R_STAR, T_STAR, PHASES,
                    opac.wavelength_um, _provider(opac, np.float32), 1.0,

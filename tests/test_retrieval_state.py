@@ -1,4 +1,6 @@
 """AtmosphereState, the hydrostatic level builders and the PCA providers."""
+import inspect
+
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -7,6 +9,7 @@ import pytest
 from striker.atmosphere import gcm
 from striker.opacity.providers import GridOpacity, PCAOpacity
 from striker.retrieval import state as state_lib
+from striker.rt.fast_transit import TableOpacity
 from striker.utils import constants
 
 R_P, MASS = 8.6e7, 1.7e27
@@ -23,9 +26,7 @@ def test_hydrostatic_levels_match_the_isothermal_closed_form():
     t_nat = jnp.full((2, 3, p_nat.size), t_iso)
     z = state_lib.native_altitudes(t_nat, p_nat, R_P, MASS, mu)
     alt = 1.3 * float(z[0, 0, -1]) * np.linspace(1.0, 0.0, 30)
-    t, p, z_again = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS,
-                                                 mu)
-    np.testing.assert_array_equal(np.asarray(z_again), np.asarray(z))
+    t, p = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS, mu)
     scale = (mu * float(constants.AMU) * float(constants.G) * MASS /
              (float(constants.K_B) * t_iso))
     want = p_nat[0] * np.exp(-(1.0 / R_P - 1.0 / (R_P + alt)) * scale)
@@ -35,19 +36,21 @@ def test_hydrostatic_levels_match_the_isothermal_closed_form():
 
 def test_on_altitude_levels_keeps_the_input_precision():
     """Checks float32 temperature and pressure come back float32 and the
-    altitudes float64, within float32 rounding of the float64 result, and
-    that a non-floating input is refused."""
+    native altitudes stay float64 (the geometry needs them), within float32
+    rounding of the float64 result, and that a non-floating input is
+    refused."""
     p_nat = np.logspace(1, -6, 60) * PA_PER_BAR
     t_nat = 1200.0 + 300.0 * np.linspace(0.0, 1.0, 60) * np.ones((2, 3, 60))
     z = state_lib.native_altitudes(t_nat, p_nat, R_P, MASS, 2.3)
     alt = 1.1 * float(z.max()) * np.linspace(1.0, 0.0, 20)
-    t64, p64, z64 = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS,
-                                                 2.3)
-    t32, p32, z32 = state_lib.on_altitude_levels(
+    t64, p64 = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS, 2.3)
+    t32, p32 = state_lib.on_altitude_levels(
         t_nat.astype(np.float32), p_nat.astype(np.float32), alt, R_P, MASS,
         2.3)
     assert (t32.dtype, p32.dtype) == (np.float32, np.float32)
-    assert z32.dtype == z64.dtype == np.float64
+    z32 = state_lib.native_altitudes(t_nat.astype(np.float32),
+                                     p_nat.astype(np.float32), R_P, MASS, 2.3)
+    assert z32.dtype == np.float64
     np.testing.assert_allclose(np.asarray(t32), np.asarray(t64), rtol=1e-6)
     np.testing.assert_allclose(np.asarray(p32), np.asarray(p64), rtol=3e-5)
     with pytest.raises(ValueError, match='floating'):
@@ -184,3 +187,64 @@ def test_providers_take_abundances_per_call_and_check_their_layers():
         PCAOpacity(op, p_lay_bar[::-1] * PA_PER_BAR, rows)
     with pytest.raises(ValueError, match='pressure_nodes_pa'):
         GridOpacity(pca, 10.0**log_t[1:5], np.array([1.0]))
+
+
+def test_providers_check_the_abundance_rows():
+    """Checks a provider refuses abundances without one row per species,
+    in the constructor and in a call (a short array failed deep in the scan,
+    an extra row was ignored), for PCAOpacity and GridOpacity, with and
+    without T-only species."""
+    op, p_lay_bar, log_t, _, _, rows = _pca()
+    nw = op['coefT'].shape[-1]
+    p_lay_pa = p_lay_bar * PA_PER_BAR
+    t, p = jnp.asarray([1500.0]), jnp.asarray([1e4])
+    with pytest.raises(ValueError, match='one ln mixing ratio row'):
+        PCAOpacity(op, p_lay_pa, rows[:1])
+    tonly = np.full((1, log_t.size, nw), -25.0)
+    with pytest.raises(ValueError, match='2 PCA species and 1 T-only'):
+        PCAOpacity(op, p_lay_pa, rows, tonly=tonly)
+    for tonly_rows in (None, tonly):
+        n_rows = 2 + (0 if tonly_rows is None else 1)
+        pca = PCAOpacity(op, p_lay_pa, np.log(np.full(n_rows, 1e-4)),
+                         dtype=np.float64, tonly=tonly_rows)
+        grid = GridOpacity(pca, 10.0**log_t[1:5])
+        pca.pad(0, nw)
+        for provider in (pca, grid):
+            provider(t, p, 0, nw, abundances=jnp.zeros(n_rows))
+            for bad in (n_rows - 1, n_rows + 1):
+                with pytest.raises(ValueError, match='abundances has shape'):
+                    provider(t, p, 0, nw, abundances=jnp.zeros(bad))
+
+
+def test_providers_share_one_call_signature_and_refuse_use_before_pad():
+    """Checks PCAOpacity, GridOpacity and TableOpacity take the same first
+    arguments and expose dtype and nw, that a call before pad raises
+    RuntimeError, that PCAOpacity (and so GridOpacity) cannot be padded twice
+    while TableOpacity can, and that a table refuses abundances."""
+    op, p_lay_bar, log_t, _, _, rows = _pca()
+    nw = op['coefT'].shape[-1]
+    p_lay_pa = p_lay_bar * PA_PER_BAR
+    pca = PCAOpacity(op, p_lay_pa, rows, dtype=np.float64)
+    grid = GridOpacity(pca, 10.0**log_t[1:5])
+    rng = np.random.default_rng(0)
+    table = TableOpacity(rng.normal(-6.0, 1.0, (5, 9, nw)),
+                         np.linspace(800.0, 3000.0, 5),
+                         np.log10(p_lay_pa), dtype=np.float64)
+    names = ['temperature', 'pressure_pa', 'start', 'n', 'abundances', 'arrs']
+    for provider in (pca, grid, table):
+        assert list(inspect.signature(
+            provider.__call__).parameters)[:6] == names
+        assert provider.nw == nw and provider.dtype == np.float64
+    t, p = jnp.asarray([1500.0]), jnp.asarray([1e4])
+    for provider in (pca, grid, table):
+        with pytest.raises(RuntimeError, match='pad'):
+            provider(t, p, 0, nw)
+    arrs = table.pad(2, nw + 4)
+    assert table.pad(0, nw)['tab'].shape[-1] == nw  # repeatable
+    assert table(t, p, 2, nw, arrs=arrs).shape == (1, nw)
+    with pytest.raises(ValueError, match='no abundances'):
+        table(t, p, 2, nw, abundances=jnp.zeros(2), arrs=arrs)
+    grid.pad(0, nw)
+    for provider in (pca, grid):
+        with pytest.raises(RuntimeError, match='already padded'):
+            provider.pad(0, nw)

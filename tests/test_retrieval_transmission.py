@@ -8,8 +8,8 @@ import jax.numpy as jnp
 import pytest
 
 from striker.opacity.providers import PCAOpacity
-from striker.retrieval import (AtmosphereState, Transmission3D, depth_ppm,
-                               geometry)
+from striker.retrieval import (AtmosphereState, DopplerSettings,
+                               Transmission3D, depth_ppm, geometry)
 from striker.rt import fast_transit
 
 R_P, R_STAR = 8.6e7, 7.6e8
@@ -46,13 +46,26 @@ def _state(nlev, z_top=4.0e6, lon=LON, alt=None):
                                                               R_P)))
 
 
+def _doppler(mode, **kw):
+    """The DopplerSettings of a test model: a 2-day rotation unless given."""
+    kw.setdefault('rotation_period_days', 2.0)
+    return DopplerSettings(mode, **kw)
+
+
 def _model(table_args, nlev, phases, doppler, chunk, **kw):
+    """A float64 Transmission3D on a table; doppler is a mode, and kw may
+    hold DopplerSettings fields."""
     table, t_nodes, logp_pa = table_args
     wl = 0.5 * np.exp(np.arange(table.shape[-1]) * kw.pop('dlnl', 3e-5))
     opac = fast_transit.TableOpacity(table, t_nodes, logp_pa, dtype=np.float64)
+    fields = {
+        k: kw.pop(k)
+        for k in ('rotation_period_days', 'ref_phases_deg', 'vmax') if k in kw
+    }
     return Transmission3D(LAT, LON, nlev, R_STAR, phases, wl, opac,
                           kw.pop('zmax_ratio', 0.1), chunk=chunk,
-                          doppler=doppler, dtype=np.float64, **kw)
+                          doppler=_doppler(doppler, **fields),
+                          dtype=np.float64, **kw)
 
 
 # (longitude step [deg], levels, zmax_ratio / the state's z_top / r_planet,
@@ -82,7 +95,7 @@ def test_model_equals_the_fixed_geometry_model_without_doppler(
     opac = fast_transit.TableOpacity(table, t_nodes, logp, dtype=np.float64)
     live = Transmission3D(LAT, lon, nlev, R_STAR, phases, wl, opac,
                           zmax_factor * z_top / R_P, chunk=32,
-                          doppler='off', dtype=np.float64)
+                          dtype=np.float64)
     got = np.asarray(depth_ppm(live.model(state)))
     for k, ph in enumerate(phases):
         fixed = fast_transit.Transit3D(LAT, lon, np.asarray(state.altitude),
@@ -183,10 +196,10 @@ def _pca_model(dtype, doppler, **kw):
     abund = np.log([1e-3, 1e-5])
     opac = PCAOpacity(op, p_lay, abund, dtype=dtype)
     wl = 0.5 * np.exp(np.arange(nw) * 2e-5)
+    fields = {k: kw.pop(k) for k in ('vmax',) if k in kw}
     return Transmission3D(LAT, LON, 12, R_STAR, [-10.0, 0.0, 10.0], wl, opac,
-                          0.1, chunk=32, doppler=doppler, dtype=dtype,
-                          rotation_period_days=2.0, ref_phases_deg=(0.0,),
-                          **kw), abund
+                          0.1, chunk=32, dtype=dtype,
+                          doppler=_doppler(doppler, **fields), **kw), abund
 
 
 @pytest.mark.parametrize('doppler', ['off', 'exact', 'second'])
@@ -236,31 +249,70 @@ def test_diagnostics_count_the_clamps():
     assert int(model.model(high).diagnostics.top_above_zmax) == 1
 
 
-def test_construction_and_call_checks_name_the_value_and_the_fix():
-    """Checks the errors of bad arguments: provider dtype, Doppler mode,
-    rotation period, lon grid, wavelength grid, and a state of the wrong
-    shape."""
+def _build(**kw):
+    """A float64 Transmission3D on a table, with the arguments in kw
+    replaced."""
     table, t_nodes, logp = _table()
-    wl = 0.5 * np.exp(np.arange(table.shape[-1]) * 3e-5)
-    opac64 = fast_transit.TableOpacity(table, t_nodes, logp, dtype=np.float64)
+    args = dict(lat=LAT, lon=LON, n_levels=8, r_star=R_STAR, phases_deg=[0.0],
+                wavelength_um=0.5 * np.exp(np.arange(table.shape[-1]) * 3e-5),
+                opacity=fast_transit.TableOpacity(table, t_nodes, logp,
+                                                  dtype=np.float64),
+                zmax_ratio=0.1, dtype=np.float64)
+    args.update(kw)
+    return Transmission3D(**args)
 
-    def build(**kw):
-        args = dict(lat=LAT, lon=LON, n_levels=8, r_star=R_STAR,
-                    phases_deg=[0.0], wavelength_um=wl, opacity=opac64,
-                    zmax_ratio=0.1, doppler='off', dtype=np.float64)
-        args.update(kw)
-        return Transmission3D(**args)
 
+def test_construction_and_call_checks_name_the_value_and_the_fix():
+    """Checks the errors of bad arguments: provider dtype, a Doppler setting
+    given as a string, lon grid, wavelength grid, and a state of the wrong
+    shape."""
     with pytest.raises(ValueError, match='opacity provider'):
-        build(dtype=np.float32)
-    with pytest.raises(ValueError, match='doppler must be'):
-        build(doppler='third')
-    with pytest.raises(ValueError, match='rotation_period_days'):
-        build(doppler='exact')
+        _build(dtype=np.float32)
+    with pytest.raises(TypeError, match='DopplerSettings'):
+        _build(doppler='exact')
     with pytest.raises(ValueError, match='uniform periodic'):
-        build(lon=LON + 0.1 * np.arange(LON.size))
+        _build(lon=LON + 0.1 * np.arange(LON.size))
     with pytest.raises(ValueError, match='ln-uniform'):
-        build(wavelength_um=np.linspace(0.5, 0.6, wl.size))
-    model = build()
+        _build(wavelength_um=np.linspace(0.5, 0.6, 96))
+    with pytest.raises(ValueError, match='precision'):
+        _build(precision='fast')
     with pytest.raises(ValueError, match='state.temperature'):
-        model.model(_state(9))
+        _build().model(_state(9))
+
+
+def test_wavelength_count_and_provider_members_are_checked():
+    """Checks wavelength_um must be as long as the provider's grid (it was
+    accepted silently), and a provider without dtype, nw or pad is refused
+    by name."""
+    with pytest.raises(ValueError, match='96 wavelengths'):
+        _build(wavelength_um=0.5 * np.exp(np.arange(90) * 3e-5))
+
+    class Bare:
+        dtype = np.float64
+
+        def pad(self, lo, total):
+            return {}
+
+    with pytest.raises(TypeError, match='lacks nw'):
+        _build(opacity=Bare())
+
+
+@pytest.mark.parametrize('kw, match', [
+    (dict(mode='third'), 'mode must be one of'),
+    (dict(mode='exact'), 'rotation_period_days'),
+    (dict(rotation_period_days=0.0), 'finite, positive'),
+    (dict(rotation_period_days=-2.0), 'finite, positive'),
+    (dict(vmax=np.inf), 'speeds reach'),
+    (dict(vmax=0.0), 'vmax .* must be positive'),
+    (dict(vmax=0.02 * 299792458.0), 'speeds reach'),
+    (dict(ref_phases_deg=()), 'ref_phases_deg'),
+])
+def test_doppler_settings_refuse_bad_values(kw, match):
+    """Checks DopplerSettings refuses each bad value with a message naming
+    it: an unknown mode, a missing, zero or negative rotation period, and a
+    vmax that is infinite, zero or above 0.01 c (a zero period raised a bare
+    ZeroDivisionError, an infinite vmax an OverflowError, and a negative
+    period was accepted)."""
+    with pytest.raises(ValueError, match=match):
+        DopplerSettings(**kw)
+    DopplerSettings('exact', rotation=False)  # no period needed

@@ -128,7 +128,7 @@ def _top_first(temperature, pressure_pa, mu_amu):
     return temperature[..., ::-1], pressure_pa[::-1], mu[..., ::-1]
 
 
-def _altitudes_top_first(temperature, pressure_pa, mu, r_planet, mass_kg):
+def _altitudes_top_first(temperature, pressure_pa, mu, r_planet, mass):
     """Hydrostatic altitudes of top-first columns [m], decreasing along the
     last axis, with the radius capped as floor_columns counts."""
     mu_layer = 0.5 * (mu[..., 1:] + mu[..., :-1])
@@ -136,13 +136,13 @@ def _altitudes_top_first(temperature, pressure_pa, mu, r_planet, mass_kg):
         temperature,
         pressure_pa,
         float(constants.K_B) / (mu_layer * float(constants.AMU)),
-        mass=mass_kg,
+        mass=mass,
         r_ref=r_planet,
         inv_radius_floor=_INV_R_FLOOR / r_planet)
     return z
 
 
-def native_altitudes(temperature, pressure_pa, r_planet, mass_kg, mu_amu):
+def native_altitudes(temperature, pressure_pa, r_planet, mass, mu_amu):
     """Computes the altitudes of the native levels by hydrostatic balance.
 
     Per column, gravity G M / r^2 and the layer means of T and mu give 1 /
@@ -156,7 +156,7 @@ def native_altitudes(temperature, pressure_pa, r_planet, mass_kg, mu_amu):
       pressure_pa: (nP,) native pressures [Pa], deepest first;
         pressure_pa[0] is at radius r_planet.
       r_planet: Radius of pressure_pa[0] [m].
-      mass_kg: Planet mass [kg].
+      mass: Planet mass [kg].
       mu_amu: Mean molecular weight [amu], a scalar or (..., nP) per level.
 
     Returns:
@@ -167,14 +167,15 @@ def native_altitudes(temperature, pressure_pa, r_planet, mass_kg, mu_amu):
         or mu_amu does not broadcast to temperature.
     """
     t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
-    return _altitudes_top_first(t, p, mu, r_planet, mass_kg)[..., ::-1]
+    return _altitudes_top_first(t, p, mu, r_planet, mass)[..., ::-1]
 
 
-def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass_kg,
+def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass,
                        mu_amu):
     """Puts columns on common altitude levels by hydrostatic balance.
 
-    The native levels' altitudes are native_altitudes'. T and ln P are
+    The native levels' altitudes are native_altitudes' (choose the levels
+    from them with level_altitudes). T and ln P are
     interpolated onto the levels (T linear in altitude, ln P linear in 1 / r,
     which is exact for an isothermal layer), and above each column's own top
     the column is isothermal at its top T and mu
@@ -186,13 +187,12 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass_kg,
         pressure_pa[0] is at radius r_planet.
       altitude: (nlev,) altitudes [m] to put the columns on, descending.
       r_planet: Radius of pressure_pa[0] [m].
-      mass_kg: Planet mass [kg].
+      mass: Planet mass [kg].
       mu_amu: Mean molecular weight [amu], a scalar or (..., nP) per level.
 
     Returns:
-      (T (..., nlev) [K], P (..., nlev) [Pa], z (..., nP) [m]): the columns
-      on the levels, in the precision of temperature and pressure_pa, and the
-      native levels' altitudes in float64 (increasing; native_altitudes).
+      (T (..., nlev) [K], P (..., nlev) [Pa]): the columns on the levels, in
+      the precision of temperature and pressure_pa.
 
     Raises:
       ValueError: If temperature or pressure_pa is not floating point, or
@@ -204,7 +204,7 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass_kg,
         raise ValueError('temperature and pressure_pa must be floating point'
                          f', not {dtype}')
     t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
-    z = _altitudes_top_first(t, p, mu, r_planet, mass_kg)
+    z = _altitudes_top_first(t, p, mu, r_planet, mass)
     p_out, t_out = gcm.columns_on_levels(
         z,
         jnp.broadcast_to(jnp.log(p), t.shape),
@@ -212,9 +212,9 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass_kg,
         t,
         gas_constant=float(constants.K_B) / (mu[..., :1] *
                                              float(constants.AMU)),
-        mass=mass_kg,
+        mass=mass,
         r_ref=r_planet)
-    return t_out.astype(dtype), p_out.astype(dtype), z[..., ::-1]
+    return t_out.astype(dtype), p_out.astype(dtype)
 
 
 def level_altitudes(z_native, r_planet, zmax_ratio, n_levels):
@@ -224,7 +224,7 @@ def level_altitudes(z_native, r_planet, zmax_ratio, n_levels):
     r_planet (the largest the model's pair superset covers).
 
     Args:
-      z_native: (..., nP) native altitudes [m] from on_altitude_levels.
+      z_native: (..., nP) native altitudes [m] from native_altitudes.
       r_planet: Radius of altitude 0 [m].
       zmax_ratio: Largest z_top / r_planet.
       n_levels: Number of levels (a Python int, 2 or more).
@@ -245,11 +245,11 @@ def floor_columns(z_native, r_planet):
     """Counts the columns whose top hit the hydrostatic cap (20 r_planet).
 
     Such a column has no bound atmosphere at its top: the hydrostatic
-    integral ran out of gravity. Check it beside on_altitude_levels, which
+    integral ran out of gravity. Check it beside native_altitudes, which
     cannot raise inside jitted code.
 
     Args:
-      z_native: (..., nP) native altitudes [m] from on_altitude_levels.
+      z_native: (..., nP) native altitudes [m] from native_altitudes.
       r_planet: Radius of altitude 0 [m].
 
     Returns:

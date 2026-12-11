@@ -37,25 +37,26 @@ the rotation period in days.
     import jax.numpy as jnp
     import numpy as np
     from striker.opacity.providers import GridOpacity, PCAOpacity
-    from striker.retrieval import (AtmosphereState, Transmission3D,
-                                   depth_ppm, level_altitudes,
+    from striker.retrieval import (AtmosphereState, DopplerSettings,
+                                   Transmission3D, depth_ppm, level_altitudes,
                                    native_altitudes, on_altitude_levels)
     from striker.rt.fast_transit import fine_lon
 
     pca = PCAOpacity(op, layer_pressure_pa, abundances, dtype=np.float64)
     opacity = GridOpacity(pca, temperature_nodes)
+    doppler = DopplerSettings('second', rotation_period_days=2.0,
+                              ref_phases_deg=(-7.5, 7.5))
     model = Transmission3D(lat, fine_lon(10.0), 30, r_star, phases_deg,
                            wavelength_um, opacity, zmax_ratio=0.6,
-                           doppler='second', rotation_period_days=2.0,
-                           ref_phases_deg=(-7.5, 7.5), dtype=np.float64)
+                           doppler=doppler, dtype=np.float64)
 
     def sample(temperature, wind_ew, wind_ns, ln_abundances):
         # temperature, wind_*: (nlat, nlon, nP) on the native pressure levels
         z = native_altitudes(temperature[:, model.cols], pressure_pa,
-                             r_planet, mass_kg, mu_amu)
+                             r_planet, mass, mu_amu)
         altitude = level_altitudes(z, r_planet, 0.6, 30)
-        t, p, _ = on_altitude_levels(temperature, pressure_pa, altitude,
-                                     r_planet, mass_kg, mu_amu)
+        t, p = on_altitude_levels(temperature, pressure_pa, altitude,
+                                  r_planet, mass, mu_amu)
         # winds are given on the levels here; interpolate them for real use
         state = AtmosphereState(t, p, wind_ew, wind_ns, altitude, r_planet)
         return model.model(state, arrs=opacity.arrs,
@@ -91,6 +92,15 @@ give bitwise equal numbers. The longitude weights of the rays are the ones of
 Doppler shifts across phases
 ----------------------------
 
+The Doppler options are one frozen
+:class:`striker.retrieval.settings.DopplerSettings`, shared by
+``Transmission3D`` and ``Emission3D``: ``mode``, ``rotation_period_days``,
+``vmax``, ``ref_phases_deg``, ``wind`` and ``rotation``. It checks its values
+when it is built. The default is mode ``'off'``. The rotation period goes
+through :func:`striker.rt.doppler.check_rotation_period`, and ``vmax`` must be
+finite, positive and below ``doppler.MAX_SPEED_FRACTION`` of c.
+
+- ``'off'`` applies no shift.
 - ``'exact'`` shifts each phase node by its own line-of-sight velocities.
 - ``'first'`` and ``'second'`` shift each node exactly at the nearest
   reference phase. They then expand the phase-dependent part of the shift to
@@ -109,6 +119,13 @@ Opacity providers
 coefficient spectrum on the layer pressures). They are weighted by per-call
 ln mixing ratios (``abundances``).
 
+All providers are called the same way: ``provider(temperature, pressure_pa,
+start, n, abundances=None, arrs=None)`` returns ln kappa [1/m] of ``n``
+wavelengths from ``start``, with ``temperature`` in K and ``pressure_pa`` in
+Pa. Each has ``dtype``, ``nw`` and ``pad(lo, total)``, and the model refuses
+a provider without them, or one whose ``nw`` is not the length of
+``wavelength_um``.
+
 - ``PCAOpacity`` evaluates the full expansion at every cell.
 - ``GridOpacity`` evaluates it on a (T, P) node grid in each call and
   interpolates bilinearly in (log T, log P) per cell, with the forward code's
@@ -119,9 +136,19 @@ ln mixing ratios (``abundances``).
   the species' sum in log.
 
 :class:`striker.rt.fast_transit.TableOpacity` also works with
-``Transmission3D``. It has no abundances, so the model does not pass them.
-A provider must have the same ``dtype`` as the model. The model refuses it
-otherwise.
+``Transmission3D``. It has no abundances, so the model does not pass them,
+and it refuses ``abundances=``. A provider must have the same ``dtype`` as the
+model. The model refuses it otherwise.
+
+``pad(lo, total)`` pads the tables along wavelength and moves them to the
+device. ``PCAOpacity.pad`` frees the host tables, which can take GBs, so it
+cannot be repeated: it raises ``RuntimeError`` the second time, and so does
+``GridOpacity.pad``, which pads its base. Build one provider per model.
+``TableOpacity.pad`` keeps nothing, so it can be repeated, and models with
+different padding can share one table. A call before ``pad`` raises
+``RuntimeError`` for all three. ``abundances`` needs one row per species (the
+PCA species, then the T-only ones), and a wrong count raises ``ValueError``,
+also inside ``jit``, where shapes are static.
 
 Results and diagnostics
 -----------------------
@@ -132,20 +159,23 @@ Its ``diagnostics`` count the clamps that cannot raise an error inside jitted
 code.
 
 - ``doppler_over_vmax``: line-of-sight speeds above ``vmax``. Their shifts
-  read past the padded wavelength edge. Raise ``vmax``.
+  read past the padded wavelength edge. Raise ``DopplerSettings.vmax``.
 - ``top_above_zmax``: 1 if the state's top level is above ``zmax_ratio *
   r_planet``. The pair superset may miss pairs. Raise ``zmax_ratio``.
 
 :func:`~striker.retrieval.state.floor_columns` counts the columns whose
 hydrostatic radius reached the cap of 20 ``r_planet`` (unbound gas). Call it
-on the native altitudes that ``on_altitude_levels`` returns.
+on the native altitudes that ``native_altitudes`` returns.
 
 Units
 -----
 
-Everything is SI: T in K, P in Pa, lengths in m, winds in m/s. Wavelengths are
-in um, phases in deg and the rotation period in days. The wavelength grid
-must be ln-uniform.
+Everything is SI: T in K, P in Pa, lengths in m, winds in m/s, mass in kg.
+A name carries its unit only when the unit is not SI or is commonly confused:
+pressure ``_pa``, wavelength ``_um``, angles ``_deg``, rotation period
+``_days``, mean molecular weight ``_amu``. So ``mass``, ``r_star``,
+``r_planet`` and ``vmax`` carry none. The grid's ``lat`` and ``lon`` are in
+deg, as in the forward code. The wavelength grid must be ln-uniform.
 
 The PCA tables' layers are often in bar. Multiply them by
 ``striker.constants.PA_PER_BAR`` when you build the provider. The provider
@@ -165,7 +195,7 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
   ``pad(lo, total)`` moves the tables to the device, as for the opacity
   providers.
 - Per sample, ``state(temperature_native, altitude_native, altitude,
-  pressure_pa, gravity_m_s2)`` gives a ``CloudState``. The native
+  pressure_pa, gravity)`` gives a ``CloudState``. The native
   temperature sets where each species condenses. The remap onto the
   sample's altitude levels keeps each column's optical depth.
 - Per wavelength batch, ``model(cloud_state, start, n, arrs)`` gives the
@@ -178,8 +208,10 @@ Emission3D
 :class:`~striker.retrieval.emission.Emission3D` is the emission model, with
 the same call as ``Transmission3D``. It takes an ``AtmosphereState`` and
 returns an :class:`~striker.retrieval.results.EmissionResult`:
-``fp_fs_ppm = disc_ppm + limb_ppm``, each ``(nphase, nw)`` in ppm. The
-phases are in deg, 0 at mid-transit and 180 at secondary eclipse.
+``fp_fs_ppm = disc_ppm + limb_ppm + reflected_ppm``, each ``(nphase, nw)`` in
+ppm. ``disc_ppm`` is the thermal emission of the disc. ``reflected_ppm`` is
+the reflected starlight, and it is exactly 0 for a model without reflected
+light. The phases are in deg, 0 at mid-transit and 180 at secondary eclipse.
 
 .. code-block:: python
 
@@ -268,7 +300,8 @@ Not in Emission3D yet
 
 The forward emission has these. Emission3D does not.
 
-- Doppler shifts. ``doppler`` accepts only ``'off'``.
+- Doppler shifts. ``doppler`` accepts only a ``DopplerSettings`` with mode
+  ``'off'``.
 - Slant sampling of the disc columns, reflected light, scattering clouds and
   the emitting-radius options.
 - Opaque decks and the RM clouds. ``cloud_top_pa`` is a gray absorber:
@@ -297,8 +330,10 @@ for JAX 0.4.31.
      - ``Transmission3D(lat, lon, n_levels, r_star, phases_deg,
        wavelength_um, opacity, zmax_ratio, *, ...)``. Everything after
        ``zmax_ratio`` is keyword-only.
-   * - ``p_rot``, ``ref_phases``
-     - ``rotation_period_days``, ``ref_phases_deg``
+   * - ``p_rot``, ``ref_phases``, ``vmax``, ``wind``, ``rotation``
+     - The fields ``rotation_period_days``, ``ref_phases_deg``, ``vmax``,
+       ``wind`` and ``rotation`` of ``DopplerSettings``, passed as
+       ``doppler=``
    * - ``tr.channels(T, P, u, v, alt, r_planet, p_cloud=, rows=, arrs=)``
      - ``tr.model(state, arrs=, abundances=, cloud_top_pa=)``, with
        ``state = AtmosphereState(T, P, u, v, alt, r_planet)``
@@ -307,8 +342,8 @@ for JAX 0.4.31.
        diagnostics)``. ``S`` is ``sector_area``, ``rho`` is ``level_area``.
    * - ``columns_on_levels(T_nat, P_nat, z_levels, r_planet, mass, mu)``
      - ``on_altitude_levels(temperature, pressure_pa, altitude, r_planet,
-       mass_kg, mu_amu)``, and ``native_altitudes(temperature, pressure_pa,
-       r_planet, mass_kg, mu_amu)`` for the native levels' altitudes
+       mass, mu_amu)``, and ``native_altitudes(temperature, pressure_pa,
+       r_planet, mass, mu_amu)`` for the native levels' altitudes
    * - ``z_top = min(max(z[..., -1]), zmax * r_planet); alt = z_top *
        linspace(1, 0, nlev)``
      - ``level_altitudes(z, r_planet, zmax_ratio, n_levels)``
@@ -342,7 +377,8 @@ Other differences:
   altitudes of the native levels by 3e-15.
 - ``on_altitude_levels`` returns temperature and pressure in the precision of
   its input, where the earlier code returned float64 for float32 input. The
-  altitudes stay float64, because the path weights need them.
+  altitudes stay float64, because the path weights need them. It returns only
+  (T, P): the native altitudes come from ``native_altitudes``.
 - The pair superset holds every pair any atmosphere up to ``zmax_ratio``
   can reach, with any level spacing. The earlier superset took the pairs of
   one atmosphere, evenly spaced up to ``zmax_ratio``. A lower or unevenly
@@ -355,10 +391,21 @@ Other differences:
 - ``pad`` returns the padded arrays as well as keeping them in ``.arrs``. A
   ``PCAOpacity`` frees its host tables when padded, so pad it only once. A
   second ``pad`` raises an error.
-- Bad arguments raise ``ValueError`` when the model is built (an unknown
-  ``doppler`` mode, a missing ``rotation_period_days``, a provider of another
-  dtype). The older code raised ``AssertionError``, or failed inside the
-  first call.
+- The Doppler options are one ``DopplerSettings``, and the default is now no
+  Doppler shift. The older default was mode ``'first'``, which raised an
+  error unless a rotation period or ``rotation=False`` was given.
+- Bad arguments raise an error when the model is built: an unknown Doppler
+  mode, a missing, zero or negative ``rotation_period_days`` (zero gave a
+  ``ZeroDivisionError``, a negative one was accepted), a ``vmax`` that is
+  infinite (an ``OverflowError``), zero or above 0.01 c, a provider of
+  another dtype, without ``dtype`` or ``nw``, or whose ``nw`` differs from
+  the length of ``wavelength_um`` (accepted before). The older code raised
+  ``AssertionError``, or failed inside the first call. Abundances without
+  one row per species also raise an error: an extra row was ignored, and a
+  short one failed inside the scan.
+- The matrix-product precision is still the ``precision`` argument. On a
+  GPU, float32 sector areas at ``'highest'`` differ from those at
+  ``'default'``.
 - ``TableOpacity`` clamps outside the table, and below the lowest pressure
   kappa falls in proportion to P. The tran3d version extrapolated linearly.
 - The model gives the same results under ``jax.jit`` and ``lax.map`` over

@@ -4,9 +4,10 @@ PCAOpacity evaluates the compressed cross sections of every species at each
 (T, P) it is asked for, weighted by per-call mixing ratios (abundances).
 GridOpacity evaluates them once per call on a (T, P) node grid and
 interpolates that small table, which is much cheaper when many cells share
-the same composition. Both follow the provider protocol of
-retrieval.Transmission3D: a callable (temperature, pressure_pa, start, n,
-abundances=, arrs=) -> ln kappa [1/m], and pad(lo, total).
+the same composition. Both follow the provider protocol of the retrieval
+models, as fast_transit.TableOpacity does: a callable (temperature,
+pressure_pa, start, n, abundances=, arrs=) -> ln kappa [1/m], pad(lo, total),
+and the attributes dtype and nw.
 
 Units: T in K, P in Pa. The tables are interpolated in log10 of the pressure
 in Pa. See docs/retrievals.rst.
@@ -28,6 +29,21 @@ def _ln_number_density(pressure_pa, temperature):
     return jnp.log(pressure_pa / (_K_B * temperature))
 
 
+def _check_abundance_rows(abundances, n_species, n_tonly):
+    """Raises ValueError unless abundances has one row per species.
+
+    The shapes are static under jit, so this also runs on tracers. A
+    missing row would fail in the scan; an extra one would be ignored.
+    """
+    rows = jnp.shape(abundances)[:1]
+    if rows != (n_species + n_tonly,):
+        raise ValueError(
+            f'abundances has shape {jnp.shape(abundances)}; the provider '
+            f'needs one ln mixing ratio row per species: {n_species} PCA '
+            f'species and {n_tonly} T-only ones, {n_species + n_tonly} in '
+            'all')
+
+
 class PCAOpacity:
     """Absorption from PCA-compressed cross sections and mixing ratios.
 
@@ -39,9 +55,11 @@ class PCAOpacity:
     P), clipped to the tables.
 
     pad() moves the coefficients to the device, keeps them in arrs and
-    drops the host copy (the tables can take GBs): pad a provider once.
-    Pass arrs (and abundances) to __call__ explicitly inside jitted
-    functions, so they are arguments rather than compiled-in constants.
+    drops the host copy (the tables can take GBs): pad a provider once, and
+    build one provider per model. Calling it before pad() raises
+    RuntimeError. Pass arrs (and abundances) to __call__ explicitly inside
+    jitted functions, so they are arguments rather than compiled-in
+    constants.
 
     Attributes:
       vec: (S, nT, c) component vectors on logT.
@@ -69,7 +87,8 @@ class PCAOpacity:
           layer_pressure_pa: (nlay,) layer pressures [Pa], ascending. A
             table whose layers are in bar needs them times
             constants.PA_PER_BAR.
-          abundances: (S [+ E],) or (S [+ E],) + cell shape ln mixing ratios.
+          abundances: (S [+ E],) or (S [+ E],) + cell shape ln mixing
+            ratios: one row per PCA species, then one per T-only one.
           dtype: Precision of the tables and the result.
           tonly: Optional (E, nT, nw) log10 cross sections [m^2] that
             depend on T only (on the same logT nodes), e.g. an analytic
@@ -78,7 +97,8 @@ class PCAOpacity:
 
         Raises:
           ValueError: If the layer pressures are not positive and
-            ascending, or do not match the coefficients' layers.
+            ascending, or do not match the coefficients' layers, or
+            abundances does not have one row per species.
         """
         layer_pressure_pa = np.asarray(layer_pressure_pa, float)
         n_layer = np.shape(op['coefT'])[2]
@@ -98,6 +118,8 @@ class PCAOpacity:
         self.log10_layer_pa = jnp.asarray(np.log10(layer_pressure_pa), dtype)
         self.abundances = jnp.asarray(abundances, dtype)
         self.tonly = None if tonly is None else np.asarray(tonly, dtype)
+        _check_abundance_rows(self.abundances, self.coef.shape[0],
+                              0 if tonly is None else np.shape(tonly)[0])
         self.nw = self.coef.shape[-1]
         self.dtype = dtype
         self.arrs = None
@@ -114,7 +136,8 @@ class PCAOpacity:
           The arrays to pass as __call__'s arrs (also kept in self.arrs).
 
         Raises:
-          RuntimeError: If the provider was already padded.
+          RuntimeError: If the provider was already padded: the host tables
+            are freed on the first call, so it cannot be repeated.
         """
         if self.coef is None:
             raise RuntimeError('this PCAOpacity was already padded (its host '
@@ -144,18 +167,33 @@ class PCAOpacity:
                  n,
                  abundances=None,
                  arrs=None):
-        """ln kappa [1/m] of a wavelength batch, shape temperature.shape + (n,).
+        """Computes ln kappa [1/m] of a wavelength batch.
 
         Args:
           temperature: Temperatures [K].
           pressure_pa: Pressures [Pa], temperature's shape.
           start: First padded wavelength of the batch.
-          n: Number of wavelengths.
-          abundances: ln mixing ratios (default self.abundances).
-          arrs: pad()'s arrays (default self.arrs).
+          n: Number of wavelengths in the batch.
+          abundances: ln mixing ratios, (S [+ E],) or (S [+ E],) +
+            temperature.shape (default self.abundances).
+          arrs: pad()'s arrays (default the ones pad() kept).
+
+        Returns:
+          ln kappa [1/m], shape temperature.shape + (n,).
+
+        Raises:
+          RuntimeError: If arrs is None and pad() has not been called.
+          ValueError: If abundances does not have one row per species.
         """
         arrs = self.arrs if arrs is None else arrs
+        if arrs is None:
+            raise RuntimeError('PCAOpacity was called before pad(lo, total): '
+                               'pad it (the retrieval models do), or pass '
+                               'arrs=')
         abund = self.abundances if abundances is None else abundances
+        n_species = arrs['cs'].shape[0]
+        n_tonly = 0 if arrs.get('tonly') is None else arrs['tonly'].shape[0]
+        _check_abundance_rows(abund, n_species, n_tonly)
         lt = jnp.clip(jnp.log10(temperature), self.logT[0],
                       self.logT[-1]).astype(self.dtype)
         lp = jnp.clip(jnp.log10(pressure_pa), self.log10_layer_pa[0],
@@ -166,7 +204,6 @@ class PCAOpacity:
             abund = abund.reshape(abund.shape + (1,) * temperature.ndim)
         abund = jnp.broadcast_to(abund, (abund.shape[0],) +
                                  temperature.shape).astype(self.dtype)
-        n_species = arrs['cs'].shape[0]
 
         def add(acc, xs):
             # (c, nlay, total), (nT, c), temperature.shape
@@ -208,7 +245,7 @@ class GridOpacity:
 
     Attributes:
       base: The provider evaluated on the nodes.
-      dtype: The base's precision.
+      dtype, nw: The base's precision and number of wavelengths.
       temperature_grid, pressure_grid_pa: (nT, nP) the node temperatures
         [K] and pressures [Pa] (where per-node abundances, e.g. equilibrium
         abundances, are evaluated).
@@ -249,8 +286,24 @@ class GridOpacity:
         self.pressure_grid_pa = jnp.broadcast_to(
             jnp.asarray(nodes[1], base.dtype)[None, :], shape)
 
+    @property
+    def nw(self):
+        """The base's number of wavelengths."""
+        return self.base.nw
+
     def pad(self, lo, total):
-        """The base's pad(lo, total)."""
+        """Pads the base's tables (PCAOpacity.pad, which cannot be repeated).
+
+        Args:
+          lo: Pixels added before the first wavelength.
+          total: Padded length.
+
+        Returns:
+          The base's arrays, to pass as __call__'s arrs.
+
+        Raises:
+          RuntimeError: If the base was already padded.
+        """
         return self.base.pad(lo, total)
 
     @property
@@ -265,16 +318,23 @@ class GridOpacity:
                  n,
                  abundances=None,
                  arrs=None):
-        """ln kappa [1/m] of a wavelength batch, shape temperature.shape + (n,).
+        """Computes ln kappa [1/m] of a wavelength batch.
 
         Args:
           temperature: Temperatures [K].
           pressure_pa: Pressures [Pa], temperature's shape.
           start: First padded wavelength of the batch.
-          n: Number of wavelengths.
-          abundances: The base's ln mixing ratios, per node ((R, nT, nP)) or
-            constant.
-          arrs: The base's padded arrays (default its own).
+          n: Number of wavelengths in the batch.
+          abundances: The base's ln mixing ratios, per node ((S [+ E], nT,
+            nP)) or constant ((S [+ E],)) (default the base's own).
+          arrs: The base's padded arrays (default the ones pad() kept).
+
+        Returns:
+          ln kappa [1/m], shape temperature.shape + (n,).
+
+        Raises:
+          RuntimeError: If arrs is None and pad() has not been called.
+          ValueError: If abundances does not have one row per species.
         """
         tab = self.base(self.temperature_grid,
                         self.pressure_grid_pa,

@@ -229,7 +229,8 @@ def test_disc_and_limb_match_forward_with_clouds_and_reflected_light(
                 asymmetry_weighting=weighting), dtype, **kw)
     got = with_star.model(state, cloud_state=cloud_state)
     dark = without.model(state, cloud_state=cloud_state)
-    reflected_ppm = np.asarray(got.disc_ppm - dark.disc_ppm)
+    reflected_ppm = np.asarray(got.reflected_ppm)
+    np.testing.assert_array_equal(dark.reflected_ppm, 0.0)
     forward_clouds = _forward_clouds(mie_dir, ref, clouds, cloud_state)
     f_star = _star_flux(LAM)
     for q, phase in enumerate(PHASES):
@@ -304,16 +305,19 @@ def test_jit_vmap_and_lax_map_equal_an_eager_call(atm, opac, ref, mie_dir):
             peak = np.abs(expected.fp_fs_ppm).max()
             np.testing.assert_allclose(got.disc_ppm[i], expected.disc_ppm,
                                        rtol=1e-12, atol=1e-12 * peak)
+            np.testing.assert_allclose(got.reflected_ppm[i],
+                                       expected.reflected_ppm,
+                                       rtol=1e-12, atol=1e-12 * peak)
             np.testing.assert_allclose(got.limb_ppm[i], expected.limb_ppm,
                                        rtol=1e-6, atol=1e-6 * peak)
     # The samples differ, so the batch axis is really mapped.
     assert np.abs(eager[0].disc_ppm / eager[1].disc_ppm - 1).max() > 1e-3
 
 
-@pytest.mark.parametrize('part', ['disc_ppm', 'limb_ppm'])
+@pytest.mark.parametrize('part', ['disc_ppm', 'limb_ppm', 'reflected_ppm'])
 def test_gradients_with_clouds_and_reflected_light(ref, mie_dir, part):
-    """Reverse-mode gradients of the disc (thermal, scattering clouds and
-    reflected light spread over the tau = 2/3 radius) and of the limb with
+    """Reverse-mode gradients of the disc (thermal, scattering clouds), of
+    the reflected light (spread over the tau = 2/3 radius) and of the limb with
     respect to temperature, ln pressure and an altitude scale agree with
     central differences (jax.test_util.check_grads, order 1, float64) and
     are finite. The clouds are recomputed from the sample inside the

@@ -52,14 +52,19 @@ class EmissionResult(NamedTuple):
     """Output of Emission3D.model.
 
     Attributes:
-      fp_fs_ppm: (nphase, nw) planet-to-star flux ratio [ppm].
-      disc_ppm: (nphase, nw) the part of it from the disc columns [ppm].
-      limb_ppm: (nphase, nw) the part of it from the limb rays [ppm].
+      fp_fs_ppm: (nphase, nw) planet-to-star flux ratio [ppm]: the sum of
+        disc_ppm, limb_ppm and reflected_ppm.
+      disc_ppm: (nphase, nw) thermal emission of the disc columns [ppm].
+      limb_ppm: (nphase, nw) the part from the limb rays [ppm].
+      reflected_ppm: (nphase, nw) reflected starlight of the disc [ppm]. It
+        is exactly 0 when the model has no reflected light (no clouds or no
+        orbital_distance).
       diagnostics: Clamp counts.
     """
     fp_fs_ppm: jnp.ndarray
     disc_ppm: jnp.ndarray
     limb_ppm: jnp.ndarray
+    reflected_ppm: jnp.ndarray
     diagnostics: Diagnostics
 
 

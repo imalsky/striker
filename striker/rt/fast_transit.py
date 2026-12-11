@@ -937,15 +937,18 @@ class TableOpacity:
     except below its lowest pressure, where kappa falls as P
     (opacity.lookup.low_pressure_log10_shift), as in every lookup.
 
-    The provider itself is never changed by a model: each Transit3D gets
-    its own padded device copy from pad() (models with different padding
-    can share one TableOpacity).
+    It follows the provider protocol of the retrieval models (as
+    opacity.providers does), without abundances. The provider itself is never
+    changed by a model: each model gets its own padded device copy from
+    pad(), so pad() can be called any number of times (models with different
+    padding can share one TableOpacity), and the arrays are passed to every
+    call as arrs.
 
     Attributes:
       table: (nT, nP, nw) log10 kappa [1/m] table, as given (not copied).
       T: Linear temperature nodes [K].
-      logP: log10 pressure nodes, in the units of the P passed to lookups
-        (Pa for an opacity.OpacityTable: its pressures_log10).
+      logP: log10 pressure nodes [Pa] (for an opacity.OpacityTable:
+        its pressures_log10).
       nw: Number of wavelengths in the table.
       dtype: Precision of the padded tables and nodes.
     """
@@ -956,8 +959,8 @@ class TableOpacity:
         Args:
           table: (nT, nP, nw) log10 kappa [1/m].
           T: Linear temperature nodes [K].
-          logP: log10 pressure nodes, in the units of the P passed to
-            lookups (Pa for an opacity.OpacityTable's pressures_log10).
+          logP: log10 pressure nodes [Pa] (an opacity.OpacityTable's
+            pressures_log10).
           dtype: Precision of the padded tables and nodes.
         """
         self.table = table
@@ -969,7 +972,7 @@ class TableOpacity:
         """Returns the table padded along wavelength with its edge values.
 
         Built in one host buffer (cast on the fly) and moved to the device;
-        the provider is not modified.
+        the provider is not modified, so this can be repeated.
 
         Args:
           lo: Number of pixels to add before the first wavelength.
@@ -987,49 +990,67 @@ class TableOpacity:
         out[..., lo + n:] = out[..., lo + n - 1:lo + n]
         return dict(tab=jnp.asarray(out))
 
-    def prepare(self, tav, pav):
+    def prepare(self, temperature, pressure_pa):
         """Computes the wavelength-independent part of a lookup.
 
         These are the table brackets and weights, computed once per model
         call rather than once per wavelength batch.
 
         Args:
-          tav: Temperatures [K].
-          pav: Pressures, in the table's units.
+          temperature: Temperatures [K].
+          pressure_pa: Pressures [Pa].
 
         Returns:
           (m, wt, q, wp, shift): T bracket and weight, P bracket and weight,
           and the ln kappa extrapolation below the table's lowest pressure
           (opacity.lookup.low_pressure_log10_shift, times ln 10).
         """
-        m, wt = opacity_lookup.bracket_weight(self.T, tav)
-        logp = jnp.log10(pav)
+        m, wt = opacity_lookup.bracket_weight(self.T, temperature)
+        logp = jnp.log10(pressure_pa)
         q, wp = opacity_lookup.bracket_weight(self.logP, logp)
         shift = (opacity_lookup.low_pressure_log10_shift(self.logP, logp) *
                  constants.LN10)
         return m, wt, q, wp, shift.astype(self.dtype)
 
-    def __call__(self, tav, pav, start, n, arrs=None, prep=None):
-        """Looks up ln kappa for a wavelength batch.
+    def __call__(self,
+                 temperature,
+                 pressure_pa,
+                 start,
+                 n,
+                 abundances=None,
+                 arrs=None,
+                 prep=None):
+        """Computes ln kappa [1/m] of a wavelength batch.
 
         Args:
-          tav: Temperatures [K].
-          pav: Pressures, in the table's units.
-          start: First (padded) wavelength index of the batch.
+          temperature: Temperatures [K].
+          pressure_pa: Pressures [Pa], temperature's shape.
+          start: First padded wavelength of the batch.
           n: Number of wavelengths in the batch.
-          arrs: pad(...)'s dict(tab=...), the padded table (as an argument
-            of a jitted function rather than a compiled-in constant).
-          prep: prepare(tav, pav), if already computed.
+          abundances: Not used: a table has no species. Must be None.
+          arrs: pad()'s dict(tab=...), the padded table, passed as an
+            argument of a jitted function rather than compiled in.
+          prep: prepare(temperature, pressure_pa), if already computed.
 
         Returns:
-          ln kappa [1/m], shape tav.shape + (n,).
+          ln kappa [1/m], shape temperature.shape + (n,).
+
+        Raises:
+          RuntimeError: If arrs is None: a TableOpacity keeps no padded
+            table, so pass pad()'s result.
+          ValueError: If abundances is given.
         """
         if arrs is None:
-            raise ValueError('TableOpacity needs arrs=pad(...) (Transit3D '
-                             'passes its own padded table)')
-        return _table_ln_kappa(arrs['tab'],
-                               self.prepare(tav, pav) if prep is None else prep,
-                               start, n)
+            raise RuntimeError('TableOpacity keeps no padded table: pass '
+                               'arrs=pad(lo, total) (the models do)')
+        if abundances is not None:
+            raise ValueError('a TableOpacity has no abundances: its table '
+                             'holds one fixed composition (got '
+                             f'abundances of shape {np.shape(abundances)})')
+        return _table_ln_kappa(
+            arrs['tab'],
+            self.prepare(temperature, pressure_pa) if prep is None else prep,
+            start, n)
 
 
 def _table_ln_kappa(tab, prep, start, n):
@@ -2505,7 +2526,8 @@ class Transit3D:
         # provider but a table it refers to the model through a weak proxy
         # (see __init__).
         table = self._table_backed(pre)
-        if table and limb_cuda.supported(self, clouds, deck, return_rays):
+        if table and limb_cuda.supported(self, clouds, deck, return_rays,
+                                         arrs['opac']['tab']):
             # The CUDA kernels (limb_cuda), one call per phase.
             try:
                 return np.stack([
