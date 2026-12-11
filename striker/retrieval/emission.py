@@ -19,8 +19,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from striker.retrieval import clouds
 from striker.retrieval import geometry as retrieval_geometry
-from striker.retrieval.results import Diagnostics, EmissionResult
+from striker.retrieval.results import PPM, Diagnostics, EmissionResult
 from striker.rt import emission as forward
 from striker.rt import fast_transit
 from striker.rt import flux
@@ -29,15 +30,7 @@ from striker.rt import geometry as rt_geometry
 __all__ = ['Emission3D', 'DOPPLER_MODES']
 
 DOPPLER_MODES = ('off',)
-PPM = 1e6  # parts per million per unit fraction
 M_PER_UM = 1e-6
-# Pressures below this [Pa] are read as it: a column cooled far below the
-# opacity table reaches 1e-43 Pa, which underflows float32, where kappa is
-# negligible anyway (it falls as P below the table).
-PRESSURE_FLOOR_PA = 1e-30
-# Opacity of the gray cloud in the cells at or below its top [1/m]: tau >> 1
-# on any path (as Transmission3D).
-GRAY_DECK_KAPPA_PER_M = 1.0
 # Wavelengths the disc's thermal solve takes together (lax.map's batch_size).
 # 1 is what the forward code uses on a CPU: the solve is memory-bound there.
 DISC_BATCH = 1
@@ -286,16 +279,17 @@ class Emission3D:
         if abundances is not None:
             kw['abundances'] = abundances
         temperature = jnp.asarray(state.temperature, self.dtype)
+        # A column cooled far below the opacity table reaches 1e-43 Pa, which
+        # underflows float32; kappa is negligible there anyway.
         pressure = jnp.maximum(jnp.asarray(state.pressure_pa, self.dtype),
-                               PRESSURE_FLOOR_PA)
+                               fast_transit.P_FLOOR)
         # The geometry stays float64: a chord is a difference of nearly
         # equal radii.
         altitude = jnp.asarray(state.altitude, jnp.float64)
         r_planet = jnp.asarray(state.r_planet, jnp.float64)
         deck = None
         if cloud_top_pa is not None:
-            deck = GRAY_DECK_KAPPA_PER_M * (pressure >= cloud_top_pa).astype(
-                self.dtype)
+            deck = clouds.gray_deck_kappa(pressure, cloud_top_pa, self.dtype)
 
         def ln_kappa(start, n):
             return self.opacity(temperature, pressure, start, n, **kw)
@@ -382,8 +376,9 @@ class Emission3D:
         idx, wts = jax.vmap(lambda centers: fast_transit.crossing_rows(
             weights, phi, sources, self.lon, centers, np.arange(n_pair), nt,
             n_pair))(self._centers)
-        area, _ = retrieval_geometry.disc_weights(altitude, r_planet,
-                                                  self.r_star, self.band_width)
+        area, _ = fast_transit.limb_weights_levels(altitude, r_planet,
+                                                   self.r_star, self.lat,
+                                                   self.band_width)
         area2 = fast_transit.fold_ray_areas(area, nt)
         # (Both limbs have the same ray areas.)
         area2 = jnp.broadcast_to(area2[:, None],

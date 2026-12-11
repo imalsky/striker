@@ -21,9 +21,31 @@ from striker.atmosphere import clouds as clouds_lib
 from striker.atmosphere import rm_clouds
 from striker.utils import constants
 
-__all__ = ['CloudState', 'RMClouds']
+__all__ = ['CloudState', 'RMClouds', 'gray_deck_kappa']
 
 _ASYMMETRY_WEIGHTINGS = ('scattering', 'extinction')
+# Opacity of the gray cloud deck in the cells at or below its top [1/m]: tau
+# >> 1 on any path.
+GRAY_DECK_KAPPA_PER_M = 1.0
+
+
+def gray_deck_kappa(pressure_pa, cloud_top_pa, dtype):
+    """Computes the opacity of a gray cloud deck on the cells.
+
+    The deck is a step on whole cells: every cell at or below its top
+    (pressure_pa >= cloud_top_pa) is opaque. Both retrieval models add it to
+    the gas opacity.
+
+    Args:
+      pressure_pa: Cell pressures [Pa], any shape.
+      cloud_top_pa: Cloud-top pressure [Pa].
+      dtype: Precision of the result.
+
+    Returns:
+      Array of pressure_pa's shape [1/m]: GRAY_DECK_KAPPA_PER_M in the cells
+      at or below the top, 0 above.
+    """
+    return GRAY_DECK_KAPPA_PER_M * (pressure_pa >= cloud_top_pa).astype(dtype)
 
 
 @dataclasses.dataclass(frozen=True, eq=False)

@@ -79,9 +79,10 @@ signal, where the C code's scheme needed more than 120 levels for the same
 accuracy.
 
 The level geometry is :func:`striker.rt.fast_transit.level_geometry`. The
-disc weights (:func:`striker.retrieval.geometry.disc_weights`) are the numbers
-of :func:`striker.rt.fast_transit.limb_weights_levels`, written so they can
-be traced. A test checks that they are bitwise equal.
+disc weights are :func:`striker.rt.fast_transit.limb_weights_levels`, which
+runs on traced JAX input as well as on host arrays. A test checks that the two
+give bitwise equal numbers. The longitude weights of the rays are the ones of
+:func:`striker.rt.fast_transit.lon_bracket`.
 
 Doppler shifts across phases
 ----------------------------
@@ -106,7 +107,8 @@ ln mixing ratios (``abundances``).
 
 - ``PCAOpacity`` evaluates the full expansion at every cell.
 - ``GridOpacity`` evaluates it on a (T, P) node grid in each call and
-  interpolates bilinearly in (log T, log P) per cell. This is much cheaper,
+  interpolates bilinearly in (log T, log P) per cell, with the forward code's
+  own bracket and blend (:mod:`striker.opacity.lookup`). This is much cheaper,
   and it lets the abundances vary per node, for example equilibrium
   abundances (``temperature_grid`` and ``pressure_grid_pa`` give the nodes).
   On the PCA's own temperature nodes, the only approximation is interpolating
@@ -143,7 +145,7 @@ must be ln-uniform.
 
 The PCA tables' layers are often in bar. Multiply them by
 ``striker.constants.PA_PER_BAR`` when you build the provider. The provider
-interpolates in log10 of the pressure in bar and converts once per call.
+interpolates in log10 of the pressure in Pa.
 
 Clouds that follow each sample
 ------------------------------
@@ -266,8 +268,9 @@ The forward emission has these. Emission3D does not.
 - Slant sampling of the disc columns, reflected light, scattering clouds and
   the emitting-radius options.
 - Opaque decks and the RM clouds. ``cloud_top_pa`` is a gray absorber:
-  kappa = 1 / m in the cells at or below the top, as in ``Transmission3D``.
-  It is not a continuous deck.
+  kappa = 1 / m in the cells at or below the top
+  (:func:`striker.retrieval.clouds.gray_deck_kappa`, the same function as in
+  ``Transmission3D``). It is not a continuous deck.
 - The disc's latitude weights follow the grid's cells, not ``lat_weights``.
 
 Moving from tran3d.py
@@ -306,7 +309,7 @@ for JAX 0.4.31.
      - ``level_altitudes(z, r_planet, zmax_ratio, n_levels)``
    * - ``PCAOpacity(op, p_lay, rows, dtype, tonly)``; ``.rows``; ``.lay``
      - ``PCAOpacity(op, layer_pressure_pa, abundances, dtype, tonly)``;
-       ``.abundances``; ``.log10_layer_bar``
+       ``.abundances``; ``.log10_layer_pa``
    * - ``GridOpacity(base, T_nodes, P_nodes)``; ``.Tg``, ``.Pg``
      - ``GridOpacity(base, temperature_nodes, pressure_nodes_pa)``;
        ``.temperature_grid``, ``.pressure_grid_pa``
@@ -316,7 +319,7 @@ for JAX 0.4.31.
      - Import them from :mod:`striker.rt.fast_transit`.
    * - ``level_weights_levels``, ``limb_weights_levels_j``
      - ``fast_transit.level_geometry``;
-       :func:`striker.retrieval.geometry.disc_weights`
+       :func:`striker.rt.fast_transit.limb_weights_levels`
 
 Pressures change from bar to Pa. Multiply the native pressures and the cloud
 top by ``1e5``.

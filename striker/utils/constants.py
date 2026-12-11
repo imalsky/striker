@@ -15,6 +15,9 @@ H = np.float64(6.62607015e-34)  # Planck constant [J s]
 AMU = np.float64(1.66053906660e-27)  # atomic mass unit [kg]
 G = np.float64(6.67430e-11)  # gravitational constant [m^3 / (kg s^2)]
 R_GAS = np.float64(8.314462618)  # molar gas constant [J / (mol K)]
+# Python floats, unlike the scalars above: they leave float32 arrays float32.
+C_M_S = float(C)  # speed of light [m / s]
+LN10 = float(np.log(10.0))  # ln 10: log10 -> ln
 
 # Unit conversions and numerical floors (not physical constants).
 PA_PER_BAR = np.float64(1e5)  # pascals per bar

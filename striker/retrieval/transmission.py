@@ -18,22 +18,23 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from striker.retrieval import clouds
 from striker.retrieval import geometry
 from striker.retrieval.results import Diagnostics, TransmissionResult
+from striker.rt import fast_transit
 from striker.rt.fast_transit import los_velocity
 from striker.utils import constants
 
 __all__ = ['Transmission3D', 'DOPPLER_MODES']
 
-C_M_S = float(constants.C)
 DOPPLER_MODES = ('off', 'exact', 'first', 'second')
 PRECISIONS = ('default', 'high', 'highest')
 DEFAULT_CHUNK = 2048  # wavelengths per batch
 DEFAULT_VMAX_M_S = 30e3  # fastest line-of-sight speed of hot-Jupiter winds
-# Doppler padding beyond the largest shift [pixels]: the linear blend
-# between pixels and the finite differences of 'first' / 'second' read
-# neighbours of the shifted position.
-_PAD_MARGIN = 3
+# Doppler padding beyond the largest shift [pixels]: the forward code's margin
+# plus one, because the central differences of 'first' and 'second' read one
+# pixel further on each side of the shifted window.
+_PAD_MARGIN = fast_transit.DOPPLER_PAD_MARGIN + 1
 
 
 class Transmission3D:
@@ -146,8 +147,8 @@ class Transmission3D:
                                             self.phases_deg)
         self.cols = np.unique(self.pairs.column)
         self.band_width = geometry.band_widths(self.lat, self.lat_weights)
-        self.pad = (int(np.ceil(np.log1p(vmax / C_M_S) / self.dlnlam)) +
-                    _PAD_MARGIN if doppler != 'off' else 0)
+        self.pad = (fast_transit.doppler_pad(vmax, self.dlnlam, _PAD_MARGIN)
+                    if doppler != 'off' else 0)
         self.chunk = min(int(chunk), self.nw)
         self.nchunk = -(-self.nw // self.chunk)
         self.opacity = opacity
@@ -211,8 +212,7 @@ class Transmission3D:
           W (nlat, 2, nphase, nlev, nh) [m], in dtype.
         """
         return geometry.path_weights(altitude, r_planet, self.lat, self.lon,
-                                     self.dlon, self.pairs, self.phases_deg,
-                                     self.dtype)
+                                     self.pairs, self.phases_deg, self.dtype)
 
     def velocities(self, state, phases_deg=None):
         """Line-of-sight velocity of each pair.
@@ -294,8 +294,8 @@ class Transmission3D:
                               K.reshape(K.shape[:1] + (2, nh, n)),
                               precision=self.precision)
 
-        disc, core = geometry.disc_weights(altitude, r_planet, self.r_star,
-                                           self.band_width)
+        disc, core = fast_transit.limb_weights_levels(
+            altitude, r_planet, self.r_star, self.lat, self.band_width)
         wgt = (disc / np.pi).astype(self.dtype)
         col, lev = self.pairs.column, self.pairs.level
         tav, pav = (state.temperature[:, col, lev],
@@ -304,7 +304,7 @@ class Transmission3D:
         # on any path), one product per call added to every batch.
         tau_cloud = None
         if cloud_top_pa is not None:
-            kc = (pav >= cloud_top_pa).astype(self.dtype).reshape(
+            kc = clouds.gray_deck_kappa(pav, cloud_top_pa, self.dtype).reshape(
                 self.nlat, 2, nh)
             tau_cloud = jnp.einsum('lkqja,lka->lkqj',
                                    W,
@@ -316,12 +316,12 @@ class Transmission3D:
             v = self.velocities(state)  # (q, l, A) [m/s]
             over_vmax = jnp.sum((jnp.abs(v) > self.vmax) & valid,
                                 dtype=jnp.int32)
-            s = jnp.log1p(v / C_M_S) / self.dlnlam  # shifts [pixels]
+            s = jnp.log1p(v / constants.C_M_S) / self.dlnlam  # shifts [pixels]
             if self.doppler != 'exact':
                 v_ref = self.velocities(state, self.ref_phases_deg)
                 over_vmax += jnp.sum((jnp.abs(v_ref) > self.vmax) & valid,
                                      dtype=jnp.int32)
-                s_ref = jnp.log1p(v_ref / C_M_S) / self.dlnlam
+                s_ref = jnp.log1p(v_ref / constants.C_M_S) / self.dlnlam
                 ds = (s - s_ref[self.node_ref]).astype(self.dtype)
                 ds = jnp.moveaxis(ds.reshape(ds.shape[:2] + (2, nh)), 0,
                                   2)  # (l, 2, q, nh), as W
@@ -329,11 +329,8 @@ class Transmission3D:
         def gather(rows, sq, lo, m):
             # rows (R, n + 2 pad) read at pad + lo + i + sq, i = 0..m-1,
             # linear in ln kappa between pixels.
-            o = jnp.floor(sq).astype(jnp.int32).reshape(-1)
-            fq = (sq - jnp.floor(sq)).astype(self.dtype).reshape(-1, 1)
-            seg = jax.vmap(lambda r, oo: lax.dynamic_slice_in_dim(
-                r, pad + lo + oo, m + 1))(rows, o)
-            return seg[:, :-1] * (1 - fq) + seg[:, 1:] * fq
+            i0 = jnp.floor(sq).astype(jnp.int32)
+            return fast_transit.doppler_rows(rows, i0 + lo, sq - i0, pad, m)
 
         sh = (self.nlat, -1, n)
 

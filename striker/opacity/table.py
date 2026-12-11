@@ -50,8 +50,6 @@ _logger = log.get_logger(__name__)
 # Table lowest pressures whose extrapolation was already reported (info).
 _LOW_P_REPORTED = set()
 
-LN10 = float(np.log(10.0))
-
 
 @dataclasses.dataclass(eq=False)
 class OpacityTable:

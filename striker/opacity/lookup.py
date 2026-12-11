@@ -118,6 +118,44 @@ def bracket(grid, query):
     return jnp.clip(idx, 0, len(grid) - 2)
 
 
+def bracket_weight(grid, query):
+    """Finds the lower bracketing node of each query and its linear weight.
+
+    The index is bracket()'s and the weight interp_weight()'s, clipped to
+    [0, 1]: a query beyond the grid takes the edge value (clamped, not
+    extrapolated).
+
+    Args:
+        grid: Ascending 1-D array.
+        query: Array of query values.
+
+    Returns:
+        (index, weight), each the shape of query: the lower node and the
+        weight of the node above it.
+    """
+    index = bracket(grid, query)
+    return index, interp_weight(grid[index], grid[index + 1], query)
+
+
+def blend_bilinear(table, i, wi, j, wj):
+    """Blends the four table values around each query point.
+
+    Args:
+        table: (ni, nj, ...) values on a grid.
+        i: Lower node on the first axis, from bracket_weight.
+        wi: Weight of the node above i, the shape of i.
+        j: Lower node on the second axis.
+        wj: Weight of the node above j, the shape of j.
+
+    Returns:
+        (i.shape + trailing axes of table): the bilinear blend.
+    """
+    wi, wj = wi[..., None], wj[..., None]
+    lower = table[i, j] * (1 - wj) + table[i, j + 1] * wj
+    upper = table[i + 1, j] * (1 - wj) + table[i + 1, j + 1] * wj
+    return lower * (1 - wi) + upper * wi
+
+
 def _bracket_ln_uniform(grid, query):
     """bracket() for a grid uniform in ln(grid), without a binary search.
 

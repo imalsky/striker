@@ -76,8 +76,6 @@ from striker.rt import doppler as doppler_lib
 from striker.rt import geometry
 from striker.opacity import lookup as opacity_lookup
 
-_LN10 = float(np.log(10.0))
-
 
 def _lon_bracket_weight(lon, target_deg):
     """Returns bracketing longitude indices and weight on a periodic grid.
@@ -292,7 +290,7 @@ def _blend(c00, c01, c10, c11, wt, wp, shift=0.0):
     c1 = c10 * (1 - wp) + c11 * wp
     # exp(x*ln10), not 10.0**x: XLA's float64 pow is ~3x slower than exp on
     # CPU and was the single biggest cost here; differs by ~1e-15 relative.
-    return jnp.exp((c0 * (1 - wt) + c1 * wt + shift) * _LN10)
+    return jnp.exp((c0 * (1 - wt) + c1 * wt + shift) * constants.LN10)
 
 
 def _scan_slots(kappa_fn, xs, nlat, nlam):

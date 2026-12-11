@@ -191,5 +191,6 @@ def test_rotation_error_mentions_omega():
 def test_no_duplicate_constants():
     """Checks the speed of light comes from constants (no G_NEWTON)."""
     from striker.utils import constants
-    assert ft.C_M_S == float(constants.C) == trm.C_LIGHT
+    assert constants.C_M_S == float(constants.C)
+    assert not hasattr(ft, 'C_M_S') and not hasattr(trm, 'C_LIGHT')
     assert not hasattr(ft, 'G_NEWTON')

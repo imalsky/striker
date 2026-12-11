@@ -1,10 +1,11 @@
 """Ray geometry of the retrieval models, rebuilt in every call.
 
 The (column, level) pairs a ray can reach are fixed when a model is built
-(pair_superset). The path weights, the disc weights and the level geometry
-are functions of the call's level altitudes. The scheme is fast_transit's
-shell='linear': kappa at the levels, linear in radius between them, chords
-integrated exactly, trapezoid in r^2 over the disc. See docs/retrievals.rst.
+(pair_superset). The path weights and the level geometry are functions of
+the call's level altitudes. The scheme is fast_transit's shell='linear':
+kappa at the levels, linear in radius between them, chords integrated
+exactly, trapezoid in r^2 over the disc (fast_transit.limb_weights_levels).
+See docs/retrievals.rst.
 """
 from typing import NamedTuple
 
@@ -13,13 +14,13 @@ import numpy as np
 
 # The level geometry is fast_transit's own: one copy for both backends.
 from striker.rt.fast_transit import (
-    _latitude_band_widths,  # pylint: disable=protected-access
+    latitude_band_widths,
     level_geometry,
-    limb_centers)
+    limb_centers,
+    lon_bracket)
 
 __all__ = [
-    'Pairs', 'band_widths', 'pair_superset', 'tent_weight', 'path_weights',
-    'disc_weights'
+    'Pairs', 'band_widths', 'pair_superset', 'column_weight', 'path_weights'
 ]
 
 
@@ -56,7 +57,7 @@ def band_widths(lat, lat_weights=None):
     """
     if lat_weights is not None:
         return np.asarray(lat_weights, float)
-    return _latitude_band_widths(lat)
+    return latitude_band_widths(lat)
 
 
 def pair_superset(lat, lon, dlon, n_levels, zmax_ratio, phases_deg):
@@ -68,8 +69,8 @@ def pair_superset(lat, lon, dlon, n_levels, zmax_ratio, phases_deg):
     one can be crossed at any offset from 0 up to phi_max, the offset at
     which a ray tangent at altitude 0 crosses altitude zmax_ratio r_planet
     at the highest latitude. The bottom level is crossed only at offset 0.
-    A column is reached where its interpolation tent (tent_weight, half
-    width dlon) overlaps those offsets on either side of a limb centre.
+    A column is reached where its interpolation weight (column_weight, nonzero
+    within dlon) overlaps those offsets on either side of a limb centre.
     Pairs are listed east limb first.
 
     Args:
@@ -105,30 +106,32 @@ def pair_superset(lat, lon, dlon, n_levels, zmax_ratio, phases_deg):
                  np.stack([ve, vw]))
 
 
-def tent_weight(target, lon_m, dlon):
-    """Linear-interpolation weight of a column in longitude.
+def column_weight(lon, column, target):
+    """Linear-interpolation weight of longitude columns at target longitudes.
+
+    This is fast_transit.lon_bracket's weights, spread over the pair axis.
 
     Args:
-      target: Longitude(s) to interpolate at [deg].
-      lon_m: Column longitude(s) [deg] on a uniform periodic grid.
-      dlon: Grid spacing [deg].
+      lon: (nlon,) uniform periodic longitude grid [deg].
+      column: (npair,) column index of each pair.
+      target: (..., npair) longitudes to interpolate at [deg].
 
     Returns:
-      The weight in [0, 1] of the column at target.
+      (..., npair) weight in [0, 1] of each pair's column at its target.
     """
-    d = (target - lon_m + 180.0) % 360.0 - 180.0
-    return jnp.clip(1.0 - jnp.abs(d) / dlon, 0.0, 1.0)
+    below, above, frac = lon_bracket(lon, target)
+    return (jnp.where(column == below, 1.0 - frac, 0.0) +
+            jnp.where(column == above, frac, 0.0))
 
 
-def path_weights(altitude, r_planet, lat, lon, dlon, pairs, phases_deg, dtype):
+def path_weights(altitude, r_planet, lat, lon, pairs, phases_deg, dtype):
     """Computes the path weights of each limb's rays on that limb's pairs.
 
     Args:
       altitude: (nlev,) level altitudes [m], descending, last 0.
       r_planet: Radius of altitude 0 [m].
       lat: (nlat,) latitudes [deg].
-      lon: (nlon,) longitude columns [deg].
-      dlon: Longitude spacing [deg].
+      lon: (nlon,) longitude columns [deg], uniform and periodic.
       pairs: The model's Pairs.
       phases_deg: (nphase,) phase nodes [deg].
       dtype: Precision of the result.
@@ -141,38 +144,15 @@ def path_weights(altitude, r_planet, lat, lon, dlon, pairs, phases_deg, dtype):
     nh = pairs.nh
     out = []
     for k, sl in enumerate((slice(0, nh), slice(nh, 2 * nh))):
-        lon_a = jnp.asarray(lon[pairs.column[sl]])
+        column = pairs.column[sl]
         wl_a = wlev[:, pairs.level[sl]] * jnp.asarray(pairs.valid[k],
                                                       wlev.dtype)
         phi_a = phi[:, :, pairs.level[sl]]  # (l, j, nh)
         per_phase = []
         for phase in phases_deg:
             center = limb_centers(phase)[k]
-            w = (tent_weight(center + phi_a, lon_a, dlon) +
-                 tent_weight(center - phi_a, lon_a, dlon))
+            w = (column_weight(lon, column, center + phi_a) +
+                 column_weight(lon, column, center - phi_a))
             per_phase.append(wl_a[None] * w)  # (l, j, nh)
         out.append(jnp.stack(per_phase, axis=1))  # (l, q, j, nh)
     return jnp.stack(out, axis=1).astype(dtype)
-
-
-def disc_weights(altitude, r_planet, r_star, band_width):
-    """Computes the disc weights (trapezoid in r^2) and the opaque core.
-
-    depth = core + sum over limbs, latitudes and levels of (1 - e^-tau) w /
-    pi. The same numbers as fast_transit.limb_weights_levels, which cannot
-    be traced (it takes host arrays).
-
-    Args:
-      altitude: (nlev,) level altitudes [m], descending, last 0.
-      r_planet: Radius of altitude 0 [m].
-      r_star: Stellar radius [m].
-      band_width: (nlat,) limb arc of each latitude [rad] (band_widths).
-
-    Returns:
-      (w (nlat, nlev), core): the weights and the opaque-core depth
-      (r at the deepest level / r_star)^2.
-    """
-    h2 = ((r_planet + jnp.asarray(altitude)) / r_star)**2
-    d_area = 0.5 * (h2[:-1] - h2[1:])  # per unit azimuth, annulus j-1..j
-    c = jnp.zeros_like(h2).at[:-1].add(0.5 * d_area).at[1:].add(0.5 * d_area)
-    return jnp.asarray(band_width)[:, None] * c[None, :], h2[-1]

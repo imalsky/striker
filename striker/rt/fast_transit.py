@@ -121,7 +121,6 @@ from striker.utils import log as log_lib
 
 _logger = log_lib.get_logger(__name__)
 
-C_M_S = float(constants.C)
 # Memory model for max_memory_gb, calibrated on the tutorial grid (CPU):
 # JAX's own fixed overhead [GB]; the crossing layout, kept for the model's
 # lifetime (an int32 index and a weight per crossing cell, on the device);
@@ -142,7 +141,10 @@ DEFAULT_KAPPA_BLEND = 'state'
 # Pressures below this [the table's units, Pa] are read as it (Transit3D.
 # prepare): only a pressure of 0 is affected in practice.
 P_FLOOR = 1e-30
-LN10 = float(np.log(10.0))
+# Doppler padding beyond the largest shift [pixels]: one for the pixel the
+# linear blend reads past the shifted window, one spare for the rounding of
+# a shift.
+DOPPLER_PAD_MARGIN = 2
 
 # ---------------------------------------------------------------- geometry
 # Conventions: levels / shells are indexed from the top (index 0) down; j
@@ -544,7 +546,7 @@ def limb_planck_factors(wl, dtype=np.float32):
       (pref, x0): (nw,) 2 h nu^3 / c^2 [W m^-2 Hz^-1 sr^-1] and h nu / k
       [K], device arrays.
     """
-    nu = C_M_S / (np.asarray(wl, float) * 1e-6)
+    nu = constants.C_M_S / (np.asarray(wl, float) * 1e-6)
     pref = jnp.asarray(
         (2.0 * constants.H * nu**3 / constants.C**2).astype(dtype))
     x0 = jnp.asarray((constants.H * nu / constants.K_B).astype(dtype))
@@ -694,7 +696,7 @@ def batch_bytes_per_wavelength(nlat, npair, rows, width, nphase, doppler,
     return itemsize * (look + rows * (width + _ROW_ARRAYS))
 
 
-def _latitude_band_widths(lat):
+def latitude_band_widths(lat):
     """Returns dphi[l], the angle around the limb [rad] each row stands for.
 
     Bands are bounded by the midpoints between rows, with the rows next to
@@ -709,30 +711,38 @@ def _latitude_band_widths(lat):
                            [np.pi / 2 - 0.5 * (lat[-1] + lat[-2])]])
 
 
-def limb_weights_levels(alt, r_planet, r_star, lat):
+def limb_weights_levels(alt, r_planet, r_star, lat, band_width=None):
     """Computes trapezoid-in-r^2 disc weights for shell='linear'.
 
     depth = core + sum_{limb,l,j} (1 - e^-tau) w[l, j] / pi, with
     core = (r at the deepest level / R*)^2 (opaque below).
+
+    NumPy in, NumPy out; with a JAX array for alt or r_planet it runs on JAX
+    (traceable, same arithmetic).
 
     Args:
       alt: Level altitudes [m], descending (top first).
       r_planet: Planet radius [m].
       r_star: Stellar radius [m].
       lat: Latitudes [deg].
+      band_width: Optional (nlat,) limb arc of each latitude [rad] (default
+        latitude_band_widths(lat)), e.g. Gauss-Legendre weights.
 
     Returns:
       A tuple (w, core): (nlat, ntau) disc weights and the opaque-core
       depth (fraction).
     """
-    h2 = ((r_planet + np.asarray(alt, float)) / r_star)**2
-    # Per unit azimuth, annulus j-1..j.
-    dA = 0.5 * (h2[:-1] - h2[1:])
-    # Trapezoid: half of each annulus to each end level.
-    c = np.zeros(h2.size)
-    c[:-1] += 0.5 * dA
-    c[1:] += 0.5 * dA
-    return _latitude_band_widths(lat)[:, None] * c[None, :], h2[-1]
+    xp = jnp if isinstance(alt, jax.Array) or isinstance(
+        r_planet, jax.Array) else np
+    h2 = ((r_planet + xp.asarray(alt, float)) / r_star)**2
+    # Trapezoid, per unit azimuth: half of the annulus between levels j-1
+    # and j goes to each of its two end levels.
+    half = 0.5 * (0.5 * (h2[:-1] - h2[1:]))
+    zero = xp.zeros(1)
+    c = xp.concatenate([half, zero]) + xp.concatenate([zero, half])
+    if band_width is None:
+        band_width = latitude_band_widths(lat)
+    return xp.asarray(band_width)[:, None] * c[None, :], h2[-1]
 
 
 def limb_weights(ds, r_planet, r_star, lat):
@@ -757,8 +767,8 @@ def limb_weights(ds, r_planet, r_star, lat):
     theta = np.arcsin((R - np.cumsum(ds)) / r_star)
     dtheta = np.concatenate([[np.arcsin(R / r_star) - theta[0]],
                              theta[:-1] - theta[1:]])
-    w = _latitude_band_widths(lat)[:, None] * (np.cos(theta) * np.sin(theta) *
-                                               dtheta)[None, :]
+    w = latitude_band_widths(lat)[:, None] * (np.cos(theta) * np.sin(theta) *
+                                              dtheta)[None, :]
     core = (R / r_star)**2 - 2.0 * w.sum() / np.pi
     return w, core
 
@@ -920,18 +930,6 @@ def fine_lon(step):
 
 
 # ---------------------------------------------------------------- opacity
-def _bracket(grid, x):
-    """Returns the lower node index and interpolation weight of x on grid.
-
-    The index is clipped so [i, i+1] is valid, and the weight to [0, 1]:
-    outside the grid the lookup takes the edge value (clamped, not
-    extrapolated; TableOpacity adds the low-pressure extrapolation itself).
-    """
-    i = jnp.clip(
-        jnp.searchsorted(grid, x, side='right') - 1, 0, grid.shape[0] - 2)
-    return i, jnp.clip((x - grid[i]) / (grid[i + 1] - grid[i]), 0.0, 1.0)
-
-
 class TableOpacity:
     """A log10 kappa table, looked up with raystrike.py's blend.
 
@@ -1004,10 +1002,11 @@ class TableOpacity:
           and the ln kappa extrapolation below the table's lowest pressure
           (opacity.lookup.low_pressure_log10_shift, times ln 10).
         """
-        m, wt = _bracket(self.T, tav)
+        m, wt = opacity_lookup.bracket_weight(self.T, tav)
         logp = jnp.log10(pav)
-        q, wp = _bracket(self.logP, logp)
-        shift = opacity_lookup.low_pressure_log10_shift(self.logP, logp) * LN10
+        q, wp = opacity_lookup.bracket_weight(self.logP, logp)
+        shift = (opacity_lookup.low_pressure_log10_shift(self.logP, logp) *
+                 constants.LN10)
         return m, wt, q, wp, shift.astype(self.dtype)
 
     def __call__(self, tav, pav, start, n, arrs=None, prep=None):
@@ -1038,10 +1037,8 @@ def _table_ln_kappa(tab, prep, start, n):
     table tab (nT, nP, nw_padded) and prep = TableOpacity.prepare(...)."""
     m, wt, q, wp, shift = prep
     seg = lax.dynamic_slice_in_dim(tab, start, n, axis=2)
-    wt, wp = wt[..., None], wp[..., None]
-    c0 = seg[m, q] * (1 - wp) + seg[m, q + 1] * wp
-    c1 = seg[m + 1, q] * (1 - wp) + seg[m + 1, q + 1] * wp
-    return (c0 * (1 - wt) + c1 * wt) * LN10 + shift[..., None]
+    return (opacity_lookup.blend_bilinear(seg, m, wt, q, wp) * constants.LN10 +
+            shift[..., None])
 
 
 def _prepare_still(T, P, m):
@@ -1049,7 +1046,22 @@ def _prepare_still(T, P, m):
     return m.prepare(T, P)
 
 
-def _doppler_rows(rows, i0, f, pad, n):
+def doppler_pad(vmax, dlnlam, margin=DOPPLER_PAD_MARGIN):
+    """Returns the pixels to pad each side of the wavelength grid for Doppler.
+
+    Args:
+      vmax: Largest line-of-sight speed [m/s].
+      dlnlam: The grid's ln-uniform wavelength step (a ratio, ln(w[i+1] /
+        w[i])).
+      margin: Pixels beyond the largest shift.
+
+    Returns:
+      The padding [pixels].
+    """
+    return int(np.ceil(np.log1p(vmax / constants.C_M_S) / dlnlam)) + margin
+
+
+def doppler_rows(rows, i0, f, pad, n):
     """Shifts each row of ln kappa by its own Doppler shift.
 
     Args:
@@ -1116,7 +1128,7 @@ def _shifted_cells(lk, idx, i0, f, pad, n):
       f: (n_rows,) fractional part (linear in ln kappa between pixels).
 
     Returns:
-      (n_rows, n): from pixel pad + i0 on, as _doppler_rows.
+      (n_rows, n): from pixel pad + i0 on, as doppler_rows.
     """
     # One contiguous (1, n + 1) slice per crossing: XLA gathers whole
     # slices far faster than element by element.
@@ -1285,7 +1297,8 @@ class Transit3D:
                     '[days] (or pass rotation=False)')
             doppler_lib.check_rotation_period(p_rot)
         if doppler and (not np.isfinite(vmax) or vmax < 0 or
-                        vmax >= doppler_lib.MAX_SPEED_FRACTION * C_M_S):
+                        vmax >= doppler_lib.MAX_SPEED_FRACTION *
+                        constants.C_M_S):
             raise ValueError(
                 f'vmax={vmax!r} m/s: it must be finite, >= 0 and below '
                 f'{doppler_lib.MAX_SPEED_FRACTION:g} c')
@@ -1383,8 +1396,7 @@ class Transit3D:
             r_top = self.r_planet + self.ds.sum()
             self.alt_shell = (r_top -
                               (np.cumsum(self.ds) - self.ds)) - self.r_planet
-        self.pad = int(np.ceil(np.log1p(vmax / C_M_S) /
-                               self.dlnlam)) + 2 if doppler else 0
+        self.pad = doppler_pad(vmax, self.dlnlam) if doppler else 0
 
         # ---- wavelength batches, sized to the memory budget left after the
         # layout (and the padded opacity table).
@@ -1624,9 +1636,9 @@ class Transit3D:
             # The crossing's velocity: its cells' winds blended, projected
             # at its own longitude.
             vel = (what * self._cell_velocities(pre, idx, xlon, q)).sum(-1)
-            sx = jnp.log1p(vel / C_M_S) / self.dlnlam
+            sx = jnp.log1p(vel / constants.C_M_S) / self.dlnlam
             i0 = jnp.floor(sx).astype(jnp.int32)
-            lnk = _doppler_rows(lnk, i0, sx - i0, pad, n)
+            lnk = doppler_rows(lnk, i0, sx - i0, pad, n)
         else:
             lnk = lnk[:, pad:pad + n]
         return wsum[:, None] * jnp.exp(lnk.astype(dt))
@@ -1653,8 +1665,8 @@ class Transit3D:
 
     def _cell_shifts(self, pre, idx, xlon, q):
         """Each crossing cell's Doppler shift (i0, f), (n_rows, width)."""
-        s = jnp.log1p(
-            self._cell_velocities(pre, idx, xlon, q) / C_M_S) / self.dlnlam
+        s = jnp.log1p(self._cell_velocities(pre, idx, xlon, q) /
+                      constants.C_M_S) / self.dlnlam
         i0 = jnp.floor(s)
         return i0.astype(jnp.int32), (s - i0).astype(self.dtype)
 
@@ -1850,8 +1862,8 @@ class Transit3D:
                         'larger vmax')
             # A shift the padding can't hold would be clipped silently:
             # flag it (the depths become NaN).
-            lo = jnp.floor(jnp.log1p(vlo / C_M_S) / self.dlnlam)
-            hi = jnp.floor(jnp.log1p(vhi / C_M_S) / self.dlnlam)
+            lo = jnp.floor(jnp.log1p(vlo / constants.C_M_S) / self.dlnlam)
+            hi = jnp.floor(jnp.log1p(vhi / constants.C_M_S) / self.dlnlam)
             pre['over'] = (lo < -self.pad) | (hi > self.pad - 1)
         return pre
 
@@ -2013,7 +2025,7 @@ class Transit3D:
         # Interval i (levels i and i - 1): half the r^2 width (per unit
         # azimuth, as limb_weights_levels).
         dA = 0.5 * (x[:-1] - x[1:])
-        band = jnp.asarray(_latitude_band_widths(self.lat) / np.pi)
+        band = jnp.asarray(latitude_band_widths(self.lat) / np.pi)
 
         def at(m, mn, f):
             """z_deck at the crossings: lon bracket (m, mn, f), lat rows."""
@@ -2446,8 +2458,8 @@ class Transit3D:
         shifts = [
             (jnp.log1p(
                 self._cell_velocities(pre, xing['idx'][q], xing['lon'][q], q) /
-                C_M_S) / self.dlnlam).astype(jnp.float32) if self.doppler else
-            None for q in range(nq)
+                constants.C_M_S) / self.dlnlam).astype(jnp.float32)
+            if self.doppler else None for q in range(nq)
         ]
         phases = [(xing['idx'][q], xing['wts'][q].astype(jnp.float32),
                    area2[q], shifts[q]) for q in range(nq)]
@@ -2574,8 +2586,8 @@ class Transit3D:
         h2 = ((self.r_planet + alt) / self.r_star)**2
         # The annulus between levels k - 1 and k, per unit azimuth, times
         # each latitude row's azimuth width.
-        band = _latitude_band_widths(self.lat)[:, None] * 0.5 * (h2[:-1] -
-                                                                 h2[1:])
+        band = latitude_band_widths(self.lat)[:, None] * 0.5 * (h2[:-1] -
+                                                                h2[1:])
         r, _, _, _, _ = self._limb_fold()
         out = []
         for ph in self.phases:

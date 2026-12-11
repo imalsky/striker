@@ -63,7 +63,6 @@ _logger = log_lib.get_logger(__name__)
 
 # Transit depths above this [ppm] would block more than the whole star.
 _MAX_DEPTH_PPM = 1e6
-C_LIGHT = float(constants.C)
 # What usually makes a transit depth impossible, for the error messages.
 _LIKELY_CAUSES = (
     'check the units of r_star, r_planet (or meta["r_bottom"]) and the '
@@ -445,7 +444,7 @@ def _warn_shear(vel, model):
         model's used (column, level) pairs (ordered by column, then level).
       model: The fast_transit.Transit3D.
     """
-    pixel = C_LIGHT * model.dlnlam
+    pixel = constants.C_M_S * model.dlnlam
     same = (np.diff(model.pm) == 0) & (np.diff(model.pk) == 1)
     if not same.any():
         return

@@ -917,7 +917,7 @@ def _radii_of_model(model, atmosphere, clouds, method, r_planet, r_star, nw,
             functools.partial(_chunk_radius,
                               m=weakref.proxy(m),
                               r_planet=float(r_planet),
-                              band=fast_transit._latitude_band_widths(m.lat)))  # pylint: disable=protected-access
+                              band=fast_transit.latitude_band_widths(m.lat)))
         model._radius_jit = f  # pylint: disable=protected-access
     out = [
         np.asarray(f(m.arrs, T, P, *winds, cpairs, r_deck, start))

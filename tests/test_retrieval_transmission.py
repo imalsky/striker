@@ -135,18 +135,39 @@ def test_wavelength_padding_stays_out_of_the_level_area_mean():
                                rtol=1e-10)
 
 
-def test_disc_weights_equal_the_fixed_backends():
-    """Checks the traceable disc weights against fast_transit's (same
-    numbers, bitwise), with and without explicit latitude weights."""
+@pytest.mark.parametrize('lon', [LON, LON - 178.6])
+def test_column_weight_is_the_periodic_tent(lon):
+    """Checks column_weight against the closed form of the interpolation
+    tent, 1 - |dlon| / spacing within one spacing of the column, on grids
+    starting at 0 and not, across the periodic wrap."""
+    dlon = float(lon[1] - lon[0])
+    target = np.linspace(-400.0, 700.0, 211)[:, None]
+    column = np.arange(lon.size)
+    got = np.asarray(geometry.column_weight(lon, column, target))
+    d = (target - lon[None, :] + 180.0) % 360.0 - 180.0
+    np.testing.assert_allclose(got, np.clip(1.0 - np.abs(d) / dlon, 0, 1),
+                               atol=1e-12)
+
+
+def test_disc_weights_trace_to_the_host_values():
+    """Checks fast_transit.limb_weights_levels gives the same numbers on JAX
+    input as on host arrays: bitwise when run eagerly, and to 1e-12 under
+    jit (XLA fuses the arithmetic and moves it by a few ulp), with and
+    without explicit latitude weights."""
     alt = 1.7e6 * np.linspace(1, 0, 25)
-    for lat in (LAT, LAT[:1]):
-        w, core = geometry.disc_weights(alt, R_P, R_STAR,
-                                        geometry.band_widths(lat))
+    gl = np.array([0.6, 0.97, 0.97, 0.6])
+    for lat, band in ((LAT, None), (LAT[:1], None), (LAT, gl)):
         want_w, want_core = fast_transit.limb_weights_levels(
-            alt, R_P, R_STAR, lat)
+            alt, R_P, R_STAR, lat, band)
+        w, core = fast_transit.limb_weights_levels(jnp.asarray(alt), R_P,
+                                                   R_STAR, lat, band)
         np.testing.assert_array_equal(np.asarray(w), want_w)
         assert float(core) == float(want_core)
-    gl = np.array([0.6, 0.97, 0.97, 0.6])
+        w, core = jax.jit(lambda a, r, lat=lat, band=band: (
+            fast_transit.limb_weights_levels(a, r, R_STAR, lat, band)))(
+                jnp.asarray(alt), R_P)
+        np.testing.assert_allclose(np.asarray(w), want_w, rtol=1e-12)
+        np.testing.assert_allclose(float(core), want_core, rtol=1e-12)
     np.testing.assert_array_equal(geometry.band_widths(LAT, gl), gl)
 
 

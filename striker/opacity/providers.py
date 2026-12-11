@@ -9,33 +9,18 @@ retrieval.Transmission3D: a callable (temperature, pressure_pa, start, n,
 abundances=, arrs=) -> ln kappa [1/m], and pad(lo, total).
 
 Units: T in K, P in Pa. The tables are interpolated in log10 of the pressure
-in bar (the PCA tables' own unit), converted once per call.
-See docs/retrievals.rst.
+in Pa. See docs/retrievals.rst.
 """
 import numpy as np
 import jax.numpy as jnp
 from jax import lax
 
+from striker.opacity.lookup import blend_bilinear, bracket_weight
 from striker.utils import constants
 
 __all__ = ['PCAOpacity', 'GridOpacity']
 
-LN10 = float(np.log(10.0))
-# log10 of the pressure unit the PCA tables interpolate in (bar), in Pa.
-_LOG10_PA_PER_BAR = float(np.log10(constants.PA_PER_BAR))
 _K_B = float(constants.K_B)
-
-
-def _bracket(grid, x):
-    """Lower node index on grid and the linear weight of x (x inside the
-    grid: callers clip it)."""
-    i = jnp.clip(
-        jnp.searchsorted(grid, x, side='right') - 1, 0, grid.shape[0] - 2)
-    return i, (x - grid[i]) / (grid[i + 1] - grid[i])
-
-
-def _log10_bar(pressure_pa):
-    return jnp.log10(pressure_pa) - _LOG10_PA_PER_BAR
 
 
 def _ln_number_density(pressure_pa, temperature):
@@ -62,8 +47,8 @@ class PCAOpacity:
       vec: (S, nT, c) component vectors on logT.
       logT: (nT,) log10 temperature nodes [K].
       layer_pressure_pa: (nlay,) layer pressures [Pa], ascending.
-      log10_layer_bar: (nlay,) log10 of the layer pressures in bar, the
-        axis the tables are interpolated on.
+      log10_layer_pa: (nlay,) log10 of the layer pressures [Pa], the axis
+        the tables are interpolated on.
       abundances: Default ln mixing ratios, (S [+ E],).
       nw: Number of wavelengths.
       dtype: Precision of the tables and the result.
@@ -110,8 +95,7 @@ class PCAOpacity:
         self.vec = jnp.asarray(op['vec'], dtype)
         self.logT = jnp.asarray(op['logT'], dtype)
         self.layer_pressure_pa = layer_pressure_pa
-        self.log10_layer_bar = jnp.asarray(
-            np.log10(layer_pressure_pa) - _LOG10_PA_PER_BAR, dtype)
+        self.log10_layer_pa = jnp.asarray(np.log10(layer_pressure_pa), dtype)
         self.abundances = jnp.asarray(abundances, dtype)
         self.tonly = None if tonly is None else np.asarray(tonly, dtype)
         self.nw = self.coef.shape[-1]
@@ -174,10 +158,10 @@ class PCAOpacity:
         abund = self.abundances if abundances is None else abundances
         lt = jnp.clip(jnp.log10(temperature), self.logT[0],
                       self.logT[-1]).astype(self.dtype)
-        lp = jnp.clip(_log10_bar(pressure_pa), self.log10_layer_bar[0],
-                      self.log10_layer_bar[-1]).astype(self.dtype)
-        it, wt = _bracket(self.logT, lt)
-        ip, wp = _bracket(self.log10_layer_bar, lp)
+        lp = jnp.clip(jnp.log10(pressure_pa), self.log10_layer_pa[0],
+                      self.log10_layer_pa[-1]).astype(self.dtype)
+        it, wt = bracket_weight(self.logT, lt)
+        ip, wp = bracket_weight(self.log10_layer_pa, lp)
         if abund.ndim == 1:
             abund = abund.reshape(abund.shape + (1,) * temperature.ndim)
         abund = jnp.broadcast_to(abund, (abund.shape[0],) +
@@ -189,7 +173,7 @@ class PCAOpacity:
             cs, vs, row = xs
             seg = lax.dynamic_slice_in_dim(cs, start, n, axis=2)
             v = (vs[it] * (1 - wt)[..., None] +
-                 vs[it + 1] * wt[..., None]) * LN10  # shape + (c,)
+                 vs[it + 1] * wt[..., None]) * constants.LN10  # shape + (c,)
             lo, hi = seg[:, ip], seg[:, ip + 1]  # (c,) + shape + (n,)
             w1 = wp[..., None]
             lg = sum(v[..., c, None] * (lo[c] + (hi[c] - lo[c]) * w1)
@@ -205,7 +189,7 @@ class PCAOpacity:
                 seg = lax.dynamic_slice_in_dim(tab, start, n, axis=1)
                 lg = (seg[it] * (1 - wt)[..., None] +
                       seg[it + 1] * wt[..., None])
-                return acc + jnp.exp(LN10 * lg + row[..., None]), None
+                return acc + jnp.exp(constants.LN10 * lg + row[..., None]), None
 
             acc, _ = lax.scan(add_t, acc, (arrs['tonly'], abund[n_species:]))
         lnn = _ln_number_density(pressure_pa, temperature).astype(self.dtype)
@@ -258,8 +242,7 @@ class GridOpacity:
         self.base = base
         self.dtype = base.dtype
         self.lT = jnp.asarray(np.log10(nodes[0]), base.dtype)
-        self.lP = jnp.asarray(np.log10(nodes[1]) - _LOG10_PA_PER_BAR,
-                              base.dtype)
+        self.lP = jnp.asarray(np.log10(nodes[1]), base.dtype)
         shape = (nodes[0].size, nodes[1].size)
         self.temperature_grid = jnp.broadcast_to(
             jnp.asarray(nodes[0], base.dtype)[:, None], shape)
@@ -299,21 +282,18 @@ class GridOpacity:
                         n,
                         abundances=abundances,
                         arrs=arrs)  # (nT, nP, n) ln kappa
-        m, wt = _bracket(
+        m, wt = bracket_weight(
             self.lT,
             jnp.clip(jnp.log10(temperature), self.lT[0],
                      self.lT[-1]).astype(self.lT.dtype))
-        q, wp = _bracket(
+        q, wp = bracket_weight(
             self.lP,
-            jnp.clip(_log10_bar(pressure_pa), self.lP[0],
+            jnp.clip(jnp.log10(pressure_pa), self.lP[0],
                      self.lP[-1]).astype(self.lP.dtype))
         # The node densities are inside tab: interpolate ln(kappa / n), then
         # add the cell's own.
         tab = tab - _ln_number_density(self.pressure_grid_pa,
                                        self.temperature_grid)[..., None]
-        wt, wp = wt[..., None], wp[..., None]
-        c0 = tab[m, q] * (1 - wp) + tab[m, q + 1] * wp
-        c1 = tab[m + 1, q] * (1 - wp) + tab[m + 1, q + 1] * wp
-        return (c0 * (1 - wt) + c1 * wt +
+        return (blend_bilinear(tab, m, wt, q, wp) +
                 _ln_number_density(pressure_pa,
                                    temperature).astype(tab.dtype)[..., None])
