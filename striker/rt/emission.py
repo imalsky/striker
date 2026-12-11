@@ -1352,7 +1352,7 @@ def setup(atmosphere,
         tab = _device_table(opacity, dtype, table_key)
     _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
     ray = grid.ray
-    T_cells = ray(T)
+    T_cells = ray(T) if early is None else early.sample(ray, T)
     v_los = None
     if doppler:
         # The ray's own angles at each level (the C code's theta_lat_solid /
@@ -1442,8 +1442,9 @@ def setup(atmosphere,
         if orbital_distance is not None else 1e30,
         wl=np.asarray(opacity.lambdas, float),
         tab=tab,
-        T=jnp.asarray(T_cells, dtype),
-        T_solve=jnp.asarray(T_cells, solve_dtype),
+        T=(jnp.asarray if early is None else early.on_device)(T_cells, dtype),
+        T_solve=(jnp.asarray if early is None else early.on_device)(
+            T_cells, solve_dtype),
         P=grid.P_cells,
         dl=grid.dl,
         v_los=v_los,
@@ -1982,6 +1983,9 @@ class _Early:
         self._limb_arguments = None
         self._limb = None  # (atmosphere, arguments, Future)
         self._columns = None  # (column_cuda.Pending, its T_solve)
+        # (ray sampler, temperature, its samples, {dtype: samples on the
+        # device}) of the last start, for setup (sample(), on_device()).
+        self._sampled = None
 
     def start(self, atmosphere):
         """Starts the limb and the columns of atmosphere, a copy of the
@@ -2011,13 +2015,32 @@ class _Early:
         last = self._last
         cells = last['ray'](temperature)
         t_solve = jnp.asarray(cells, last['t_solve_dtype'])
+        t_lookup = jnp.asarray(cells, last['dtype'])
+        self._sampled = (last['ray'], temperature, cells, {
+            np.dtype(last['t_solve_dtype']): t_solve,
+            np.dtype(last['dtype']): t_lookup
+        })
         try:
-            pending = _start_columns(jnp.asarray(cells, last['dtype']),
-                                     t_solve, last['P'], last['dl'],
-                                     last['tab'], last['disc'])
+            pending = _start_columns(t_lookup, t_solve, last['P'],
+                                     last['dl'], last['tab'], last['disc'])
         except column_cuda.Unsupported:
             return  # _solve launches again, falls back and counts it
         self._columns = (pending, t_solve)
+
+    def sample(self, ray, temperature):
+        """ray(temperature): start()'s samples if it sampled that."""
+        s = self._sampled
+        if s is not None and s[0] is ray and s[1] is temperature:
+            return s[2]
+        return ray(temperature)
+
+    def on_device(self, cells, dtype):
+        """jnp.asarray(cells, dtype): start()'s copy if cells are its
+        samples."""
+        s = self._sampled
+        if s is not None and s[2] is cells and np.dtype(dtype) in s[3]:
+            return s[3][np.dtype(dtype)]
+        return jnp.asarray(cells, dtype)
 
     def r_emit(self, atmosphere, *arguments, **keywords):
         """_r_emit(atmosphere, *arguments, **keywords): the started one if
@@ -2050,7 +2073,8 @@ class _Early:
         if started is None:
             return None
         if (not same or dl is not st.dl or
-                not bool(jnp.array_equal(started[1], st.T_solve))):
+            (started[1] is not st.T_solve and
+             not bool(jnp.array_equal(started[1], st.T_solve)))):
             started[0].result()  # the kernels read its inputs till done
             return None
         return started[0]
@@ -2059,7 +2083,7 @@ class _Early:
         """Waits for and drops work started but not taken (a call that
         failed after start())."""
         limb, columns = self._limb, self._columns
-        self._limb = self._columns = None
+        self._limb = self._columns = self._sampled = None
         if limb is not None:
             concurrent.futures.wait([limb[2]])
         if columns is not None:
