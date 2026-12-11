@@ -83,8 +83,10 @@ the same inputs it gives bitwise the same results, except for one constant
     from striker.rt import live_transit as T3  # after
 
 ``fine_lon``, ``PCAOpacity``, ``GridOpacity``, ``Transit3DLive`` and
-``columns_on_levels`` keep their names, arguments and outputs. ``opac.arrs``,
-``opac.Tg``, ``opac.Pg``, ``tr.cols`` and ``tr.npair`` are unchanged.
+``columns_on_levels`` keep their names, signatures and outputs. ``opac.arrs``,
+``opac.Tg``, ``opac.Pg``, ``tr.cols`` and ``tr.npair`` are unchanged. The
+results stay the same under ``jax.jit`` and ``lax.map`` over ``jax.vmap``,
+in float32 and float64.
 
 The differences are:
 
@@ -95,8 +97,10 @@ The differences are:
   ``PCAOpacity`` frees its host tables when padded, so pad it only once; a
   second ``pad`` raises an error instead of failing later.
 - An unknown ``doppler`` mode raises ``ValueError``, not ``AssertionError``.
-- ``TableOpacity`` is striker's. It clamps outside the table, and below the
-  lowest pressure kappa falls in proportion to P. The tran3d version
-  extrapolated linearly.
-- ``fine_lon`` is striker's. It forms ``-180 + (i + 0.5) * (360 / n)``, which
-  can differ from tran3d's ``(i + 0.5) * 360 / n`` in the last bit.
+- ``TableOpacity`` and ``Transit3D`` are striker's
+  (:mod:`striker.rt.fast_transit`), re-exported here. ``TableOpacity`` clamps
+  outside the table, and below the lowest pressure kappa falls in proportion
+  to P. The tran3d version extrapolated linearly. ``Transit3D`` matches
+  ``Transit3DLive`` without Doppler when built with ``shell='linear'``,
+  ``kappa_blend='linear'`` and ``latitude_drift=False``; the test suite checks
+  this to 1e-10.

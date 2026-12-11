@@ -19,13 +19,14 @@ import jax.numpy as jnp
 from jax import lax
 
 from striker.opacity.providers import GridOpacity, PCAOpacity
-from striker.rt.fast_transit import (fine_lon, limb_centers, lon_bracket,
-                                     los_velocity)
+from striker.rt.fast_transit import (TableOpacity, Transit3D, fine_lon,
+                                     limb_centers, lon_bracket, los_velocity)
 from striker.utils import constants
 
 __all__ = [
     'Transit3DLive', 'columns_on_levels', 'level_weights_levels',
-    'limb_weights_levels_j', 'fine_lon', 'PCAOpacity', 'GridOpacity'
+    'limb_weights_levels_j', 'fine_lon', 'PCAOpacity', 'GridOpacity',
+    'TableOpacity', 'Transit3D'
 ]
 
 C_M_S = float(constants.C)
