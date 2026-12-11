@@ -15,8 +15,7 @@ import numpy as np
 from striker.rt.fast_transit import (
     _latitude_band_widths,  # pylint: disable=protected-access
     level_geometry,
-    limb_centers,
-    lon_bracket)
+    limb_centers)
 
 __all__ = [
     'Pairs', 'band_widths', 'pair_superset', 'tent_weight', 'path_weights',
@@ -60,34 +59,23 @@ def band_widths(lat, lat_weights=None):
     return _latitude_band_widths(lat)
 
 
-def _reached_pairs(alt, lat, lon, phase):
-    """(2, nlon, n): the (column, level) pairs some ray of each limb (east,
-    west) reaches at this phase, with r_planet 1 and alt in its units."""
-    wlev, phi = level_geometry(alt, 1.0, lat)
-    wlev = np.asarray(wlev)
-    used = []
-    for center in limb_centers(phase):
-        hit = np.zeros((lon.size, wlev.shape[1]), bool)
-        for sgn in (1.0, -1.0):
-            m, mn, w = (np.asarray(x) for x in lon_bracket(
-                jnp.asarray(lon), (center + sgn * phi) % 360.0))
-            # (nlat, j, i): the two bracketing columns and their weights.
-            for col, wt in ((m, 1.0 - w), (mn, w)):
-                on = (wlev[None] * wt) != 0
-                np.logical_or.at(hit, (col[on], np.nonzero(on)[2]), True)
-        used.append(hit)
-    return np.stack(used)
+def pair_superset(lat, lon, dlon, n_levels, zmax_ratio, phases_deg):
+    """Finds every pair some ray can reach, for any atmosphere up to zmax_ratio.
 
-
-def pair_superset(lat, lon, n_levels, zmax_ratio, phases_deg):
-    """Finds every pair some ray reaches for any atmosphere up to zmax_ratio.
-
-    The reach grows with z_top / r_planet, so the largest atmosphere sets
-    the superset. Pairs are listed east limb first.
+    A ray crosses a level at a longitude offset phi from its limb centre,
+    and the offset grows with the level's height above the ray's tangent
+    point. Levels can be spaced in any way, so every level but the bottom
+    one can be crossed at any offset from 0 up to phi_max, the offset at
+    which a ray tangent at altitude 0 crosses altitude zmax_ratio r_planet
+    at the highest latitude. The bottom level is crossed only at offset 0.
+    A column is reached where its interpolation tent (tent_weight, half
+    width dlon) overlaps those offsets on either side of a limb centre.
+    Pairs are listed east limb first.
 
     Args:
       lat: (nlat,) latitudes [deg].
-      lon: (nlon,) longitude columns [deg].
+      lon: (nlon,) longitude columns [deg], uniform and periodic.
+      dlon: Longitude spacing [deg].
       n_levels: Number of levels.
       zmax_ratio: Largest z_top / r_planet.
       phases_deg: (nphase,) phase nodes [deg].
@@ -95,10 +83,14 @@ def pair_superset(lat, lon, n_levels, zmax_ratio, phases_deg):
     Returns:
       A Pairs.
     """
-    alt_max = np.linspace(zmax_ratio, 0.0, n_levels)
+    _, phi = level_geometry(np.array([zmax_ratio, 0.0]), 1.0, lat)
+    phi_max = float(np.max(np.asarray(phi)[:, 1, 0]))
     used = np.zeros((2, lon.size, n_levels), bool)
     for phase in phases_deg:
-        used |= _reached_pairs(alt_max, lat, lon, phase)
+        for limb, center in enumerate(limb_centers(phase)):
+            d = np.abs((lon - center + 180.0) % 360.0 - 180.0)
+            used[limb, :, :-1] |= (d <= phi_max + dlon)[:, None]
+            used[limb, :, -1] |= d <= dlon
     east, west = np.nonzero(used[0]), np.nonzero(used[1])
     nh = max(east[0].size, west[0].size)
 

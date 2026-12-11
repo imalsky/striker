@@ -166,6 +166,83 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
   clouds' extinction [1/m], single-scattering albedo and asymmetry per cell,
   each (nlat, nlon, nlev, n).
 
+Emission3D
+----------
+
+:class:`~striker.retrieval.emission.Emission3D` is the emission model, with
+the same call as ``Transmission3D``. It takes an ``AtmosphereState`` and
+returns an :class:`~striker.retrieval.results.EmissionResult`:
+``fp_fs_ppm = disc_ppm + limb_ppm``, each ``(nphase, nw)`` in ppm. The
+phases are in deg, 0 at mid-transit and 180 at secondary eclipse.
+
+.. code-block:: python
+
+    from striker.retrieval.emission import Emission3D
+
+    model = Emission3D(lat, lon, 30, r_star, t_star, phases_deg,
+                       wavelength_um, opacity, zmax_ratio=0.6,
+                       dtype=np.float32)
+    result = jax.jit(model.model)(state)       # one sample
+    batch = jax.vmap(model.model)(states)      # many samples
+
+It adds no new physics. Both parts run the forward code's own functions on
+geometry computed in the call:
+
+- **Disc.** Each visible column is solved as in
+  ``spectra.emission(slant_sampling=False)``. The cells are centred on the
+  levels (``rt.emission.cell_widths``). The line-of-sight path lengths come
+  from ``rt.geometry.emission_path_length``, so limb darkening is right. The
+  intensity is ``rt.emission.thermal_intensity``
+  (``two_stream.thermal_pure_absorption``). The columns are summed with the
+  projected-area weights (``rt.flux``) and spread over ``pi r_planet^2``.
+  The visible columns and their weights are fixed when the model is built.
+- **Limb.** The rays with ``r_planet < b < r_top`` are integrated along each
+  chord, near side first, by the forward kernel
+  (``fast_transit.limb_sweep``). The crossing layout is
+  ``fast_transit.crossing_rows`` with this call's level geometry. The gas is
+  blended in ln kappa between a crossing's cells, with latitude drift, as
+  ``Transit3D.limb_emission`` does by default. The limb is float32, whatever
+  ``dtype`` is.
+
+Every (column, level) cell is a pair, so one opacity lookup on all cells
+serves the disc and the limb. ``chunk`` is the number of wavelengths per
+batch. By default it is the most that fits a quarter of
+``WORKING_MEMORY_GB``, by an estimate that was measured to be an upper bound.
+``lat_weights`` sets the limb rays' areas. The disc keeps the latitude cells
+of the forward code.
+
+Agreement with the forward code
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The test suite compares with ``spectra.emission(slant_sampling=False)`` on
+the same atmosphere and table. The numbers are the largest relative
+differences over three phases and four wavelengths.
+
+- float64: the disc agrees to 2e-16. The limb agrees to 5e-9. The forward
+  limb kernel is float32, and its crossing weights come from a different XLA
+  program here, which moves a few of them by one float32 rounding.
+- float32: the disc agrees to 2e-7 (the lookup is ``exp(ln kappa)`` here and
+  ``10**log10 kappa`` there).
+- An isothermal atmosphere gives ``fp_fs_ppm * B(t_star) / B(T)`` equal to
+  the transit depth of ``Transit3D`` on the same crossings, to 1e-5.
+- A thin gray atmosphere with B linear in tau gives a disc flux of
+  ``pi (B0 + 2 B1 / 3)``. The error falls from 2e-4 at 8 levels to 8e-6 at
+  64.
+
+Not in Emission3D yet
+^^^^^^^^^^^^^^^^^^^^^
+
+The forward emission has these. Emission3D does not.
+
+- Doppler shifts. ``doppler`` accepts only ``'off'``.
+- Slant sampling of the disc columns, reflected light, scattering clouds and
+  the emitting-radius options.
+- Opaque decks and the RM clouds. ``cloud_top_pa`` is a gray absorber:
+  kappa = 1 / m in the cells at or below the top, as in ``Transmission3D``.
+  It is not a continuous deck.
+- The disc's latitude weights follow the grid's cells, not ``lat_weights``.
+- Gradients are not tested.
+
 Moving from tran3d.py
 ---------------------
 
@@ -222,6 +299,11 @@ Other differences:
 - ``on_altitude_levels`` uses striker's gravitational constant, 6.67430e-11
   (CODATA 2018), not 6.674e-11. Altitudes change by about 5e-5 relative, and
   so does the absorbing area.
+- The pair superset holds every pair any atmosphere up to ``zmax_ratio``
+  can reach, with any level spacing. The earlier superset took the pairs of
+  one atmosphere, evenly spaced up to ``zmax_ratio``. A lower or unevenly
+  spaced atmosphere then lost pairs, and its depths were off by up to
+  3e-3 relative, with no warning. The new superset has 4-6 % more pairs.
 - ``level_area`` is the mean over the real wavelengths only. The earlier code
   also averaged the padded wavelengths of the last batch whenever the number
   of wavelengths was not a multiple of ``chunk``. ``sector_area`` was not

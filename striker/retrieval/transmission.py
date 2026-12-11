@@ -141,8 +141,9 @@ class Transmission3D:
         self.doppler, self.rotation_period_days = doppler, rotation_period_days
         self.wind, self.rotation, self.vmax = wind, rotation, float(vmax)
         self.dtype, self.precision = dtype, precision
-        self.pairs = geometry.pair_superset(self.lat, self.lon, self.nlev,
-                                            zmax_ratio, self.phases_deg)
+        self.pairs = geometry.pair_superset(self.lat, self.lon, self.dlon,
+                                            self.nlev, zmax_ratio,
+                                            self.phases_deg)
         self.cols = np.unique(self.pairs.column)
         self.band_width = geometry.band_widths(self.lat, self.lat_weights)
         self.pad = (int(np.ceil(np.log1p(vmax / C_M_S) / self.dlnlam)) +

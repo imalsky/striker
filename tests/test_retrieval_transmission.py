@@ -30,11 +30,12 @@ def _table(nw=96, seed=0):
     return table, t_nodes, logp_pa
 
 
-def _state(nlev, z_top=4.0e6):
+def _state(nlev, z_top=4.0e6, lon=LON, alt=None):
     """A day-night planet on nlev levels, as an AtmosphereState (SI)."""
-    alt = z_top * np.linspace(1.0, 0.0, nlev)
-    lonr, latr = np.radians(LON), np.radians(LAT)
-    shape = (LAT.size, LON.size, nlev)
+    if alt is None:
+        alt = z_top * np.linspace(1.0, 0.0, nlev)
+    lonr, latr = np.radians(lon), np.radians(LAT)
+    shape = (LAT.size, lon.size, nlev)
     t = (1300.0 + 500.0 * np.cos(lonr)[None, :, None] *
          np.cos(latr)[:, None, None]) * np.ones(shape)
     p = 10.0 * PA_PER_BAR * np.exp(-alt / 5.0e5)[None, None, :] * np.ones(
@@ -54,22 +55,37 @@ def _model(table_args, nlev, phases, doppler, chunk, **kw):
                           doppler=doppler, dtype=np.float64, **kw)
 
 
-def test_model_equals_the_fixed_geometry_model_without_doppler():
+# (longitude step [deg], levels, zmax_ratio / the state's z_top / r_planet,
+# geometric level spacing): an atmosphere far below zmax_ratio on few,
+# unevenly spaced levels crosses levels at offsets the largest atmosphere
+# does not, and the pair superset must still hold them.
+@pytest.mark.parametrize('lon_step, nlev, zmax_factor, spacing', [
+    (10.0, 24, 1.2, False),
+    (3.0, 6, 20.0, False),
+    (3.0, 12, 20.0, True),
+])
+def test_model_equals_the_fixed_geometry_model_without_doppler(
+        lon_step, nlev, zmax_factor, spacing):
     """Checks the dense path-weight product against Transit3D's crossing
     sums (shell='linear', linear blend in longitude, no latitude drift): the
     same quadrature, so the same depths to rounding, at three phases. The
     depth includes the opaque core (depth_ppm)."""
     table, t_nodes, logp = _table()
     wl = 0.5 * np.exp(np.arange(table.shape[-1]) * 3e-5)
-    state = _state(24)
+    lon = fast_transit.fine_lon(lon_step)
+    z_top = 4.0e6
+    alt = z_top * np.linspace(1.0, 0.0, nlev)
+    if spacing:
+        alt = z_top * (np.geomspace(1.0, 50.0, nlev)[::-1] - 1.0) / 49.0
+    state = _state(nlev, lon=lon, alt=alt)
     phases = np.array([-12.0, 0.0, 9.0])
     opac = fast_transit.TableOpacity(table, t_nodes, logp, dtype=np.float64)
-    live = Transmission3D(LAT, LON, 24, R_STAR, phases, wl, opac,
-                          1.2 * float(state.altitude[0]) / R_P, chunk=32,
+    live = Transmission3D(LAT, lon, nlev, R_STAR, phases, wl, opac,
+                          zmax_factor * z_top / R_P, chunk=32,
                           doppler='off', dtype=np.float64)
     got = np.asarray(depth_ppm(live.model(state)))
     for k, ph in enumerate(phases):
-        fixed = fast_transit.Transit3D(LAT, LON, np.asarray(state.altitude),
+        fixed = fast_transit.Transit3D(LAT, lon, np.asarray(state.altitude),
                                        R_P, R_STAR, [ph], wl, opac,
                                        dtype=np.float64, shell='linear',
                                        kappa_blend='linear',
