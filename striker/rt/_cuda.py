@@ -2,7 +2,9 @@
 
 NVRTC compiles a file of striker/rt/kernels at first use; the driver loads it
 into the device's primary context (the one JAX uses) and launches its kernels
-on the legacy default stream, on JAX's device arrays or on Buffers.
+on JAX's device arrays or on Buffers. Kernels and copies run on a stream of
+their own that does not wait for JAX's work (nor JAX's for it), so JAX
+inputs must be ready before a launch and kept alive until it finishes.
 """
 import ctypes
 import functools
@@ -19,6 +21,7 @@ _NVRTC_OPTIONS = (b'-std=c++17', b'--fmad=true')
 _ATTR_MAX_DYNAMIC_SHARED = 8  # CUfunction_attribute
 _ATTR_CC_MAJOR, _ATTR_CC_MINOR = 75, 76  # CUdevice_attribute
 _ATTR_MAX_SHARED_OPTIN = 97  # CUdevice_attribute
+_STREAM_NON_BLOCKING = 1  # CU_STREAM_NON_BLOCKING
 
 
 def nvrtc_available():
@@ -45,9 +48,12 @@ def driver():
     cu.cuFuncSetAttribute.argtypes = [vp, i32, i32]
     cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(u64), ctypes.c_size_t]
     cu.cuMemFree_v2.argtypes = [u64]
-    cu.cuMemcpyHtoD_v2.argtypes = [u64, vp, ctypes.c_size_t]
-    cu.cuMemcpyDtoH_v2.argtypes = [vp, u64, ctypes.c_size_t]
-    cu.cuMemsetD32_v2.argtypes = [u64, ui, ctypes.c_size_t]
+    cu.cuMemcpyHtoDAsync_v2.argtypes = [u64, vp, ctypes.c_size_t, vp]
+    cu.cuMemcpyDtoHAsync_v2.argtypes = [vp, u64, ctypes.c_size_t, vp]
+    cu.cuMemsetD32Async.argtypes = [u64, ui, ctypes.c_size_t, vp]
+    cu.cuStreamCreate.argtypes = [ctypes.POINTER(vp), ui]
+    cu.cuStreamSynchronize.argtypes = [vp]
+    cu.cuCtxGetDevice.argtypes = [ctypes.POINTER(i32)]
     cu.cuDeviceGet.argtypes = [ctypes.POINTER(i32), i32]
     cu.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(i32), i32, i32]
     cu.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(vp), i32]
@@ -82,6 +88,28 @@ def bind(ordinal):
     dev, ctx = _primary_context(ordinal)
     check(driver().cuCtxSetCurrent(ctx), 'setting the context')
     return dev
+
+
+@functools.cache
+def _stream_of(dev):
+    """The device's stream for these kernels (created once, in its bound
+    primary context)."""
+    s = ctypes.c_void_p()
+    check(driver().cuStreamCreate(ctypes.byref(s), _STREAM_NON_BLOCKING),
+          'creating a stream')
+    return s
+
+
+def stream():
+    """The stream of the device whose context is current."""
+    dev = ctypes.c_int()
+    check(driver().cuCtxGetDevice(ctypes.byref(dev)), 'current device')
+    return _stream_of(dev.value)
+
+
+def synchronize():
+    """Waits for the current device's kernels and copies."""
+    check(driver().cuStreamSynchronize(stream()), 'waiting for the stream')
 
 
 @functools.cache
@@ -165,7 +193,7 @@ class Module:
             *[ctypes.addressof(a) for a in args])
         check(
             driver().cuLaunchKernel(self.fn[name], grid[0], grid[1], 1, block,
-                                    1, 1, smem, None, argv, None),
+                                    1, 1, smem, stream(), argv, None),
             f'launching {name}')
 
 
@@ -195,18 +223,30 @@ class Buffer:
         return buf
 
     def write(self, array):
-        """Copies a host array into the buffer's start."""
+        """Copies a host array into the buffer's start, after the kernels
+        launched before (from pageable memory: array may change once this
+        returns)."""
         array = np.ascontiguousarray(array)
         check(
-            driver().cuMemcpyHtoD_v2(self.ptr, array.ctypes.data,
-                                     array.nbytes), 'copy to the device')
+            driver().cuMemcpyHtoDAsync_v2(self.ptr, array.ctypes.data,
+                                          array.nbytes, stream()),
+            'copy to the device')
 
     def read(self, out):
-        """Copies the buffer's start into the host array out (waits for the
-        kernels before it on the legacy default stream)."""
-        check(driver().cuMemcpyDtoH_v2(out.ctypes.data, self.ptr, out.nbytes),
-              'copy from the device')
+        """Copies the buffer's start into the host array out, once the
+        kernels launched before have finished."""
+        check(
+            driver().cuMemcpyDtoHAsync_v2(out.ctypes.data, self.ptr,
+                                          out.nbytes, stream()),
+            'copy from the device')
+        synchronize()
         return out
+
+    def zero(self, n_words):
+        """Sets the buffer's first n_words 32-bit words to 0, after the
+        kernels launched before."""
+        check(driver().cuMemsetD32Async(self.ptr, 0, n_words, stream()),
+              'zeroing')
 
     def free(self):
         if self.ptr:

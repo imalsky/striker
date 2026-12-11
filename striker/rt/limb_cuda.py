@@ -6,6 +6,7 @@ driver launches them in JAX's context, on JAX's device arrays.
 """
 import contextlib
 import ctypes
+import threading
 
 import jax
 import jax.numpy as jnp
@@ -142,6 +143,7 @@ class LimbKernel:
         _cuda.bind(device.local_hardware_id)
         self._bufs = []
         self._nw = None
+        self._lock = threading.Lock()
         try:
             keep, buf = self._keep, _cuda.Buffer
             self.layout = _Layout(*(_cuda.ptr(keep(buf.of(a))) for a in (
@@ -226,71 +228,71 @@ class LimbKernel:
         # (Floored: the bound must also hold where B is subnormal or 0, as
         # rounded in the kernels.)
         b_max = np.maximum(b_max, np.finfo(np.float32).tiny)
-        _cuda.bind(self.device.local_hardware_id)
-        n_x = self.n_x
-        i32 = ctypes.c_int
-        _cuda.check(
-            _cuda.driver().cuMemsetD32_v2(self.used.ptr, 0, self.n_nodes),
-            'memset')
-        launch, ptr = self._mod.launch, _cuda.ptr
-        launch('limb_stencils', (-(-n_x // _STENCIL_THREADS), 1),
-               _STENCIL_THREADS, 0, [
-                   self.layout,
-                   _Cells(*(ptr(c) for c in cells)), self.stencils,
-                   ptr(self.used),
-                   i32(n_x),
-                   i32(self.n_rays),
-                   i32(n_p)
-               ])
-        launch('limb_compact', (1, 1), 1, 0, [
-            ptr(self.used),
-            ptr(self.remap),
-            ptr(self.list),
-            ptr(self.n_used),
-            i32(self.n_nodes)
-        ])
-        launch('limb_pack', (-(-n_x // _STENCIL_THREADS), 1), _STENCIL_THREADS,
-               0, [
-                   self.stencils,
-                   ptr(self.remap),
-                   ptr(self.heads),
-                   ptr(self.slots),
-                   i32(n_x),
-                   i32(self.n_rays)
-               ])
-        n_used = int(self.n_used.read(np.zeros(1, np.int32))[0])
-        smem = max(n_used * (_WAVE + 1) * 4,
-                   _THREADS // _WARP * _WAVE * 8)
-        if smem > self._mod.smem_max:
-            raise Unsupported(
-                f'the limb uses {n_used} table rows: {smem} bytes of shared '
-                f'memory, over the {self._mod.smem_max} a block has')
-        self._sums_buffers(nw)
-        self.b_max.write(b_max.astype(np.float32))
-        launch('limb_partial', (-(-nw // _WAVE), self.blocks), _THREADS, smem,
-               [
-                   ptr(tab),
-                   ptr(self.list),
-                   ptr(self.heads),
-                   ptr(self.slots),
-                   ptr(self.steps),
-                   ptr(self.area),
-                   ptr(pref),
-                   ptr(x0),
-                   ptr(self.b_max),
-                   ptr(self.partial),
-                   i32(n_used),
-                   i32(self.n_rays),
-                   i32(nw),
-                   i32(nw_pad)
-               ])
-        launch('limb_reduce', (-(-nw // _REDUCE_THREADS), 1), _REDUCE_THREADS,
-               0, [ptr(self.partial),
-                   ptr(self.total),
-                   i32(self.blocks),
-                   i32(nw)])
-        # Synchronous: waits for the kernels on the legacy default stream.
-        return self.total.read(np.empty(nw, np.float64))
+        # (One call at a time: the buffers are the kernel's own.)
+        with self._lock:
+            _cuda.bind(self.device.local_hardware_id)
+            n_x = self.n_x
+            i32 = ctypes.c_int
+            self.used.zero(self.n_nodes)
+            launch, ptr = self._mod.launch, _cuda.ptr
+            launch('limb_stencils', (-(-n_x // _STENCIL_THREADS), 1),
+                   _STENCIL_THREADS, 0, [
+                       self.layout,
+                       _Cells(*(ptr(c) for c in cells)), self.stencils,
+                       ptr(self.used),
+                       i32(n_x),
+                       i32(self.n_rays),
+                       i32(n_p)
+                   ])
+            launch('limb_compact', (1, 1), 1, 0, [
+                ptr(self.used),
+                ptr(self.remap),
+                ptr(self.list),
+                ptr(self.n_used),
+                i32(self.n_nodes)
+            ])
+            launch('limb_pack', (-(-n_x // _STENCIL_THREADS), 1),
+                   _STENCIL_THREADS, 0, [
+                       self.stencils,
+                       ptr(self.remap),
+                       ptr(self.heads),
+                       ptr(self.slots),
+                       i32(n_x),
+                       i32(self.n_rays)
+                   ])
+            n_used = int(self.n_used.read(np.zeros(1, np.int32))[0])
+            smem = max(n_used * (_WAVE + 1) * 4,
+                       _THREADS // _WARP * _WAVE * 8)
+            if smem > self._mod.smem_max:
+                raise Unsupported(
+                    f'the limb uses {n_used} table rows: {smem} bytes of '
+                    f'shared memory, over the {self._mod.smem_max} a block '
+                    'has')
+            self._sums_buffers(nw)
+            self.b_max.write(b_max.astype(np.float32))
+            launch('limb_partial', (-(-nw // _WAVE), self.blocks), _THREADS,
+                   smem, [
+                       ptr(tab),
+                       ptr(self.list),
+                       ptr(self.heads),
+                       ptr(self.slots),
+                       ptr(self.steps),
+                       ptr(self.area),
+                       ptr(pref),
+                       ptr(x0),
+                       ptr(self.b_max),
+                       ptr(self.partial),
+                       i32(n_used),
+                       i32(self.n_rays),
+                       i32(nw),
+                       i32(nw_pad)
+                   ])
+            launch('limb_reduce', (-(-nw // _REDUCE_THREADS), 1),
+                   _REDUCE_THREADS, 0, [ptr(self.partial),
+                       ptr(self.total),
+                       i32(self.blocks),
+                       i32(nw)])
+            return self.total.read(np.empty(nw, np.float64))
 
 
 def release(kernels):

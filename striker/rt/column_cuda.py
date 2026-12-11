@@ -6,8 +6,11 @@ kernels sum the columns over the disc. The method of column_kernel (the
 Pallas kernel it replaces where NVRTC is available), with series for the
 thin-layer terms that would cancel in float32.
 """
+import collections
 import ctypes
 import functools
+import threading
+import weakref
 
 import jax
 import jax.numpy as jnp
@@ -71,45 +74,54 @@ def _inputs(bracket, dl, temperature_solve, wavelength, weight, real, *, n_p,
 
 
 class _Workspace:
-    """The partial and total sums' buffers of one shape, and the Pending
-    whose sums they hold."""
+    """The partial and total sums' buffers of one launch."""
 
     def __init__(self, n_blocks, nw):
         self.partial = _cuda.Buffer(n_blocks * nw * 8)
         self.total = _cuda.Buffer(nw * 8)
-        self.owner = None
 
 
-@functools.cache
-def _workspace(ordinal, n_blocks, nw):
-    """A _Workspace per device and shape, kept for the process (a launch
-    then allocates nothing)."""
-    del ordinal  # a key only
-    return _Workspace(n_blocks, nw)
+# Idle workspaces by (device ordinal, blocks, wavelengths), kept for the
+# process so that a launch allocates nothing; a Pending holds one until its
+# result is read or it is dropped. Reuse is safe once a workspace is back:
+# every launch on a device runs on one stream, in order.
+_IDLE = collections.defaultdict(list)
+_IDLE_LOCK = threading.Lock()
+
+
+def _take_workspace(key):
+    with _IDLE_LOCK:
+        if _IDLE[key]:
+            return _IDLE[key].pop()
+    return _Workspace(*key[1:])
+
+
+def _return_workspace(key, workspace):
+    with _IDLE_LOCK:
+        _IDLE[key].append(workspace)
 
 
 class Pending:
-    """Launched column kernels; result() waits for them."""
+    """Launched column kernels; result() waits for them, once."""
 
-    def __init__(self, workspace, nw, solid, keep):
+    def __init__(self, key, workspace, nw, solid, keep):
         self._ws, self._nw, self._solid = workspace, nw, solid
         self._keep = keep  # inputs the kernels read until they finish
-        workspace.owner = self
+        self._release = weakref.finalize(self, _return_workspace, key,
+                                         workspace)
 
     def result(self):
         """(nw,) float64 thermal flux of the visible disc, W m^-2 Hz^-1
         (emission._visible_flux of the intensities).
 
         Raises:
-            RuntimeError: if a later start() on the same shape reused the
-                buffers before this result was taken.
+            RuntimeError: if the result was already taken.
         """
-        if self._ws.owner is not self:
-            raise RuntimeError('a later column_cuda.start reused these sums\' '
-                               'buffers: take each result before the next '
-                               'start')
+        if not self._release.alive:
+            raise RuntimeError('this column_cuda result was already taken')
         out = self._ws.total.read(np.empty(self._nw, np.float64))
         self._keep = None
+        self._release()
         return out * np.pi / self._solid
 
 
@@ -136,10 +148,14 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
     Raises:
         Unsupported: if the table rows the columns use do not fit in a
             block's shared memory.
+        ValueError: if weight does not have one entry per column.
     """
     n_t, n_p, nw = tab[3].shape
     ntau = temperature_solve.shape[-1]
     ncol = int(np.prod(temperature_solve.shape[:-1]))
+    if np.size(weight) != ncol:
+        raise ValueError(f'weight has {np.size(weight)} columns; the '
+                         f'temperatures have {ncol}')
     device = next(iter(tab[3].devices()))
     mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
     arrays = _inputs(bracket, dl, temperature_solve, tab[2], weight, real,
@@ -153,7 +169,8 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
                           'a block has')
     _cuda.bind(device.local_hardware_id)
     n_blocks = -(-ncol // _THREADS)
-    ws = _workspace(device.local_hardware_id, n_blocks, nw)
+    key = (device.local_hardware_id, n_blocks, nw)
+    ws = _take_workspace(key)
     jax.block_until_ready((arrays, tab[3]))
     i32, ptr = ctypes.c_int, _cuda.ptr
     mod.launch('column_partial', (-(-nw // _WAVE), n_blocks), _THREADS, smem, [
@@ -175,4 +192,4 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
                [ptr(ws.partial),
                 ptr(ws.total),
                 i32(n_blocks), i32(nw)])
-    return Pending(ws, nw, float(solid), (arrays, tab[3]))
+    return Pending(key, ws, nw, float(solid), (arrays, tab[3]))
