@@ -276,15 +276,18 @@ def lat_bracket(lat, target):
 
     Returns:
       (i, i_next, f): the two rows bracketing target, and the linear weight
-      of the second.
+      of the second. NumPy arrays for a host target, JAX arrays for a JAX
+      one (the same arithmetic; lat is always a host grid).
     """
+    xp = jnp if isinstance(target, jax.Array) else np
     lat = np.asarray(lat, float)
-    target = np.asarray(target, float)
+    target = xp.asarray(target, float)
     if lat.size == 1:
-        zero = np.zeros(target.shape, np.int64)
-        return zero, zero, np.zeros(target.shape)
-    i = np.clip(np.searchsorted(lat, target, side='right') - 1, 0, lat.size - 2)
-    f = np.clip((target - lat[i]) / (lat[i + 1] - lat[i]), 0.0, 1.0)
+        zero = xp.zeros(target.shape, np.int64)
+        return zero, zero, xp.zeros(target.shape)
+    lat = xp.asarray(lat)
+    i = xp.clip(xp.searchsorted(lat, target, side='right') - 1, 0, lat.size - 2)
+    f = xp.clip((target - lat[i]) / (lat[i + 1] - lat[i]), 0.0, 1.0)
     return i, i + 1, f
 
 
@@ -420,6 +423,168 @@ def kappa_blend_of(kappa_blend):
         raise ValueError(f"kappa_blend must be one of {KAPPA_BLENDS}, not "
                          f'{kappa_blend!r}')
     return blend
+
+
+def limb_fold(nt):
+    """The folded-ray layout of a limb's crossings.
+
+    Rays r and nt - 1 - r share a row of nt + 1 crossings (ray j crosses
+    only levels k <= j): the first r + 1 are ray r's, the rest ray
+    nt - 1 - r's (with nt odd the middle ray pairs with itself; its second
+    copy is a duplicate).
+
+    Args:
+      nt: Number of levels.
+
+    Returns:
+      (r, first, j_of, k_of, dup): r (nf,) the rows' first ray; first (nf,
+      nt + 1) bool, True at ray r's crossings; j_of, k_of (nf, nt + 1) each
+      crossing's ray and level; dup (nf, nt + 1) bool, the middle ray's
+      second copy.
+    """
+    nf = -(-nt // 2)
+    r = np.arange(nf)
+    p = np.arange(nt + 1)
+    first = p[None, :] <= r[:, None]
+    j_of = np.where(first, r[:, None], nt - 1 - r[:, None])
+    k_of = np.where(first, p[None, :], p[None, :] - r[:, None] - 1)
+    dup = (~first) & (nt - 1 - r[:, None] == r[:, None])
+    return r, first, j_of, k_of, dup
+
+
+def crossing_rows(w, phi, sources, lon, centers, lookup, nt, n_pair):
+    """One phase's ray crossings, laid out for depth() and limb_emission.
+
+    Row (latitude, limb, folded ray pair, side, crossing) blends `width`
+    cells: (2 columns) x (len(sources) latitude rows), each with weight
+    w[j, k] x (its bilinear weight) (0 where a crossing doesn't exist; index
+    0 then). The rows follow limb_fold. NumPy arrays for host w and phi;
+    traced JAX arrays (the same arithmetic) for JAX ones, for geometry
+    computed in every call.
+
+    Args:
+      w: (nt, nt) path weights (level_geometry or ray_geometry).
+      phi: (nlat, nt, nt) crossing longitude offsets [deg].
+      sources: List of (rows, weight): each crossing's source latitude rows
+        (nlat, nt, nt) and their weights (a number or (nlat, nt, nt)).
+      lon: (nlon,) longitude grid [deg] (host).
+      centers: The two limb centres [deg] (limb_centers), east first.
+      lookup: (nlon * nt,) pair index of each (column, level) cell.
+      nt: Number of levels.
+      n_pair: Number of pairs (the stride of a source row in the opacities).
+
+    Returns:
+      (idx, wts): (n_rows, width) flat (source row, pair) indices into the
+      (nlat * n_pair) opacities (int32), and their weights (float64).
+    """
+    xp = jnp if isinstance(phi, jax.Array) or isinstance(w, jax.Array) else np
+    nl = phi.shape[0]
+    _, _, j_of, k_of, dup = limb_fold(nt)
+    lookup = xp.asarray(lookup)
+    kk = xp.arange(nt)[None, None, :]
+    idx, wts = [], []
+    for center in centers:
+        for sgn in (1.0, -1.0):
+            m, mn, f = lon_bracket(lon, (center + sgn * phi) % 360.0)
+            i_c, w_c = [], []
+            for col, fw in ((m, 1.0 - f), (mn, f)):
+                a = lookup[col * nt + kk]
+                for src, sw in sources:
+                    # (Latitude weight first: as the dense reference.)
+                    v = w[None] * sw * fw
+                    i_c.append(
+                        xp.where(v != 0, src * n_pair + a,
+                                 0).astype(xp.int32))
+                    w_c.append(v)
+            idx.append(xp.stack(i_c, axis=-1))
+            wts.append(xp.stack(w_c, axis=-1))
+    width = idx[0].shape[-1]
+    # (limb, side, l, j, k, width) -> (l, limb, side, j, k, width).
+    idx = xp.stack(idx).reshape((2, 2, nl, nt, nt, width))
+    wts = xp.stack(wts).reshape((2, 2, nl, nt, nt, width))
+    idx = xp.transpose(idx, (2, 0, 1, 3, 4, 5))
+    wts = xp.transpose(wts, (2, 0, 1, 3, 4, 5))
+    # Fold to (l, limb, side, nf, nt + 1, width), then put the side after
+    # the ray pair.
+    idx = idx[:, :, :, j_of, k_of].transpose(0, 1, 3, 2, 4, 5)
+    wts = wts[:, :, :, j_of, k_of]
+    wts = xp.where(dup[:, :, None], 0.0, wts).transpose(0, 1, 3, 2, 4, 5)
+    return idx.reshape(-1, width), wts.reshape(-1, width)
+
+
+def fold_ray_areas(area, nt):
+    """Each folded row's two rays' areas.
+
+    Args:
+      area: (nlat, nt) each ray's disc weight (limb_weights_levels), NumPy
+        or JAX.
+      nt: Number of levels.
+
+    Returns:
+      (nlat, nf, 2): [ray r, ray nt - 1 - r] of each row; the second is 0
+      for the middle ray of an odd nt, which pairs with itself.
+    """
+    xp = jnp if isinstance(area, jax.Array) else np
+    r, _, _, _, _ = limb_fold(nt)
+    mate = nt - 1 - r
+    second = xp.where((mate == r)[None, :], 0.0, area[:, mate])
+    return xp.stack([area[:, r], second], -1)
+
+
+def limb_planck_factors(wl, dtype=np.float32):
+    """Planck's frequency factors for the limb kernel.
+
+    B_nu(T) = pref / expm1(x0 / T), the factors formed in float64 (nu^3
+    overflows float32), then cast.
+
+    Args:
+      wl: (nw,) wavelengths [um].
+      dtype: Precision of the result.
+
+    Returns:
+      (pref, x0): (nw,) 2 h nu^3 / c^2 [W m^-2 Hz^-1 sr^-1] and h nu / k
+      [K], device arrays.
+    """
+    nu = C_M_S / (np.asarray(wl, float) * 1e-6)
+    pref = jnp.asarray(
+        (2.0 * constants.H * nu**3 / constants.C**2).astype(dtype))
+    x0 = jnp.asarray((constants.H * nu / constants.K_B).astype(dtype))
+    return pref, x0
+
+
+def limb_batches(n, n_rows, width, linear, doppler, max_memory_gb):
+    """Splits a wavelength chunk into the limb kernel's sub-batches.
+
+    Args:
+      n: Wavelengths per chunk.
+      n_rows, width: The crossing layout's shape (crossing_layout_shape).
+      linear: Whether clouds add a linearly blended opacity.
+      doppler: Whether the opacities are Doppler-shifted.
+      max_memory_gb: Budget [GB]; the kernel's working arrays may use a
+        quarter of it.
+
+    Returns:
+      (nb, sub): the number of sub-batches and their size (nb x sub >= n,
+      as few padded wavelengths as possible).
+    """
+    budget = max_memory_gb * 1e9 / 4
+    per_wl = limb_bytes_per_wavelength(n_rows, width, linear, doppler)
+    sub = int(min(n, budget // per_wl))
+    if sub < 1:
+        log_lib.warn_once(
+            _logger,
+            'limb emission: one wavelength already needs %.2f GB of '
+            'working memory, above a quarter of max_memory_gb (%.2f GB); '
+            'running one wavelength at a time, over budget',
+            per_wl / 1e9,
+            budget / 1e9,
+            key=('limb over budget',
+                 log_lib.magnitude(per_wl / max(budget, 1.0), 2.0)),
+            tag='budget')
+        sub = 1
+    # As few padded wavelengths as possible for this many batches.
+    nb = -(-n // sub)
+    return nb, -(-n // nb)
 
 
 def crossing_layout_shape(nlat, ntau, latitude_drift=True):
@@ -2100,15 +2265,8 @@ class Transit3D:
         return [(s0, 1.0 - g), (s1, g)]
 
     def _crossing_rows(self, q):
-        """One phase's ray crossings, laid out for depth() and limb_emission.
-
-        Row (latitude, limb, folded ray pair, side, crossing) blends `width`
-        cells: (2 columns) x (2 latitude rows, or 1 without latitude_drift),
-        each with weight w[j, k] x (its bilinear weight) (0 where a crossing
-        doesn't exist; index 0 then). Rays r and nt - 1 - r share a row of
-        nt + 1 crossings (ray j crosses only levels k <= j): the first r + 1
-        are ray r's, the rest ray nt - 1 - r's (with nt odd the middle ray
-        pairs with itself; its second copy has weight 0).
+        """One phase's ray crossings (crossing_rows), laid out for depth()
+        and limb_emission.
 
         Args:
           q: Phase index.
@@ -2118,35 +2276,12 @@ class Transit3D:
           the (nlat * npair) opacities (int32), and their weights (float64).
         """
         w, phi, _ = self._geometry
-        nl, nt, A = self.nlat, self.ntau, self.npair
+        nt = self.ntau
         lookup = np.full(self.nlon * nt, -1, np.int64)
-        lookup[self.pm * nt + self.pk] = np.arange(A)
-        sources = self._crossing_sources()
-        width = 2 * len(sources)
-        kk = np.arange(nt)[None, None, :]
-        # (l, limb, side, j, k, width).
-        idx = np.zeros((nl, 2, 2, nt, nt, width), np.int32)
-        wts = np.zeros((nl, 2, 2, nt, nt, width))
-        for limb, center in enumerate(limb_centers(float(self.phases[q]))):
-            for side, sgn in enumerate((1.0, -1.0)):
-                m, mn, f = lon_bracket(self.lon, (center + sgn * phi) % 360.0)
-                for c, (col, fw) in enumerate(((m, 1.0 - f), (mn, f))):
-                    a = lookup[col * nt + kk]
-                    for si, (src, sw) in enumerate(sources):
-                        # (Latitude weight first: as the dense reference.)
-                        v = w[None] * sw * fw
-                        p = c * len(sources) + si
-                        idx[:, limb, side, :, :, p] = np.where(
-                            v != 0, src * A + a, 0)
-                        wts[:, limb, side, :, :, p] = v
-        _, _, j_of, k_of, dup = self._limb_fold()
-        # Fold to (l, limb, side, nf, nt + 1, width), then put the side
-        # after the ray pair.
-        idx = idx[:, :, :, j_of, k_of].transpose(0, 1, 3, 2, 4, 5)
-        wts = wts[:, :, :, j_of, k_of]
-        wts[..., dup, :] = 0.0
-        wts = wts.transpose(0, 1, 3, 2, 4, 5)
-        return idx.reshape(-1, width), wts.reshape(-1, width)
+        lookup[self.pm * nt + self.pk] = np.arange(self.npair)
+        return crossing_rows(w, phi, self._crossing_sources(), self.lon,
+                             limb_centers(float(self.phases[q])), lookup, nt,
+                             self.npair)
 
     def _crossing_lon(self, q):
         """One phase's crossing longitudes [deg] (n_rows,), in
@@ -2163,17 +2298,8 @@ class Transit3D:
         return xl.reshape(-1)
 
     def _limb_fold(self):
-        """The folded-ray layout: (r, first, j_of, k_of, dup) (see
-        _limb_rows)."""
-        nt = self.ntau
-        nf = -(-nt // 2)
-        r = np.arange(nf)
-        p = np.arange(nt + 1)
-        first = p[None, :] <= r[:, None]
-        j_of = np.where(first, r[:, None], nt - 1 - r[:, None])
-        k_of = np.where(first, p[None, :], p[None, :] - r[:, None] - 1)
-        dup = (~first) & (nt - 1 - r[:, None] == r[:, None])
-        return r, first, j_of, k_of, dup
+        """The folded-ray layout: limb_fold(ntau)."""
+        return limb_fold(self.ntau)
 
     def _limb_geometry(self):
         """The limb rays' areas and fold masks (built once, cached).
@@ -2184,13 +2310,11 @@ class Transit3D:
         """
         if self._limb_geo is not None:
             return self._limb_geo
-        r, first, _, _, _ = self._limb_fold()
-        nt = self.ntau
+        _, first, _, _, _ = self._limb_fold()
         area, _ = limb_weights_levels(self.alt, self.r_planet, self.r_star,
                                       self.lat)
         # Each row's two rays' areas: (nl, nf, 2) [ray r, ray nt - 1 - r].
-        area2 = np.stack([area[:, r], area[:, nt - 1 - r]], -1)
-        area2[:, (nt - 1 - r) == r, 1] = 0.0
+        area2 = fold_ray_areas(area, self.ntau)
         self._limb_geo = dict(first=first,
                               area2=area2,
                               area=area,
@@ -2261,7 +2385,7 @@ class Transit3D:
         in float64 first), ~1e-6 relative.
 
         The crossings are the model's own (the layout depth() uses). Every
-        wavelength chunk and phase runs in one compiled program (_limb_sweep:
+        wavelength chunk and phase runs in one compiled program (limb_sweep:
         the module-level kernel _limb_kernel over the chunks, on the device),
         so only the sums come back.
 
@@ -2296,27 +2420,10 @@ class Transit3D:
         xing = arrs['xing']
         nq = len(xing['idx'])
         n_rows, width = xing['idx'][0].shape
-        budget = (self.max_memory_gb
-                  if max_memory_gb is None else max_memory_gb) * 1e9 / 4
         n = self.chunk
-        per_wl = limb_bytes_per_wavelength(n_rows, width, clouds is not None,
-                                           bool(self.doppler))
-        sub = int(min(n, budget // per_wl))
-        if sub < 1:
-            log_lib.warn_once(
-                _logger,
-                'limb emission: one wavelength already needs %.2f GB of '
-                'working memory, above a quarter of max_memory_gb (%.2f GB); '
-                'running one wavelength at a time, over budget',
-                per_wl / 1e9,
-                budget / 1e9,
-                key=('limb over budget',
-                     log_lib.magnitude(per_wl / max(budget, 1.0), 2.0)),
-                tag='budget')
-            sub = 1
-        # As few padded wavelengths as possible for this many batches.
-        nb = -(-n // sub)
-        sub = -(-n // nb)
+        nb, sub = limb_batches(
+            n, n_rows, width, clouds is not None, bool(self.doppler),
+            self.max_memory_gb if max_memory_gb is None else max_memory_gb)
         cp = None if clouds is None else self.cloud_pairs(clouds)
         if self.doppler:
             pre = self.prepare(T, P, u, v, arrs)
@@ -2334,13 +2441,7 @@ class Transit3D:
         first = jnp.asarray(geo['first'])
         area2 = [jnp.asarray(a) for a in self._limb_areas(P, deck)]
         deck_geo = None if deck_rel is None else jnp.asarray(geo['deck'])
-        nu = C_M_S / (np.asarray(self.wl, float) * 1e-6)
-        # Planck: B = pref / expm1(x0 / T), the factors in float64 (nu^3
-        # overflows float32), then float32.
-        pref_all = jnp.asarray(
-            (2.0 * constants.H * nu**3 / constants.C**2).astype(np.float32))
-        x0_all = jnp.asarray(
-            (constants.H * nu / constants.K_B).astype(np.float32))
+        pref_all, x0_all = limb_planck_factors(self.wl)
         # With Doppler, each crossing cell's shift (pixels, float32), per
         # phase: its wind projected at the crossing's longitude.
         shifts = [
@@ -2734,7 +2835,7 @@ def _limb_kappa(arrs, pre, cp, start, m):
                                      klin.astype(jnp.float32))
 
 
-def _limb_sweep(kappa, starts, shared, nw, kern):
+def limb_sweep(kappa, starts, shared, nw, kern):
     """Every chunk's limb sums: _limb_kernel over the chunks, on the device.
 
     Traced inside _limb_sweep_table or _limb_sweep_model.
@@ -2789,18 +2890,18 @@ def _limb_sweep(kappa, starts, shared, nw, kern):
 
 
 def _limb_sweep_table(tab, prep, cp, starts, shared, *, nw, kern):
-    """_limb_sweep with a TableOpacity's arrays (_limb_kappa_table); refers
+    """limb_sweep with a TableOpacity's arrays (_limb_kappa_table); refers
     to no model (jitted per model, see limb_emission)."""
     n, pad = dict(kern)['n'], dict(kern)['pad']
-    return _limb_sweep(
+    return limb_sweep(
         lambda start: _limb_kappa_table(tab, prep, cp, start, n=n, pad=pad),
         starts, shared, nw, kern)
 
 
 def _limb_sweep_model(arrs, pre, cp, starts, shared, *, nw, kern, m):
-    """_limb_sweep for any other opacity provider (_limb_kappa); m is a weak
+    """limb_sweep for any other opacity provider (_limb_kappa); m is a weak
     proxy to the model (jitted per model, see limb_emission)."""
-    return _limb_sweep(lambda start: _limb_kappa(arrs, pre, cp, start, m),
+    return limb_sweep(lambda start: _limb_kappa(arrs, pre, cp, start, m),
                        starts, shared, nw, kern)
 
 

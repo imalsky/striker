@@ -106,7 +106,7 @@ class Pending:
 
     def result(self):
         """(nw,) float64 thermal flux of the visible disc, W m^-2 Hz^-1
-        (emission._visible_flux of the intensities).
+        (emission.visible_flux of the intensities).
 
         Raises:
             RuntimeError: if the result was already taken.
@@ -137,7 +137,7 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
             sum.
 
     Returns:
-        Pending: its result() is emission._visible_flux of the column
+        Pending: its result() is emission.visible_flux of the column
         intensities.
 
     Raises:

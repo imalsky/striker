@@ -1053,7 +1053,7 @@ class _RaySampler:
                                                         self))
 
 
-def _cell_widths(z):
+def cell_widths(z):
     """Each level's layer thickness for the emission columns [m].
 
     Layer j is centred on level j and reaches halfway to its neighbours, the
@@ -1063,15 +1063,18 @@ def _cell_widths(z):
     top and are first order on non-uniform grids.)
 
     Args:
-        z: (ntau,) level altitudes [m], descending, z[-1] = 0.
+        z: (ntau,) level altitudes [m], descending, z[-1] = 0 (NumPy, or
+            JAX for levels that change from call to call).
 
     Returns:
-        (ntau,) thicknesses, summing to z[0].
+        (ntau,) thicknesses, summing to z[0]: NumPy for a host z, JAX for a
+        JAX one (the same arithmetic).
     """
-    z = np.asarray(z, float)
+    xp = jnp if isinstance(z, jax.Array) else np
+    z = xp.asarray(z, float)
     if z.size == 1:
-        return np.zeros(1)
-    edges = np.concatenate([z[:1], 0.5 * (z[1:] + z[:-1]), z[-1:]])
+        return xp.zeros(1)
+    edges = xp.concatenate([z[:1], 0.5 * (z[1:] + z[:-1]), z[-1:]])
     return edges[:-1] - edges[1:]
 
 
@@ -1335,7 +1338,7 @@ def setup(atmosphere,
     v = np.asarray(getattr(atmosphere, 'vel_ns', np.zeros_like(P)), float)
     if np.any(P <= 0):
         raise ValueError('atmosphere has P <= 0 cells')
-    radius = r_planet + _cell_widths(z).sum()
+    radius = r_planet + cell_widths(z).sum()
     incident_frac = _incident_frac_grid(incident_frac, lat.size, lon.size)
     _check_spectrum_inputs(r_star, t_star, r_planet, radius, phase,
                            orbital_distance, incident_frac)
@@ -1495,12 +1498,12 @@ def _grid_geometry(z, lat, lon, P, r_planet, phase, slant_sampling, dtype):
             return hit[2]
         inputs = tuple(np.array(x, copy=True) for x in inputs)
     z, lat, lon, P = inputs
-    ds = _cell_widths(z)
+    ds = cell_widths(z)
     # (nlat, nlon, ntau)
     dl = geometry.emission_path_length(ds, r_planet, lat[:, None], lon[None, :],
                                        phase)
     weight, solid = flux.projected_area_weights(lat, lon, phase)
-    vis, nvis = _padded_visible(weight)
+    vis, nvis = padded_visible(weight)
     # Each visible column's cells, where its ray crosses each level.
     ray = _RaySampler(lat, lon, vis, r_planet + z, r_planet, phase,
                       slant_sampling)
@@ -1537,7 +1540,7 @@ def visible_size(nlon):
     return min(nlon, -(-nlon // 2) + 1)
 
 
-def _padded_visible(weight):
+def padded_visible(weight):
     """The visible columns, padded to visible_size by repeating the last.
 
     Args:
@@ -1872,6 +1875,23 @@ def _block_intensity(start, n, br, temperature_solve, dl, tab, batch_size):
     dtau = (_block_kappa(start, n, br, opacity_log10_table) * dl).astype(
         temperature_solve.dtype)
     wls = jax.lax.dynamic_slice_in_dim(opacity_lambdas, start, n)
+    return thermal_intensity(dtau, wls, temperature_solve, batch_size)
+
+
+def thermal_intensity(dtau, wls, temperature_solve, batch_size):
+    """Thermal intensity of columns without scattering, per wavelength.
+
+    Args:
+        dtau: (n, ...cells..., ntau) layer optical depths in the solve's
+            precision (top first), at the n wavelengths.
+        wls: (n,) the wavelengths [m].
+        temperature_solve: (...cells..., ntau) layer temperatures [K], in
+            the solve's precision.
+        batch_size: Wavelengths solved together (jax.lax.map's batch_size).
+
+    Returns:
+        Thermal intensity [W m^-2 Hz^-1 sr^-1], (n, ...cells...).
+    """
 
     def per_wavelength(x):
         return two_stream.thermal_pure_absorption(x[0], temperature_solve,
@@ -1885,7 +1905,7 @@ def _block_fluxes(starts, temperature, temperature_solve, pressure, dl, tab,
                   disc, n, batch_size=1):
     """Disc-summed thermal flux of every block, in one compiled program.
 
-    As _block_kernel for each start, then _visible_flux, on the device: only
+    As _block_kernel for each start, then visible_flux, on the device: only
     the fluxes come back. The (T, P) brackets are found once for all
     blocks.
 
@@ -1899,7 +1919,7 @@ def _block_fluxes(starts, temperature, temperature_solve, pressure, dl, tab,
     br = _pair_lookup(temperature, pressure, tab[0], tab[1])
 
     def one(start):
-        return _visible_flux(
+        return visible_flux(
             _block_intensity(start, n, br, temperature_solve, dl, tab,
                              batch_size), *disc)
 
@@ -1911,7 +1931,7 @@ def _kernel_fluxes(temperature, temperature_solve, pressure, dl, tab, disc):
     """_block_fluxes over every wavelength with the GPU kernel
     (column_kernel): (nw,) thermal flux."""
     br = _pair_lookup(temperature, pressure, tab[0], tab[1])
-    return _visible_flux(
+    return visible_flux(
         column_kernel.intensities(br, dl, temperature_solve, tab), *disc)
 
 
@@ -2078,7 +2098,7 @@ class _Early:
 
 
 def _visible_disc(st):
-    """The disc-sum arguments of _visible_flux for a Setup's columns: each
+    """The disc-sum arguments of visible_flux for a Setup's columns: each
     visible column's (nlat, ncol) weights, whether it is a real column (not
     padding), and the sum of the weights."""
     real = np.arange(len(st.vis)) < st.nvis
@@ -2087,7 +2107,7 @@ def _visible_disc(st):
 
 
 @jax.jit
-def _visible_flux(intensity, weight, real, solid):
+def visible_flux(intensity, weight, real, solid):
     """flux.disc_flux of the visible columns' intensities.
 
     Every disc sum of a flux on the XLA paths goes through here (emission's
@@ -2204,7 +2224,7 @@ def _disc_sums(st, intensity, by):
     """
     # (A shared phase curve pads every phase to its widest phase's ncol.)
     total = np.asarray(
-        _visible_flux(intensity[..., :len(st.vis)], *_visible_disc(st)))
+        visible_flux(intensity[..., :len(st.vis)], *_visible_disc(st)))
     if by is None:
         return total, None
     full = np.zeros(intensity.shape[:-1] + (st.nlon,), intensity.dtype)
@@ -2369,7 +2389,7 @@ def _fp_fs_ppm(thermal, reflected, st, wl, include_limb=True):
     The disc-averaged flux is spread over pi st.r_emit^2 (at wl, a subset
     of st.wl).
     """
-    f_star = _star_flux(wl, st.t_star)
+    f_star = star_flux(wl, st.t_star)
     r_emit = np.interp(wl, st.wl, st.r_emit)
     if st.limb is None:
         return 1e6 * (thermal + reflected) / f_star * (r_emit / st.r_star)**2
@@ -2384,12 +2404,12 @@ def _fp_fs_ppm(thermal, reflected, st, wl, include_limb=True):
                   (r_emit / st.r_star)**2) / f_star
 
 
-# The last star's flux (_star_flux), with copies of its wavelengths and
+# The last star's flux (star_flux), with copies of its wavelengths and
 # temperature: ~10 ms of device work per call otherwise.
 _STAR_CACHE = {}
 
 
-def _star_flux(wl, t_star):
+def star_flux(wl, t_star):
     """pi B_nu(t_star) at wavelengths wl [m] (cached for the last ones).
 
     Returns:
