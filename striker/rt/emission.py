@@ -24,8 +24,9 @@ Which kernel runs (choose_kernel):
       When: no clouds, no Doppler, every wavelength of the table.
       How: each cell's opacity interpolated in (T, P) once per block of 64
       wavelengths (rows of the table read together);
-      thermal_pure_absorption. On a GPU in float32, one kernel over every
-      wavelength instead (column_kernel), with the same results.
+      thermal_pure_absorption. On a GPU in float32, CUDA kernels over every
+      wavelength instead (column_cuda; column_kernel without NVRTC), which
+      differ from the XLA path at float32 rounding (~3e-7 relative).
   'point'
       When: anything else: clouds, Doppler, full_solve, or a subset of the
       wavelengths.
@@ -49,6 +50,7 @@ float64: the scattering solve in float32 lost several % on some columns.
 """
 import collections
 import concurrent.futures
+import contextvars
 import copy
 import dataclasses
 import functools
@@ -170,6 +172,8 @@ class Setup:
         limb_rays: With return_columns and limb sums: ((2, nlat, ntau, nw)
             every limb ray's intensity [W m^-2 Hz^-1 sr^-1], (nlat, ntau)
             their areas [m^2]); else None.
+        ray: The _RaySampler that sampled T, P and the clouds.
+        early: An EmissionModel's _Early, or None.
     """
     r_planet: float
     rotation_period_days: float
@@ -200,6 +204,8 @@ class Setup:
     dtype: type
     opts: Options
     limb_rays: tuple = None
+    ray: object = None
+    early: object = None
 
 
 # How Fp/Fs scales the disc-averaged flux (emission's emitting_radius).
@@ -1253,7 +1259,8 @@ def setup(atmosphere,
           emitting_radius='limb',
           slant_sampling=True,
           return_columns=False,
-          verbose=True):
+          verbose=True,
+          early=None):
     """Prepares the Setup for emission().
 
     The arguments are emission()'s; see there. tab: the device copy of the
@@ -1261,7 +1268,8 @@ def setup(atmosphere,
     (its .tab), to share it instead of making another copy. table_key:
     with tab, _table_fingerprint(opacity), so the table is not compared
     again (EmissionModel's snapshot). return_columns:
-    also compute every limb ray's intensity (Setup.limb_rays).
+    also compute every limb ray's intensity (Setup.limb_rays). early: an
+    EmissionModel's _Early.
 
     Returns:
         A Setup.
@@ -1394,7 +1402,7 @@ def setup(atmosphere,
             'orbital_distance is set but the atmosphere has no clouds: the '
             'reflected light is exactly 0 (the gas does not scatter; '
             'Rayleigh scattering is counted as absorption)')
-    r_emit, limb, limb_rays = _r_emit(
+    r_emit, limb, limb_rays = (_r_emit if early is None else early.r_emit)(
         atmosphere,
         opacity,
         r_star,
@@ -1442,6 +1450,8 @@ def setup(atmosphere,
         clouds=ray.clouds(cloud_arrays),
         dtype=dtype,
         limb_rays=limb_rays,
+        ray=ray,
+        early=early,
         opts=Options(batch_size=int(wavelength_batch),
                      ln_uniform=bool(ln_uniform),
                      full_solve=bool(full_solve),
@@ -1922,10 +1932,117 @@ def _kernel_fluxes(temperature, temperature_solve, pressure, dl, tab, disc):
 _FALLBACKS = collections.Counter()
 
 
-def _start_columns(st, dl):
-    """column_cuda.start of a Setup's columns with path lengths dl."""
-    return column_cuda.start(_jit_pair_lookup(st.T, st.P, st.tab[0], st.tab[1]),
-                             dl, st.T_solve, st.tab, *_visible_disc(st))
+def _start_columns(temperature, temperature_solve, pressure, dl, tab, disc):
+    """column_cuda.start of _kernel_fluxes' arguments."""
+    return column_cuda.start(
+        _jit_pair_lookup(temperature, pressure, tab[0], tab[1]), dl,
+        temperature_solve, tab, *disc)
+
+
+def _same_arguments(a, b):
+    """Whether two _r_emit arguments are the same: the same objects, equal
+    strings or numbers, or lists, tuples and dicts of those."""
+    if isinstance(a, dict):
+        return (type(b) is dict and a.keys() == b.keys() and
+                all(_same_arguments(a[k], b[k]) for k in a))
+    if isinstance(a, (list, tuple)):
+        return (type(a) is type(b) and len(a) == len(b) and
+                all(map(_same_arguments, a, b)))
+    if a is b:
+        return True
+    plain = (str, bool, int, float, types.NoneType)
+    return isinstance(a, plain) and type(a) is type(b) and a == b
+
+
+class _Early:
+    """An EmissionModel call's GPU work, started before its setup.
+
+    The GPU then runs while the host validates and prepares the rest. Both
+    parts reuse what the last call's setup used:
+
+    - the limb: _r_emit with the last call's arguments, on a thread (it
+      mostly waits for the GPU). setup takes the result only if it would
+      call _r_emit with the same atmosphere and arguments (_same_arguments).
+    - the columns: the new T sampled with the last call's ray sampler,
+      launched with its T-independent arrays. _solve takes the launch only
+      if its Setup has those same arrays (the same objects: the grid cache
+      returns them) and bitwise the same sampled T.
+
+    A temperature that is not finite and positive starts nothing: setup
+    then refuses it.
+    """
+
+    def __init__(self):
+        self._setup = None  # the last call's Setup
+        # Its _r_emit arguments after the atmosphere: (positional, keyword).
+        self._limb_arguments = None
+        self._limb = None  # (atmosphere, arguments, Future)
+        self._columns = None  # (column_cuda.Pending, its T_solve)
+
+    def start(self, atmosphere):
+        """Starts the limb and the columns of atmosphere, a copy of the
+        last call's with a new temperature (nlat, nlon, nz) [K]."""
+        self._limb = self._columns = None
+        temperature = atmosphere.temperature
+        if not np.all(np.isfinite(temperature) & (temperature > 0)):
+            return
+        if self._limb_arguments is not None:
+            arguments, keywords = self._limb_arguments
+            future = concurrent.futures.Future()
+            # (The caller's log settings are context variables.)
+            context = contextvars.copy_context()
+
+            def run():
+                try:
+                    future.set_result(
+                        context.run(_r_emit, atmosphere, *arguments,
+                                    **keywords))
+                except BaseException as err:  # pylint: disable=broad-except
+                    future.set_exception(err)
+
+            threading.Thread(target=run, daemon=True).start()
+            self._limb = (atmosphere, self._limb_arguments, future)
+        st = self._setup
+        if st is None:
+            return
+        cells = st.ray(temperature)
+        t_solve = jnp.asarray(cells, st.T_solve.dtype)
+        try:
+            pending = _start_columns(jnp.asarray(cells, st.dtype), t_solve,
+                                     st.P, st.dl, st.tab, _visible_disc(st))
+        except column_cuda.Unsupported:
+            return  # _solve launches again, falls back and counts it
+        self._columns = (pending, t_solve)
+
+    def r_emit(self, atmosphere, *arguments, **keywords):
+        """_r_emit(atmosphere, *arguments, **keywords): the started one if
+        it is that."""
+        started, self._limb = self._limb, None
+        self._limb_arguments = (arguments, keywords)
+        if started is not None:
+            same = (started[0] is atmosphere and _same_arguments(
+                started[1], self._limb_arguments))
+            if same:
+                return started[2].result()
+            # Not used, but let it finish before the limb runs again.
+            concurrent.futures.wait([started[2]])
+        return _r_emit(atmosphere, *arguments, **keywords)
+
+    def columns(self, st, dl):
+        """The started columns if they are st's with path lengths dl, else
+        None; keeps st for the next start."""
+        started, last = self._columns, self._setup
+        self._columns, self._setup = None, st
+        if started is None or last is None or dl is not st.dl:
+            return None
+        pending, t_solve = started
+        same = (st.P is last.P and st.dl is last.dl and st.tab is last.tab and
+                st.weight is last.weight and st.vis is last.vis and
+                st.nvis == last.nvis and st.solid == last.solid and
+                st.dtype == last.dtype and st.ray is last.ray)
+        if not same or not bool(jnp.array_equal(t_solve, st.T_solve)):
+            return None
+        return pending
 
 
 def _visible_disc(st):
@@ -1941,8 +2058,9 @@ def _visible_disc(st):
 def _visible_flux(intensity, weight, real, solid):
     """flux.disc_flux of the visible columns' intensities.
 
-    Every disc sum of a flux goes through here (emission's blocks, the
-    shared phase curve's, _disc_sums), so they agree to the bit.
+    Every disc sum of a flux on the XLA paths goes through here (emission's
+    blocks, the shared phase curve's, _disc_sums), so they agree to the
+    bit; column_cuda sums in its own fixed order.
 
     Args:
         intensity: (n, nlat, ncol) intensities of the visible columns.
@@ -2111,8 +2229,12 @@ def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
         s0s = np.minimum(starts, nw - n)
         thermal = None
         if by is None and column_cuda.supported(st.T_solve, st.tab[3]):
+            pending = None if st.early is None else st.early.columns(st, dl)
             try:
-                thermal = _start_columns(st, dl).result()
+                if pending is None:
+                    pending = _start_columns(st.T, st.T_solve, st.P, dl,
+                                             st.tab, _visible_disc(st))
+                thermal = pending.result()
             except column_cuda.Unsupported as err:
                 _FALLBACKS['column_cuda'] += 1
                 n_calls = _FALLBACKS['column_cuda']
@@ -2451,10 +2573,16 @@ def emission(atmosphere,
              return_columns=return_columns))
 
 
-def _emission(atmosphere, opacity, r_star, t_star, kw, tab=None,
-              table_key=None):
+def _emission(atmosphere,
+              opacity,
+              r_star,
+              t_star,
+              kw,
+              tab=None,
+              table_key=None,
+              early=None):
     """emission() with all of its keywords in kw; tab and table_key as
-    setup()'s."""
+    setup()'s; early an EmissionModel's _Early."""
     t0 = time.time()
     _check_positive_int('batch', kw['batch'])
     st = setup(atmosphere,
@@ -2463,6 +2591,7 @@ def _emission(atmosphere, opacity, r_star, t_star, kw, tab=None,
                t_star,
                tab=tab,
                table_key=table_key,
+               early=early,
                **{k: v for k, v in kw.items() if k != 'batch'})
     columns = None
     if kw['return_columns']:
@@ -2497,7 +2626,9 @@ class EmissionModel:
     (dataclasses.replace), and runs the same checks of the temperature.
     It skips only the comparison of the table with emission()'s cached
     copy, which the snapshot makes unnecessary (~15 ms per call for the
-    31,783-wavelength production table).
+    31,783-wavelength production table). From the second call on, the limb
+    and column kernels start before the checks, so the GPU works while the
+    host checks (_Early). Calls on one model run one at a time.
 
     Args:
         atmosphere: The gcm.Atmosphere that fixes the grid, pressures,
@@ -2530,6 +2661,8 @@ class EmissionModel:
         self._tab = _device_table(self._opacity, _check_dtype(kw['dtype']),
                                   self._table_key)
         self.grid_shape = np.shape(self._atmosphere.temperature)
+        self._early = _Early()
+        self._lock = threading.Lock()
 
     def __call__(self, temperature):
         """The spectrum at this temperature field.
@@ -2550,13 +2683,16 @@ class EmissionModel:
             raise ValueError(f'temperature has shape {T.shape}; the model\'s '
                              f'grid is {self.grid_shape}')
         atm = dataclasses.replace(self._atmosphere, temperature=T)
-        return _emission(atm,
-                         self._opacity,
-                         self._r_star,
-                         self._t_star,
-                         self._kw,
-                         tab=self._tab,
-                         table_key=self._table_key)
+        with self._lock:
+            self._early.start(atm)
+            return _emission(atm,
+                             self._opacity,
+                             self._r_star,
+                             self._t_star,
+                             self._kw,
+                             tab=self._tab,
+                             table_key=self._table_key,
+                             early=self._early)
 
 
 def _equivalent_radius(thermal, st, wl):
@@ -2884,7 +3020,8 @@ def _phase_curve_shared(atmosphere,
                         **kw):
     """phase_curve with the 'phases' kernel.
 
-    Gives the same numbers as emission() at each phase. The phases go
+    Gives emission()'s numbers at each phase (to float32 rounding where
+    emission() runs column_cuda, ~3e-7 relative). The phases go
     through the kernel in groups of PHASE_GROUP (the last padded by
     repeating its final phase, so every group shares one compile); memory
     does not grow with the number of phases. batch is accepted only so that

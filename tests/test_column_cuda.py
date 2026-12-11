@@ -47,8 +47,10 @@ def test_kernels_match_the_float64_solve(phase):
                         dtype=np.float32)
     st64 = emission.setup(atm, opac, ae.R_STAR, ae.T_STAR, phase=phase,
                           dtype=np.float64)
-    flux = emission._start_columns(st, st.dl).result()
-    again = emission._start_columns(st, st.dl).result()
+    flux = emission._start_columns(st.T, st.T_solve, st.P, st.dl, st.tab,
+                                      emission._visible_disc(st)).result()
+    again = emission._start_columns(st.T, st.T_solve, st.P, st.dl, st.tab,
+                                      emission._visible_disc(st)).result()
     ref = emission._solve(st64, np.arange(st64.wl.size))[0]
     assert flux.tobytes() == again.tobytes()
     assert np.all(flux > 0)

@@ -61,3 +61,25 @@ def test_refuses_another_grid_and_unknown_keywords():
                                   verbose=False)
     with pytest.raises(ValueError, match='grid'):
         model(atm.temperature[:, :, 1:])
+
+
+def test_a_refused_temperature_leaves_later_calls_exact():
+    """Checks that a temperature the checks refuse, between two calls, does
+    not change the next call: it still equals emission() bit for bit (each
+    call starts its GPU work from the last one's setup)."""
+    opac = ae.opacity_table(8.7e-30, np.geomspace(1e-6, 1e-5, 24))
+    atm = ae.atmosphere(4, 8, 12, _day_night, z_top=1.0e7)
+    model = spectra.EmissionModel(atm, opac, ae.R_STAR, ae.T_STAR,
+                                  verbose=False)
+    model(atm.temperature)
+    bad = atm.temperature.copy()
+    bad[0, 0, 0] = np.nan
+    with pytest.raises(ValueError):
+        model(bad)
+    T = atm.temperature * 0.9
+    want = _fields(
+        spectra.emission(dataclasses.replace(atm, temperature=T), opac,
+                         ae.R_STAR, ae.T_STAR, verbose=False))
+    got = _fields(model(T))
+    for name, value in want.items():
+        assert value.tobytes() == got[name].tobytes(), name
