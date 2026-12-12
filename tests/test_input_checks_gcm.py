@@ -498,6 +498,46 @@ def test_rm_negative_temperature_rejected(tmp_path):
         _read_rm(_rm_run(tmp_path / 'run', T=_rm_temperature() - 900.0))
 
 
+def test_rm_refuses_a_bottom_pressure_above_the_top_level(tmp_path):
+    """Checks p_bottom_bar shallower than the run's top level is refused.
+
+    The grid would start above every column: its pressures and altitudes
+    were all extrapolation. The run's top level is 2.239e-5 bar.
+    """
+    run = _rm_run(tmp_path / 'run')
+    with pytest.raises(ValueError, match=r'shallowest column top is 2\.239e-0'
+                       r'5 bar.*p_bottom_bar >= 2\.239e-05'):
+        _read_rm(run, p_bottom_bar=1e-9)
+    atm = _read_rm(run, p_bottom_bar=2.3e-5)
+    assert atm.pressure.min() > 0 and atm.z[-1].max() == 0.0
+    _read_rm(run, p_bottom_bar=1.0)
+
+
+def test_hydrostatic_columns_refuse_p_ref_outside_the_columns():
+    """Checks a concrete p_ref outside the columns' pressures is refused.
+
+    It was clamped to the nearest end level: z = 0 then sat at the column's
+    end without a word. A traced call cannot be checked and keeps the clamp.
+    """
+    jax = pytest.importorskip('jax')
+    P = np.broadcast_to(np.logspace(1, 7, 12), (2, 3, 12)).copy()
+    T = np.full(P.shape, 1000.0)
+    kw = dict(gravity=8.0)
+    z = gcm.hydrostatic_columns(T, P, 3500.0, p_ref=1e5, **kw)[0]
+    assert np.all(z[..., 0] > 0)
+    for bad in (1e8, 1e-5):
+        with pytest.raises(ValueError, match='p_ref=.*outside the pressure'):
+            gcm.hydrostatic_columns(T, P, 3500.0, p_ref=bad, **kw)
+    # A traced P has no values to check: it agrees inside, clamps outside.
+    for p_ref in (1e5, 1e8):
+        traced = jax.jit(lambda P_, p_ref=p_ref: gcm.hydrostatic_columns(
+            T, P_, 3500.0, p_ref=p_ref, **kw)[0])(P)
+        assert np.all(np.isfinite(traced))
+    np.testing.assert_allclose(
+        jax.jit(lambda P_: gcm.hydrostatic_columns(
+            T, P_, 3500.0, p_ref=1e5, **kw)[0])(P), z)
+
+
 def test_rm_run_dir_is_a_file(tmp_path):
     """Checks read_rm on fort.7 itself says what run_dir must be."""
     run = _rm_run(tmp_path / 'run')

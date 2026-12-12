@@ -1228,8 +1228,9 @@ def regrid_uniform_altitude(z_nat,
         altitude above the native surface.
 
     Raises:
-        ValueError: If some column does not reach p_bottom_pa, or ends above
-            the grid's bottom.
+        ValueError: If p_bottom_pa is above the top of any column, or some
+            column does not reach p_bottom_pa or ends above the grid's
+            bottom.
     """
     p_bottom = checks.renamed_argument('regrid_uniform_altitude', 'p_bottom',
                                        p_bottom, 'p_bottom_pa', p_bottom_pa)
@@ -1238,6 +1239,18 @@ def regrid_uniform_altitude(z_nat,
     # Altitude of p_bottom in each column (levels are top-first, so ln P
     # increases along the last axis).
     lnpb = np.log(p_bottom)
+    # Above a column's top there are no levels to interpolate: the grid
+    # would lie above the data (z_pb extrapolated past the top).
+    P_top = np.exp(lnP[..., 0])
+    too_deep = P_top > p_bottom * (1 + _P_REF_TOL)
+    if np.any(too_deep):
+        raise ValueError(
+            f'p_bottom_bar={p_bottom / PA_PER_BAR:.4g} is above the top of '
+            f'{int(too_deep.sum())} of the {too_deep.size} columns (the '
+            f'shallowest column top is {P_top.min() / PA_PER_BAR:.4g} bar, '
+            f'the deepest {P_top.max() / PA_PER_BAR:.4g} bar). The grid '
+            'bottom must lie within every column: use p_bottom_bar >= '
+            f'{P_top.max() / PA_PER_BAR:.4g}.')
     # First level with lnP >= lnpb.
     k = np.clip((lnP < lnpb).sum(-1), 1, lnP.shape[-1] - 1)
     w = (lnpb - _take_level(lnP, k - 1)) / (_take_level(lnP, k) -
@@ -1464,6 +1477,8 @@ def read_rm(run_dir,
             enough that emission windows see the atmosphere rather than the
             grid's floor; transmission probes no deeper than ~1 bar, so
             p_bottom_bar=1 gives it finer levels for the same n_levels.
+            It must be no shallower than the run's top level (the grid
+            cannot start above the data); read_rm refuses it otherwise.
         zero_top_winds: Zero the winds on GCM level 1, as the
             post-processing does.
         clouds: The run's Roman & Rauscher condensate clouds (species with
@@ -1528,8 +1543,8 @@ def read_rm(run_dir,
             clouds; fort.7 lacks a value read_rm needs, or GA, GASCON,
             OOM_IN or RADEA is not positive; a surface pressure
             (1 + dp) * surfp is not positive; a temperature, surfp_bar,
-            p_bottom_bar or t_ground is not positive; or the result fails
-            Atmosphere.validate.
+            p_bottom_bar or t_ground is not positive; p_bottom_bar is above
+            the run's top level; or the result fails Atmosphere.validate.
     """
     if os.path.isfile(run_dir):
         raise ValueError(f'{run_dir} is a file: run_dir must be the '
@@ -2014,7 +2029,10 @@ def hydrostatic_columns(T,
         mass: Planet mass [kg], for g = GM / r^2 (needs r_ref).
         r_ref: Radius [m] at z = 0 (for mass).
         p_ref: Pressure [Pa] of z = 0 in every column; None puts z = 0 at
-            each column's deepest level.
+            each column's deepest level. It must lie within every column's
+            pressures (checked when P is concrete; under jit a traced P
+            is not checked, and a p_ref outside the columns is clamped to
+            the nearest end level).
         inv_radius_floor: For mass: if given [1/m], an unbound column's 1/r
             is held at this value instead of raising an error, which a
             traced call needs (the radius is capped at 1 / inv_radius_floor).
@@ -2025,10 +2043,16 @@ def hydrostatic_columns(T,
         extension above the columns).
 
     Raises:
-        ValueError: If the atmosphere is not bound (1/r <= 0) for mass and
-            inv_radius_floor is None.
+        ValueError: If p_ref is outside some column's pressures (P concrete
+            only), or the atmosphere is not bound (1/r <= 0) for mass
+            and inv_radius_floor is None.
     """
     xp = jnp if isinstance(T, jax.Array) or isinstance(P, jax.Array) else np
+    # A traced P has no values to check; then p_ref outside a column's range
+    # is clamped to its end by the interpolation. (p_ref itself is always
+    # concrete: it goes through np.log.)
+    if p_ref is not None and not isinstance(P, jax.core.Tracer):
+        _check_p_ref_in_range(P, p_ref)
     Tl = 0.5 * (T[..., 1:] + T[..., :-1])
     dlnp = xp.log(P[..., 1:] / P[..., :-1])  # > 0 (level k+1 deeper than k)
     lnP = xp.log(P)
@@ -2055,6 +2079,24 @@ def hydrostatic_columns(T,
                          'too light for this mass (mass is in kg)')
     z = 1.0 / inv - r_ref
     return z, constants.G * mass / (r_ref + z[..., 0].max())**2
+
+
+def _check_p_ref_in_range(P, p_ref):
+    """Raises ValueError unless p_ref lies within every column's pressures."""
+    P = np.asarray(P, float)
+    p_ref = np.asarray(p_ref, float)
+    outside = (p_ref < P[..., 0] * (1 - _P_REF_TOL)) | (
+        p_ref > P[..., -1] * (1 + _P_REF_TOL))
+    if np.any(outside):
+        raise ValueError(
+            f'hydrostatic_columns: p_ref={p_ref.min() / PA_PER_BAR:.4g}-'
+            f'{p_ref.max() / PA_PER_BAR:.4g} bar is outside the pressure '
+            f'range of {int(np.sum(outside))} column(s) (tops reach '
+            f'{P[..., 0].min() / PA_PER_BAR:.4g}-'
+            f'{P[..., 0].max() / PA_PER_BAR:.4g} bar, bottoms '
+            f'{P[..., -1].min() / PA_PER_BAR:.4g}-'
+            f'{P[..., -1].max() / PA_PER_BAR:.4g} bar). Choose p_ref '
+            'inside every column, or extend the columns.')
 
 
 def _sum_up_from_bottom(layers, xp):

@@ -218,6 +218,29 @@ def test_prepare_refuses_bad_bins_and_table_shapes():
             clouds.prepare(_binned(**{name: np.ones(shape)}), T, P, w)
 
 
+@pytest.mark.parametrize('which, bad', [('albedo', np.nan), ('albedo', 7.0),
+                                        ('albedo', -0.1),
+                                        ('asymmetry', np.nan),
+                                        ('asymmetry', -5.0),
+                                        ('asymmetry', 1.5)])
+def test_binned_cloud_tables_refuse_nan_and_out_of_range(which, bad):
+    """Checks BinnedCloud's albedo and asymmetry tables are range-checked.
+
+    Cloud refuses these values; the tables went into the optics unchecked.
+    """
+    T = np.full((2, 2, 2), 1000.0)
+    P = np.full((2, 2, 2), 1e5)
+    w = [1.0, 2.0, 3.0]
+    ok = {'albedo': np.full((2, 3), 1.0), 'asymmetry': np.full((2, 3), -1.0)}
+    clouds.prepare(_binned(**ok), T, P, w)  # the end values are valid
+    # The RM Mie tables hold albedos up to 1 + 6e-13: valid input.
+    clouds.prepare(_binned(albedo=np.full((2, 3), 1 + 6e-13)), T, P, w)
+    table = np.zeros((2, 3))
+    table[1, 2] = bad
+    with pytest.raises(ValueError, match=f'{which} table must be in'):
+        clouds.prepare(_binned(**{which: table}), T, P, w)
+
+
 def test_cell_optics_refuses_an_unknown_weighting():
     """Checks a g0_weighting typo is not read as 'extinction'."""
     args = [np.ones((1, 1)), np.zeros((1, 1), int), np.ones((1, 1)),

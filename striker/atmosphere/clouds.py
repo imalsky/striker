@@ -61,6 +61,10 @@ OPAQUE_KAPPA = 1e6
 # Haze cross sections above this [m^2] get a warning (given in cm^2?). For
 # scale: H2's Rayleigh cross section at 1 um is ~8e-33 m^2 (8e-29 cm^2).
 PLAUSIBLE_CROSS_SECTION = 1e-20
+# Slack on the range of the BinnedCloud albedo and asymmetry tables: the Mie
+# tables of the RM GCM hold albedos up to 1 + 6e-13 (rounding in their
+# computation), which are valid input.
+_TABLE_RANGE_SLACK = 1e-9
 
 
 # eq=False: identity equality (numpy fields make value == ambiguous), and
@@ -233,9 +237,11 @@ class BinnedCloud:
             (ext, albedo, asymmetry), each (nbin, nw); nbin may be 0.
 
         Raises:
-            ValueError: If table_wavelength_um is not ascending, or ext,
+            ValueError: If table_wavelength_um is not ascending, ext,
                 albedo and asymmetry do not all have the shape
-                (nbin, len(table_wavelength_um)).
+                (nbin, len(table_wavelength_um)), or an albedo is outside
+                [0, 1] or an asymmetry outside [-1, 1] (or either is not
+                finite), as for Cloud, up to rounding of 1e-9.
         """
         w = np.asarray(wavelength_um, float)
         tw = np.asarray(self.table_wavelength_um, float)
@@ -246,6 +252,14 @@ class BinnedCloud:
                 f'{self.name}: ext, albedo and asymmetry have shapes '
                 f'{shapes}; each must be (nbin, {tw.size}), one column per '
                 'table wavelength')
+        for what, table, lo in (('albedo', self.albedo, 0.0),
+                                ('asymmetry', self.asymmetry, -1.0)):
+            t = np.asarray(table, float)
+            if not np.all((t >= lo - _TABLE_RANGE_SLACK) &
+                          (t <= 1 + _TABLE_RANGE_SLACK)):  # False for NaN too
+                raise ValueError(
+                    f'{self.name}: {what} table must be in [{lo:g}, 1] and '
+                    f'finite, got min {np.min(t)}, max {np.max(t)}')
         if tw.size > 1:
             checks.check_ascending(f'{self.name}: table_wavelength_um', tw)
         if w.size and tw.size:
