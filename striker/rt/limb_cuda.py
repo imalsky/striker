@@ -470,7 +470,8 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
         raise Unsupported(
             f'{max_rows} table rows need {smem} bytes of shared memory, over '
             f'the {mod.max_dynamic_shared("limb_partial")} a block has left '
-            'after its static arrays: pass max_table_rows')
+            'after its static arrays: allow fewer table rows '
+            '(max_table_rows; Emission3D derives it from temperature_range)')
     mod.allow_shared('limb_partial', smem)
 
     nl = area2.shape[0]

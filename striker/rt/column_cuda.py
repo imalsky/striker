@@ -309,7 +309,8 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
         raise Unsupported(
             f'{max_rows} table rows need {smem} bytes of shared memory, over '
             f'the {mod.max_dynamic_shared("column_partial")} a block has '
-            'left after its static arrays: pass max_table_rows')
+            'left after its static arrays: allow fewer table rows '
+            '(max_table_rows; Emission3D derives it from temperature_range)')
     mod.allow_shared('column_partial', smem)
     corner, cell, iface, rows, n_used, disc_weight, scale, x0 = _inputs(
         bracket, dl, temperature_solve, tab[2], weight, real, n_p=n_p,
