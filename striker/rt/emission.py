@@ -1060,7 +1060,14 @@ class _RaySampler:
         return np.asarray(field)[i, m, self.k]
 
     def clouds(self, ca):
-        """A clouds.CloudArrays on the full grid, sampled likewise."""
+        """A clouds.CloudArrays on the full grid, sampled likewise.
+
+        Bilinear sampling lifts a sharp cloud base or deck top: a sampled
+        cell is cloudy if any of its four neighbouring columns is. setup()
+        therefore re-evaluates clouds given as functions of (T, P) on the
+        sampled cells (_clouds_on_rays); only array clouds keep these
+        samples.
+        """
         if ca is None:
             return None
 
@@ -1284,6 +1291,62 @@ def _check_radii(radii):
                          f'positive [m], not {radii.min()} ... {radii.max()}')
 
 
+def _clouds_on_rays(clouds, sampled, T_cells, P_cells):
+    """Evaluates clouds given as functions of (T, P) on the ray's cells.
+
+    _RaySampler.clouds interpolates every cloud bilinearly, which lifts an
+    opaque deck by up to a level, and the lift jumps with phase. A field
+    that is a function of (T, P) (gray_deck, power_law_haze, any user
+    function) is instead evaluated on the sampled T and P the gas uses, so
+    a deck top sits exactly where the sampled pressure crosses it. Clouds
+    given as arrays (BinnedCloud, a Cloud with an array field or spatial
+    factor) can only be interpolated and keep the bilinear samples.
+
+    Args:
+        clouds: The clouds given to clouds_lib.prepare.
+        sampled: Their CloudArrays, sampled by _RaySampler.clouds; its
+            spatial arrays are replaced in place.
+        T_cells: (nlat, ncol, ntau) sampled temperature [K], float64.
+        P_cells: (nlat, ncol, ntau) sampled pressure [Pa], float64.
+
+    Returns:
+        sampled.
+
+    Raises:
+        ValueError: If a function's result is not one value per sampled
+            cell, or a field is negative or not finite.
+        RuntimeError: If sampled's rows are not the clouds prepare() keeps.
+    """
+    # The clouds prepare() kept, in the order of sampled's rows: it drops a
+    # BinnedCloud without table rows.
+    kept = [
+        c for c in clouds_lib.as_list(clouds)
+        if not (isinstance(c, clouds_lib.BinnedCloud) and
+                np.shape(c.ext)[0] == 0)
+    ]
+    if len(kept) != len(sampled.names):
+        raise RuntimeError(f'{len(kept)} clouds kept, but prepare() made '
+                           f'{len(sampled.names)} rows: {sampled.names}')
+    for row, c in enumerate(kept):
+        if not isinstance(c, clouds_lib.Cloud):
+            continue
+        try:
+            if callable(c.field):
+                sampled.fields[row] = clouds_lib.check_field(
+                    c.name, c.field(T_cells, P_cells), T_cells.shape)
+            for which, scale in (('albedo', sampled.albedo_scale),
+                                 ('asymmetry', sampled.asymmetry_scale)):
+                if callable(getattr(c, f'{which}_field')):
+                    scale[row] = c.spatial_on(which, T_cells, P_cells)
+        except ValueError as err:
+            raise ValueError(
+                f'{err}. With slant_sampling=True a cloud function gets the '
+                f'cells where the rays cross the levels, shape '
+                f'{T_cells.shape}, not the grid: make it pointwise in (T, P), '
+                'or give the field as an array') from err
+    return sampled
+
+
 def setup(atmosphere,
           opacity,
           r_star,
@@ -1328,9 +1391,10 @@ def setup(atmosphere,
         ValueError: If r_planet can't be determined, Doppler with rotation
             has no rotation period, asymmetry_weighting is unknown, phase is
             not a single number, wavelength_batch is not a positive integer,
-            the atmosphere has P <= 0 cells, or an argument is impossible
+            the atmosphere has P <= 0 cells, an argument is impossible
             (see _check_spectrum_inputs; with doppler, line-of-sight speeds
-            of 0.01 c or more).
+            of 0.01 c or more), or with slant_sampling a cloud function
+            does not give one value per sampled cell (_clouds_on_rays).
         RuntimeError: If JAX's float64 support is off.
     """
     # (A list, [] for none: passed on, None would mean the atmosphere's.)
@@ -1453,6 +1517,12 @@ def setup(atmosphere,
             'orbital_distance is set but the atmosphere has no clouds: the '
             'reflected light is exactly 0 (the gas does not scatter; '
             'Rayleigh scattering is counted as absorption)')
+    cloud_cells = ray.clouds(cloud_arrays)
+    if slant_sampling and cloud_cells is not None:
+        # (Slant off keeps the grid evaluation: P_sampled is exp(log P),
+        # not bitwise P.)
+        cloud_cells = _clouds_on_rays(clouds, cloud_cells, T_cells,
+                                      grid.P_sampled)
     r_emit, limb, limb_rays = (_r_emit if early is None else early.r_emit)(
         atmosphere,
         opacity,
@@ -1499,7 +1569,7 @@ def setup(atmosphere,
         P=grid.P_cells,
         dl=grid.dl,
         v_los=v_los,
-        clouds=ray.clouds(cloud_arrays),
+        clouds=cloud_cells,
         dtype=dtype,
         limb_rays=limb_rays,
         ray=ray,
@@ -1532,9 +1602,10 @@ def _grid_geometry(z, lat, lon, P, r_planet, phase, slant_sampling, dtype):
 
     Returns:
         A namespace: the disc's weight and solid, its padded visible
-        columns vis and their number nvis, the _RaySampler ray, and on the
-        device the visible columns' pressures P_cells [Pa] and path lengths
-        dl [m], (nlat, len(vis), ntau).
+        columns vis and their number nvis, the _RaySampler ray, the
+        sampled pressures P_sampled [Pa] (float64, for the clouds), and on
+        the device the visible columns' pressures P_cells [Pa] and path
+        lengths dl [m], (nlat, len(vis), ntau).
     """
     key = (float(r_planet), float(phase), bool(slant_sampling),
            np.dtype(dtype).str)
@@ -1555,6 +1626,7 @@ def _grid_geometry(z, lat, lon, P, r_planet, phase, slant_sampling, dtype):
     # Each visible column's cells, where its ray crosses each level.
     ray = _RaySampler(lat, lon, vis, r_planet + z, r_planet, phase,
                       slant_sampling)
+    p_sampled = ray(P, log_space=True)
     out = types.SimpleNamespace(
         weight=weight,
         solid=solid,
@@ -1565,7 +1637,8 @@ def _grid_geometry(z, lat, lon, P, r_planet, phase, slant_sampling, dtype):
         # which underflows float32. Below the table's lowest pressure the
         # lookups scale kappa in proportion to P, so the floor only matters
         # where kappa is ~1e-25 of its value at the table's edge.)
-        P_cells=jnp.asarray(np.maximum(ray(P, log_space=True), 1e-30), dtype),
+        P_sampled=p_sampled,
+        P_cells=jnp.asarray(np.maximum(p_sampled, 1e-30), dtype),
         dl=jnp.asarray(np.asarray(dl)[:, vis], dtype))
     if MODEL_CACHE_SIZE > 0:
         with _MODEL_CACHE_LOCK:
@@ -2669,9 +2742,13 @@ def emission(atmosphere,
             its line of sight actually crosses each level (latitude and
             longitude drift toward the sub-observer point with height;
             fields interpolated bilinearly there, as the C code does).
-            False: each column's own vertical profile (cheaper phase
-            curves, whose opacities can then be shared between phases;
-            biased by a few % in extended 3D atmospheres).
+            Clouds given as functions of (T, P) are evaluated on the
+            sampled T and P instead, so a deck top stays at its pressure;
+            clouds given as arrays (BinnedCloud, e.g. the GCM's) are
+            interpolated, which can lift a sharp cloud base or deck top by
+            up to a level. False: each column's own vertical profile
+            (cheaper phase curves, whose opacities can then be shared
+            between phases; biased by a few % in extended 3D atmospheres).
         return_columns: Also return what the disc is made of, for eclipse
             mapping or your own disc integrals: every column's thermal and
             reflected intensity (column_thermal / column_reflected,

@@ -1,0 +1,148 @@
+"""Clouds on the slanted rays of the emission disc.
+
+With slant_sampling, each column's cells are taken where its line of sight
+crosses each level. Interpolating a sharp deck there bilinearly lifts it (a
+cell is cloudy if any of its four neighbouring columns is), so clouds given
+as functions of (T, P) are evaluated on the sampled T and P instead:
+  - a deck is cloudy exactly where the sampled pressure exceeds its top;
+  - its reflected light then stays close to the slant-off value at the
+    three phases tested (it was 3-6 times brighter there);
+  - array clouds, and every cloud with slant_sampling=False, keep the
+    previous samples bit for bit;
+  - a cloud function that is not pointwise is refused.
+"""
+import dataclasses
+
+import numpy as np
+import pytest
+
+import analytic_emission as ae
+from striker import spectra
+from striker.atmosphere import clouds
+from striker.rt import emission
+
+LAM = np.array([2e-6, 2.00001e-6])
+DECK_TOP_BAR = 0.05
+PHASES = (110.0, 150.0, 180.0)
+# Reflected light, slant on over slant off, on this grid at these three
+# phases: 0.88-1.08 with the deck evaluated on the sampled cells, 3.0-6.0
+# with it interpolated.
+REFLECTED_RATIO_RANGE = (0.75, 1.33)
+
+
+def _day_night(lat, lon, z):
+    return (1000.0 + 600.0 * np.cos(np.radians(lon)) *
+            np.cos(np.radians(lat)) + 300.0 * np.exp(-z / 2e6))
+
+
+@pytest.fixture(scope='module')
+def atm():
+    return ae.atmosphere(12, 24, 30, _day_night, 1.2e7)
+
+
+@pytest.fixture(scope='module')
+def opac():
+    return ae.opacity_table(8.7e-30, LAM)
+
+
+def _deck():
+    return clouds.gray_deck(DECK_TOP_BAR, albedo=0.7, asymmetry=0.3)
+
+
+def _setup(atm, opac, cloud_list, phase, slant=True):
+    return emission.setup(atm,
+                          opac,
+                          ae.R_STAR,
+                          ae.T_STAR,
+                          phase,
+                          orbital_distance=ae.ORBIT,
+                          emitting_radius='top',
+                          clouds=cloud_list,
+                          slant_sampling=slant,
+                          verbose=False)
+
+
+@pytest.mark.parametrize('phase', PHASES)
+def test_deck_on_sampled_pressure(atm, opac, phase):
+    """The deck is cloudy exactly where the sampled P exceeds its top.
+
+    An empty BinnedCloud comes first (prepare() drops it, so the rows
+    shift), and an array cloud with a function albedo factor last.
+    """
+    P = np.asarray(atm.pressure, float)
+    shape = P.shape
+    empty = clouds.BinnedCloud(np.zeros(shape), np.zeros(shape, int),
+                               np.zeros((0, 2)), np.zeros((0, 2)),
+                               np.zeros((0, 2)), np.array([1.0, 3.0]))
+    haze = np.broadcast_to(np.linspace(0.0, 1e-6, shape[-1]), shape)
+    mixed = clouds.Cloud(haze,
+                         albedo=0.5,
+                         albedo_field=lambda T, P: 1.0 - 1e-4 * np.asarray(T),
+                         name='mixed')
+    st = _setup(atm, opac, [empty, _deck(), mixed], phase)
+    T_s = st.ray(np.asarray(atm.temperature, float))
+    P_s = st.ray(P, log_space=True)
+    fields = np.asarray(st.clouds.fields)
+    assert st.clouds.names[1:] == ['mixed']
+    np.testing.assert_array_equal(fields[0] > 0,
+                                  P_s > DECK_TOP_BAR * 1e5)
+    # The array field is still interpolated; its function factor is not.
+    np.testing.assert_array_equal(fields[1], st.ray(haze))
+    np.testing.assert_array_equal(st.clouds.albedo_scale[1],
+                                  1.0 - 1e-4 * T_s)
+    np.testing.assert_array_equal(st.clouds.asymmetry_scale[1],
+                                  np.ones(T_s.shape))
+
+
+@pytest.mark.parametrize('phase', PHASES)
+def test_deck_reflection_slant_on_near_off(atm, opac, phase):
+    """Slanting the rays moves a deck's reflected light by tens of %, not
+    by a factor of several."""
+
+    def reflected(slant):
+        r = spectra.emission(atm,
+                             opac,
+                             ae.R_STAR,
+                             ae.T_STAR,
+                             phase=phase,
+                             orbital_distance=ae.ORBIT,
+                             emitting_radius='top',
+                             clouds=[_deck()],
+                             slant_sampling=slant,
+                             verbose=False)
+        return float(np.asarray(r.reflected_flux)[0])
+
+    ratio = reflected(True) / reflected(False)
+    lo, hi = REFLECTED_RATIO_RANGE
+    assert lo <= ratio <= hi, f'slant on / off reflected light {ratio:.3f}'
+
+
+def test_slant_off_and_array_clouds_unchanged(atm, opac):
+    """Slant off keeps each column's own grid values; array clouds keep
+    their bilinear samples.
+
+    P is scaled so it is not exp(log P) bit for bit: a deck or haze
+    evaluated on the sampled P would differ from the grid values in some
+    cells.
+    """
+    atm = dataclasses.replace(atm,
+                              pressure=np.asarray(atm.pressure, float) *
+                              1.0001)
+    T = np.asarray(atm.temperature, float)
+    P = np.asarray(atm.pressure, float)
+    callables = [_deck(), clouds.power_law_haze(1e-27, albedo=0.9)]
+    st = _setup(atm, opac, callables, 180.0, slant=False)
+    grid = clouds.prepare(callables, T, P, opac.wavelength_um)
+    np.testing.assert_array_equal(st.clouds.fields, grid.fields[:, :,
+                                                                st.vis])
+    field = clouds.Cloud(np.asarray(grid.fields[1]), name='array haze')
+    st = _setup(atm, opac, [field], 150.0)
+    np.testing.assert_array_equal(st.clouds.fields[0], st.ray(field.field))
+
+
+def test_cloud_function_must_be_pointwise(atm, opac):
+    """A cloud function that ignores its cells' shape is refused."""
+    grid_field = np.full(np.shape(atm.temperature), 1e-6)
+    fixed = clouds.Cloud(lambda T, P: grid_field, name='fixed')
+    with pytest.raises(ValueError, match='pointwise'):
+        _setup(atm, opac, [fixed], 180.0)

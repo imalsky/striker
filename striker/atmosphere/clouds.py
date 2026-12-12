@@ -84,8 +84,11 @@ class Cloud:
     Each cell's extinction is field[cell] * spectrum(lambda).
 
     Attributes:
-        field: (nlat, nlon, ntau) extinction [1/m], or a function (T, P) ->
-            that array.
+        field: (nlat, nlon, ntau) extinction [1/m], or a pointwise function
+            (T, P) -> extinction with T's shape. emission() with
+            slant_sampling calls it on the ray-sampled cells,
+            (nlat, ncol, ntau), not on the grid; an array is interpolated
+            there instead.
         spectrum: Function wavelength_um -> (nw,) spectral shape; None means
             gray.
         name: Label used in messages.
@@ -94,8 +97,9 @@ class Cloud:
         asymmetry: Asymmetry parameter g (emission), or a function
             wavelength_um -> it.
         albedo_field: Optional spatial factor on the albedo: an (nlat, nlon,
-            ntau) array, or a function (T, P) -> that; None means 1
-            everywhere.
+            ntau) array, or a pointwise function (T, P) -> that factor with
+            T's shape (called on the ray-sampled cells, as field); None
+            means 1 everywhere.
         asymmetry_field: Optional spatial factor on the asymmetry, in the
             same form as albedo_field; None means 1 everywhere.
     """

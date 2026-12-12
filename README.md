@@ -219,7 +219,10 @@ fixed `chunk` on a full GCM grid at high resolution: each wavelength costs ~2 MB
   5 scale heights raise the strongest line cores by up to ~900 ppm at R = 1000.
 - **Emission geometry.** The disc's columns are solved below the bottom of the grid; each column's cells are taken where
   its line of sight crosses each level (as the C code does; `slant_sampling=False` uses the vertical column), and the
-  columns are weighted by their exact projected areas. The atmosphere above the bottom of the grid, seen edge-on at
+  columns are weighted by their exact projected areas. Fields are interpolated there, except clouds given as
+  functions of (T, P) (`gray_deck`, `power_law_haze`, your own), which are evaluated on the sampled T and P, so a deck
+  top stays at its pressure. Clouds given as arrays (the GCM's `BinnedCloud`s) can only be interpolated, which can
+  lift a sharp cloud base by up to a level. The atmosphere above the bottom of the grid, seen edge-on at
   the limb, is integrated ray by ray along its chords (`emitting_radius='limb'`, default; pure absorption: clouds on
   the limb rays absorb and emit with their extinction, but their albedo and asymmetry are dropped, so a bright
   scattering cloud there emits like a dark absorber; this matters most near transit, phase 0, where the limb can be
