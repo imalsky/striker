@@ -36,7 +36,6 @@ _INT32_MAX = 2**31 - 1  # the kernels index with int
 # its cells' (a few roundings).
 _T_MEAN_ROUNDING = 1e-6
 _T_FLOOR = 1.0  # K, the kernel file's kTempFloor
-_FLT_MAX = float(np.finfo(np.float32).max)
 _FLT_TINY = float(np.finfo(np.float32).tiny)
 
 
@@ -479,11 +478,11 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     n_steps, n_rays, n_x = plan.n_steps, plan.n_rays, plan.n_x
     cell, what, wsum, area = _ordered_layout(idx, wts, area2, plan)
     cells = _cell_arrays(prep, tav)
-    # An infinite bound (T beyond float32) only turns the skip off. A NaN one
-    # (a NaN input) is kept: then no crossing is skipped, and a NaN behind an
-    # opaque one reaches the sums, as on the XLA path.
-    bound = _b_bound(cells[5], pref, x0, (*cells[2:5], wts))
-    b_max = jnp.where(jnp.isinf(bound), _FLT_MAX, bound)
+    # An infinite bound (T beyond float32's B) or a NaN one (a NaN input)
+    # turns the skip off: inf x 0 is NaN, which never compares as small. Then
+    # an inf or NaN behind an opaque crossing reaches the sums, as on the XLA
+    # path.
+    b_max = _b_bound(cells[5], pref, x0, (*cells[2:5], wts))
     fn = mod.fn
     blocks_x = -(-n_x // _STENCIL_THREADS)
 

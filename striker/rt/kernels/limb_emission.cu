@@ -191,8 +191,9 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
   for (int j = 0; j < kWave; ++j) sum[j] = tau[j] = 0.0f;
   // The ray's later terms are each at most b_max x its transmission now (tau only grows; b_max bounds B over the
   // call's crossings, with margin). Once that is under a quarter of its sum's ulp (sum x 2^-26), or 0, at all of the
-  // lane's wavelengths, adding them cannot change the float32 sum: the ray's remaining crossings are skipped. A NaN
-  // b_max (the call has a NaN input) or sum never skips, so a NaN behind an opaque crossing still reaches the sum.
+  // lane's wavelengths, adding them cannot change the float32 sum: the ray's remaining crossings are skipped. An
+  // infinite or NaN b_max (the call has an inf or NaN input; inf x 0 is NaN) or a NaN sum never skips, so an inf or
+  // NaN behind an opaque crossing still reaches the sum.
   const int n_steps = live ? steps[g] : 0;
   for (int st = 0; st < n_steps; ++st) {
     const int at = st * n_rays + g;

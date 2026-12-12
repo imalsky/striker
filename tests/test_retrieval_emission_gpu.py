@@ -276,19 +276,22 @@ def test_a_nan_temperature_counts_as_outside_the_range():
 
 
 def test_a_nan_cell_gives_nan_where_the_jax_path_does(models, atm):
-    """Checks that a NaN temperature or pressure in one cell, under jit
-    (check_state refuses it eagerly), gives NaN in the same values of the
-    disc and the limb as the JAX path, and that the other values agree as
-    for a finite state. The kernels' clips made a NaN temperature 1 K and a
-    NaN optical depth transparent or opaque, and the limb's skip dropped a
-    NaN behind opaque crossings (the bottom cell)."""
+    """Checks that a NaN temperature or pressure, or an infinite
+    temperature, in one cell, under jit (check_state refuses it eagerly),
+    gives NaN in the same values of the disc and the limb as the JAX path,
+    and that the other values agree as for a finite state. The kernels'
+    clips made a NaN temperature 1 K and a NaN optical depth transparent or
+    opaque, and the limb's skip dropped a NaN or an infinite B behind opaque
+    crossings (the bottom cell)."""
     kernel, plain = models
     run_kernel, run_plain = jax.jit(kernel.model), jax.jit(plain.model)
     middle, bottom = (3, 4, NLEV // 2), (3, 4, NLEV - 1)
-    for name, cell in (('temperature', middle), ('pressure_pa', middle),
-                       ('pressure_pa', bottom)):
+    for name, cell, bad in (('temperature', middle, np.nan),
+                            ('pressure_pa', middle, np.nan),
+                            ('pressure_pa', bottom, np.nan),
+                            ('temperature', bottom, np.inf)):
         values = np.asarray(getattr(_state(atm), name)).copy()
-        values[cell] = np.nan
+        values[cell] = bad
         state = dataclasses.replace(_state(atm), **{name: jnp.asarray(values)})
         got, want = run_kernel(state), run_plain(state)
         for out in ('disc_ppm', 'limb_ppm'):
