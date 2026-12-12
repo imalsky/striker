@@ -15,6 +15,7 @@ dependencies = [
     "matplotlib",
     "h5py",
     "tqdm",
+    "filelock>=3.12,<5",   # the compile cache (size-capped) needs it
 ]
 
 [project.optional-dependencies]

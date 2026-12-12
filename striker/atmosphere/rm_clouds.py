@@ -687,9 +687,9 @@ def rm_cloud_tau(T_nat, p_bar, gravity, gas_constant, molef, mtlx,
         CLOUD_SPECIES order (zeros for species with molef 0).
 
     Raises:
-        ValueError: If T_nat is not 3-D, or p_bar is not a strictly
-            ascending 1-D array of at least 2 levels matching T_nat's last
-            axis.
+        ValueError: If T_nat is not 3-D, or p_bar is not a finite, positive,
+            strictly ascending 1-D array of at least 2 levels matching
+            T_nat's last axis.
     """
     T_nat = jnp.asarray(T_nat, float)
     pres = np.asarray(p_bar, float)
@@ -700,9 +700,12 @@ def rm_cloud_tau(T_nat, p_bar, gravity, gas_constant, molef, mtlx,
         raise ValueError(f'p_bar must be 1-D with one pressure per level '
                          f'(>= 2 levels; T_nat has {T_nat.shape[-1]}), not '
                          f'shape {pres.shape}')
-    if np.any(np.diff(pres) <= 0) or pres[0] <= 0:
-        raise ValueError('p_bar must be positive and strictly ascending '
-                         '(top level first)')
+    if not np.all(np.isfinite(pres)) or np.any(np.diff(pres) <= 0) or (
+            pres[0] <= 0):
+        raise ValueError('p_bar must be finite, positive and strictly '
+                         'ascending (top level first, not flipped), got '
+                         f'{pres[0]:g} to {pres[-1]:g} bar over '
+                         f'{pres.size} levels')
     nlay = T_nat.shape[-1]
     layer_index = np.abs(
         np.asarray(INPUT_PRESSURE_ARRAY_CGS)[None, :] -
@@ -787,11 +790,11 @@ def _cumsum_in_order(x):
 
 
 def _conservative_remap(tau, z_nat, dz, zq_abs):
-    """Remaps native-layer optical depths to kappa on uniform levels.
+    """Remaps native-layer optical depths to kappa on the given levels.
 
     The cumulative optical depth from the top, C(z), is piecewise linear
-    (each native layer's tau evenly spread over it); each uniform level's
-    cell runs halfway to its neighbours (half a spacing beyond the end
+    (each native layer's tau evenly spread over it); each level's cell
+    runs halfway to its neighbours (half the end spacing beyond the end
     levels), and its kappa is C's change across the cell over the cell's
     height. Traceable: every argument may be a JAX tracer.
 
@@ -800,7 +803,8 @@ def _conservative_remap(tau, z_nat, dz, zq_abs):
         z_nat: (nlat, nlon, nlev) native level altitudes [m], top first.
         dz: (nlat, nlon, nlev) native layer heights [m] (level k's layer
             spans z_nat[k] to z_nat[k] + dz[k]).
-        zq_abs: (ntau,) uniform level altitudes [m], descending.
+        zq_abs: (ntau,) level altitudes [m], descending (not necessarily
+            uniform).
 
     Returns:
         (nlat, nlon, ntau) JAX array: kappa [1/m].
@@ -812,11 +816,13 @@ def _conservative_remap(tau, z_nat, dz, zq_abs):
         [jnp.zeros(tau.shape[:-1] + (1,)),
          _cumsum_in_order(tau)], axis=-1)
     zq = jnp.asarray(zq_abs, float)
-    h = jnp.abs(zq[0] - zq[1]) if zq.size > 1 else 1.0
-    # Cell edges, descending: half a spacing above the top level, the
-    # midpoints, half a spacing below the bottom level.
+    h_top = jnp.abs(zq[0] - zq[1]) if zq.size > 1 else 1.0
+    h_bottom = jnp.abs(zq[-2] - zq[-1]) if zq.size > 1 else 1.0
+    # Cell edges, descending: half the end spacing above the top level, the
+    # midpoints, half the end spacing below the bottom level.
     cell = jnp.concatenate([
-        zq[:1] + 0.5 * h, 0.5 * (zq[1:] + zq[:-1]), zq[-1:] - 0.5 * h
+        zq[:1] + 0.5 * h_top, 0.5 * (zq[1:] + zq[:-1]),
+        zq[-1:] - 0.5 * h_bottom
     ])
     total = cum[..., -1:]
     # C(z) at the cell edges: ascending z for interp_columns; 0 above the
@@ -849,7 +855,7 @@ def mie_rows(pressure_pa, table_pressure_pa):
 
 
 def remap_species(tau, z_nat, zq_abs):
-    """Remaps every species' native-layer optical depth onto uniform levels.
+    """Remaps every species' native-layer optical depth onto the levels.
 
     The traceable core of binned_clouds: each species goes through
     _conservative_remap, the native layer heights coming from z_nat.
@@ -858,7 +864,8 @@ def remap_species(tau, z_nat, zq_abs):
         tau: (nspecies, nlat, nlon, nlev) native layer optical depths, top
             level first (rm_cloud_tau's, times any Q_ext scaling).
         z_nat: (nlat, nlon, nlev) native level altitudes [m], top first.
-        zq_abs: (ntau,) uniform level altitudes [m], descending.
+        zq_abs: (ntau,) level altitudes [m], descending (not necessarily
+            uniform).
 
     Returns:
         (nspecies, nlat, nlon, ntau) JAX array: extinction at Q_ext = 1 [1/m].

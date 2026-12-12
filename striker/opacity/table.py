@@ -288,16 +288,16 @@ class OpacityTable:
         p_lo, p_hi = self.pressures[0], self.pressures[-1]
         msgs = []
         n = temperature.size
-        bad = ~np.isfinite(temperature) | ~np.isfinite(pressure) | (pressure
-                                                                     <= 0)
+        bad = (~np.isfinite(temperature) | ~np.isfinite(pressure) |
+               (temperature <= 0) | (pressure <= 0))
         # warn_once keys: which bound, and how far out (an order-of-
         # magnitude bucket), not the per-call counts, so a retrieval loop
         # warns once and a much worse atmosphere warns again (round 11).
         keys = []
         if bad.any():
             keys.append(('outside table', 'non-finite'))
-            msgs.append(f'{bad.sum()} of {n} cells have a non-finite T or a '
-                        'non-finite or non-positive P')
+            msgs.append(f'{bad.sum()} of {n} cells have a non-finite or '
+                        'non-positive T or P')
             temperature, pressure = temperature[~bad], pressure[~bad]
             if not temperature.size:
                 temperature = pressure = np.array([np.nan])
@@ -572,6 +572,13 @@ class OpacityTable:
         for name, path in tqdm.tqdm(species.items(),
                                     desc='cross sections',
                                     disable=not verbose):
+            if total is not None:
+                # Before Opac weights it by the abundances on the first
+                # species' grid, which a different grid cannot take.
+                T_i, P_i = _dat_grid(path)
+                if not (_same_values(np.sort(T_i), T) and
+                        _same_values(np.sort(P_i), P)):
+                    raise ValueError(f'{path}: grid differs from {first}')
             op = chimera.Opac(path, n_lambda,
                               chimera.chem_abundance_for_species(name, chem))
             if total is None:
@@ -591,8 +598,8 @@ class OpacityTable:
         # shifts are exact pixel fractions; otherwise it is kept as printed.
         ln = np.log(lam_file)
         exact = np.exp(np.linspace(ln[0], ln[-1], lam_file.size))
-        snap = np.abs(np.log(exact) -
-                      ln).max() < 0.01 * (ln[-1] - ln[0]) / (lam_file.size - 1)
+        snap = lam_file.size > 1 and np.abs(np.log(exact) - ln).max() < (
+            _SNAP_PIXEL_FRACTION * (ln[-1] - ln[0]) / (lam_file.size - 1))
         lam = exact if snap else lam_file
 
         # Collision-induced absorption: added directly if the CIA file is on
@@ -635,7 +642,7 @@ class OpacityTable:
                  wl_range_um,
                  chem_file,
                  wno_file=None,
-                 stride=1,
+                 stride=None,
                  resolution=None,
                  file_names=None,
                  cia=('H2H2', 'H2He'),
@@ -659,15 +666,16 @@ class OpacityTable:
             wno_file: The coefficient rows' wavenumber grid [cm^-1,
                 ascending] (default pca_dir/wno.npy).
             stride: Keep every stride-th grid point in the range (opacity
-                sampling: stride 1 is the native grid; a large stride gives a
-                low-resolution spectrum).
-            resolution: Alternatively, keep one point per 1/R in ln lambda.
+                sampling: stride 1, the default, is the native grid; a large
+                stride gives a low-resolution spectrum).
+            resolution: Alternatively, keep one point per 1/R in ln lambda
+                (not together with stride).
             file_names: {name: file prefix} where it is not the name
                 (claude_chimera: CO -> 'CO_hitemp').
             cia: PCA pseudo-species for collision-induced absorption,
                 weighted by f_H2^2 ('H2H2') and f_H2 f_He ('H2He') and one
                 number density (the tables carry the second), as
-                claude_chimera's forward model.
+                claude_chimera's forward model; None or () for none.
             rayleigh: Add Rayleigh scattering (chimera.rayleigh_opacity) as
                 absorption (constant polarisabilities, so pure lambda^-4:
                 H2 is ~14% low at 0.3 um; see chimera.rayleigh_opacity).
@@ -685,9 +693,10 @@ class OpacityTable:
             An OpacityTable.
 
         Raises:
-            ValueError: If the range is outside the PCA grid, T_range is not
-                (lo, hi) with lo <= hi, or the PCA arrays don't match the
-                grids.
+            ValueError: If the range is outside the PCA grid, both stride
+                and resolution are given, extra_low_p_bar has a value that
+                is not finite and positive or repeats, T_range is not (lo,
+                hi) with lo <= hi, or the PCA arrays don't match the grids.
         """
         names = dict(CO='CO_hitemp')
         names.update(file_names or {})
@@ -709,7 +718,7 @@ class OpacityTable:
             k = np.floor(np.log(lam_all[sel]) * resolution)
             sel = sel[np.concatenate([[True], k[1:] != k[:-1]])]
         else:
-            sel = sel[::int(stride)]
+            sel = sel[::int(stride or 1)]
         lam = lam_all[sel]
 
         # ---- (T, P) nodes: the PCA's, optionally trimmed in T, plus extra
@@ -718,8 +727,7 @@ class OpacityTable:
         P_pca_bar = np.loadtxt(os.path.join(pca_dir, 'pressures.txt'))
         iT = _t_range_nodes(T_pca, T_range)
         T = T_pca[iT]
-        extra = np.asarray(
-            sorted(p for p in extra_low_p_bar if p < P_pca_bar[0]), float)
+        extra = _extra_low_pressures(extra_low_p_bar, P_pca_bar[0])
         P_bar = np.concatenate([extra, P_pca_bar])
         P = P_bar * 1e5
         n_extra = extra.size
@@ -733,7 +741,7 @@ class OpacityTable:
         # Read only this block of the (memory-mapped) rows.
         r0, r1 = sel.min(), sel.max() + 1
         total = np.zeros((T.size, P.size, lam.size))
-        for name in tqdm.tqdm(list(species) + list(cia),
+        for name in tqdm.tqdm(list(species) + list(cia or ()),
                               desc='PCA tables',
                               disable=not verbose):
             prefix = names.get(name, name)
@@ -768,11 +776,11 @@ class OpacityTable:
         meta = dict(source='pca',
                     pca_dir=paths.portable_path(pca_dir),
                     species=list(species),
-                    cia=list(cia),
+                    cia=list(cia or ()),
                     chem_file=paths.portable_path(chem_file),
                     wno_file=paths.portable_path(wno_file),
                     wl_range_um=list(wl_range_um),
-                    stride=stride,
+                    stride=int(stride or 1),
                     resolution=resolution,
                     rayleigh=rayleigh,
                     extra_low_p_bar=extra.tolist())
@@ -972,10 +980,8 @@ def _dat_grid(path):
 def _grid_matches(path, chem):
     """Returns whether a chemistry table is on a .dat table's (T, P) nodes."""
     T, P = _dat_grid(path)
-    return (T.size == chem.temperatures.size and
-            P.size == chem.pressures.size and
-            np.allclose(np.sort(T), chem.temperatures) and
-            np.allclose(np.sort(P), chem.pressures, rtol=1e-4))
+    return (_same_values(np.sort(T), chem.temperatures) and
+            _same_values(np.sort(P), chem.pressures, rtol=1e-4))
 
 
 # Relative slack on a wavelength window's ends: um -> m (x 1e-6) and back
@@ -1098,9 +1104,12 @@ def _check_sampling(stride, resolution):
     """Checks from_pca / from_prt's stride and resolution.
 
     Raises:
-        ValueError: If stride is given and is not a positive integer, or
-            resolution is given and is not a finite positive number.
+        ValueError: If both are given, stride is not a positive integer, or
+            resolution is not a finite positive number.
     """
+    if stride is not None and resolution is not None:
+        raise ValueError('pass resolution or stride, not both (got '
+                         f'resolution={resolution!r}, stride={stride!r})')
     if stride is not None and (isinstance(stride, bool) or
                                not float(stride).is_integer() or stride < 1):
         raise ValueError(f'stride must be a positive integer, not {stride!r}')
@@ -1108,6 +1117,20 @@ def _check_sampling(stride, resolution):
                                        resolution > 0):
         raise ValueError(
             f'resolution must be a positive number, not {resolution!r}')
+
+
+def _extra_low_pressures(extra_low_p_bar, top_bar):
+    """Returns the extra pressure nodes [bar] above a table's top, sorted.
+
+    Raises:
+        ValueError: If a value is not finite and positive, or one repeats.
+    """
+    extra = np.asarray(extra_low_p_bar, float).reshape(-1)
+    if (not np.all(np.isfinite(extra)) or np.any(extra <= 0) or
+            np.unique(extra).size != extra.size):
+        raise ValueError('extra_low_p_bar must be finite, positive pressures '
+                         f'[bar] without repeats, got {extra.tolist()}')
+    return np.sort(extra[extra < top_bar])
 
 
 def _interp_log10_lambda(arr, lam_from, lam_to):
@@ -1127,6 +1150,9 @@ def _interp_log10_lambda(arr, lam_from, lam_to):
     return 10.0**out.reshape(arr.shape[:-1] + (lam_to.size,))
 
 
+# A .dat wavelength grid within this fraction of a pixel (in ln lambda) of
+# an exact ln-uniform grid is snapped onto it.
+_SNAP_PIXEL_FRACTION = 0.01
 # Wavelengths [m] above this are taken to be in other units (um, nm).
 _MAX_PLAUSIBLE_LAMBDA_M = 1e-2
 # Longest wavelength [m] taken without a note (beyond: maybe cm).
@@ -1352,8 +1378,6 @@ class _PRTBuild:
         # every step-th (a constant resolution: the grid is ln-uniform).
         ref = next(iter(self.lines.values()))
         start, stop = ref.window(wl_range_um)
-        if resolution is not None and stride is not None:
-            raise ValueError('pass resolution or stride, not both')
         _check_sampling(stride, resolution)
         if resolution is not None:
             step = max(1, int(round(ref.resolution / float(resolution))))
@@ -1391,9 +1415,7 @@ class _PRTBuild:
         # ---- (T, P) nodes: the first species', optionally trimmed in T,
         # plus extra pressures above the top.
         T = ref.temperatures[_t_range_nodes(ref.temperatures, T_range)]
-        extra = np.asarray(
-            sorted(p for p in extra_low_p_bar if p < ref.pressures_bar[0]),
-            float)
+        extra = _extra_low_pressures(extra_low_p_bar, ref.pressures_bar[0])
         self.temperatures = T
         self.pressures = np.concatenate([extra, ref.pressures_bar]) * 1e5
         self.shape = (T.size, self.pressures.size, wn.size)

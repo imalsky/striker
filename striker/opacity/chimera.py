@@ -152,9 +152,12 @@ def _ascending_order(grid, path, what):
     """Returns the sort order of a grid, or None if it is already ascending.
 
     Raises:
-        ValueError: If the grid repeats a value.
+        ValueError: If the grid has a non-finite value or repeats a value.
     """
     grid = np.asarray(grid)
+    if not np.all(np.isfinite(grid)):
+        raise ValueError(f'{path}: {what} must be finite, got '
+                         f'{int(np.sum(~np.isfinite(grid)))} NaN or inf')
     if np.all(np.diff(grid) > 0):
         return None
     order = np.argsort(grid, kind='stable')
@@ -164,10 +167,12 @@ def _ascending_order(grid, path, what):
 
 
 def _check_ascending(grid, what):
-    """Raises ValueError unless a grid is strictly ascending."""
-    if np.any(np.diff(np.asarray(grid, float)) <= 0):
-        raise ValueError(f'{what} must be strictly ascending (sort them, '
-                         'and the matching table axis)')
+    """Raises ValueError unless a grid is finite and strictly ascending."""
+    grid = np.asarray(grid, float)
+    if not np.all(np.isfinite(grid)) or np.any(np.diff(grid) <= 0):
+        raise ValueError(f'{what} must be finite and strictly ascending '
+                         f'(sort them, and the matching table axis), got '
+                         f'{grid[:6].tolist()}')
 
 
 class Chem:
@@ -314,9 +319,6 @@ CIA_FILE_COLUMNS = [
     ('O2', 'N2'),
     ('O2', 'O2'),
 ]
-_CIA_COLUMN_INDEX = {
-    frozenset(pair): i for i, pair in enumerate(CIA_FILE_COLUMNS)
-}
 
 # Older 8-pair CIA files (e.g. the R=1e6 opacCIA_hires.dat), in
 # totalopac_log10.c's fscanf order: lambda, H-e- ('Hel'), He-H, CH4-CH4,
@@ -420,6 +422,9 @@ class CIA:
             KeyError: If a pair's species is not in chem.
         """
         _check_ascending(pressures, 'CIA pressures')
+        if npres != len(pressures):
+            raise ValueError(f'npres={npres} but {len(pressures)} pressures '
+                             'were given')
         check_text_file(filepath)
         with open(filepath, encoding='utf-8') as f:
             header_temps = f.readline().split()
@@ -502,6 +507,7 @@ class CIA:
                 raise ValueError(
                     f'{filepath}: no CIA block at {missing[:6]} K (it has '
                     f'{block_temps.tolist()[:12]} K)')
+            _check_ascending(want, 'CIA temperatures')
             sel = np.array([k[0] for k in pick])
             block_temps, opac_temp = block_temps[sel], opac_temp[sel]
             ntemp = sel.size
@@ -513,6 +519,18 @@ class CIA:
         # weighted by both species' number densities (abundance * P / (kB*T)),
         # following the per-pair loop in totalopac.c's TotalOpac().
         self.opac = np.zeros((ntemp, npres, nlambda))
+        # The tolerances of OpacityTable.from_dat's chemistry-grid match.
+        for axis, given, rtol in (('pressures', pressures, 1e-4),
+                                  ('temperatures', self.temperatures, 1e-5)):
+            nodes = getattr(chem, axis, None)
+            if nodes is not None and not (
+                    np.shape(nodes) == np.shape(given) and
+                    np.allclose(nodes, given, rtol=rtol, atol=0.0)):
+                raise ValueError(
+                    f'CIA {axis} {np.asarray(given)[:6].tolist()} differ '
+                    f"from the chemistry table's "
+                    f'{np.asarray(nodes)[:6].tolist()}: the abundances would '
+                    'be applied at the wrong nodes')
         for cia_pair in cia_pairs:
             species1, species2 = cia_pair.split('-')
             key = frozenset((species1, species2))
@@ -525,6 +543,12 @@ class CIA:
             # (pressure, temperature) number-density grids
             x1, x2 = (_cia_partner(chem, sp, cia_pair)
                       for sp in (species1, species2))
+            if x1.shape != (npres, ntemp) or x2.shape != x1.shape:
+                raise ValueError(
+                    f'CIA pair {cia_pair!r}: the abundances have shape '
+                    f'{x1.shape}, but the pressures and temperatures given '
+                    f'make ({npres}, {ntemp}); chem must be on the same '
+                    'ascending (pressure, temperature) nodes')
             n1 = x1 * pressures[:, None] / (constants.K_B *
                                             self.temperatures[None, :])
             n2 = x2 * pressures[:, None] / (constants.K_B *
@@ -709,11 +733,11 @@ def check_abundance(key, grid, chem=None):
     interpolation floored is still caught.
 
     Raises:
-        ValueError: If an abundance is negative or above 1.
+        ValueError: If an abundance is negative, above 1 or NaN.
     """
     lo, hi = getattr(chem, 'ranges', {}).get(key) or (float(np.min(grid)),
                                                        float(np.max(grid)))
-    if lo < 0 or hi > 1 + 1e-6:
+    if not (0 <= lo and hi <= 1 + 1e-6):  # False for NaN too
         where = getattr(chem, 'path', None)
         raise ValueError(
             f'{key!r} abundances run {lo:.3g} to {hi:.3g}' +

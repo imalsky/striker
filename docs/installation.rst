@@ -10,7 +10,8 @@ striker needs Python 3.10 or later. From a clone of the repository:
    pip install -e .            # add [test] for pytest, [tables] for pandas
 
 The dependencies are ``jax`` 0.12 (>= 0.12.1) (``jax[cuda12]`` for NVIDIA GPUs),
-``numpy``, ``matplotlib``, ``h5py`` and ``tqdm``. Building opacity tables from
+``numpy``, ``matplotlib``, ``h5py``, ``tqdm`` and ``filelock`` (JAX's
+compilation cache needs it). Building opacity tables from
 raw files also needs ``pandas`` (``pip install -e .[tables]``).
 
 On Apple silicon, run with ``JAX_PLATFORMS=cpu``: JAX's Metal backend has no

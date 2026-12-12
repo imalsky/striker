@@ -147,22 +147,24 @@ class Cloud:
         """Returns the (nw,) single-scattering albedo, in [0, 1].
 
         Raises:
-            ValueError: If any value is outside [0, 1].
+            ValueError: If any value is outside [0, 1] or not finite.
         """
         a = _spectral(self.albedo, wavelength_um)
-        if np.any(a < 0) or np.any(a > 1):
-            raise ValueError(f'{self.name}: albedo must be in [0, 1]')
+        if not np.all((a >= 0) & (a <= 1)):  # False for NaN too
+            raise ValueError(f'{self.name}: albedo must be in [0, 1] and '
+                             f'finite, got min {np.min(a)}, max {np.max(a)}')
         return a
 
     def asymmetry_on(self, wavelength_um):
         """Returns the (nw,) asymmetry parameter, in [-1, 1].
 
         Raises:
-            ValueError: If any value is outside [-1, 1].
+            ValueError: If any value is outside [-1, 1] or not finite.
         """
         g = _spectral(self.asymmetry, wavelength_um)
-        if np.any(np.abs(g) > 1):
-            raise ValueError(f'{self.name}: asymmetry must be in [-1, 1]')
+        if not np.all(np.abs(g) <= 1):  # False for NaN too
+            raise ValueError(f'{self.name}: asymmetry must be in [-1, 1] and '
+                             f'finite, got min {np.min(g)}, max {np.max(g)}')
         return g
 
     def spectrum_on(self, wavelength_um):
@@ -231,10 +233,19 @@ class BinnedCloud:
             (ext, albedo, asymmetry), each (nbin, nw); nbin may be 0.
 
         Raises:
-            ValueError: If table_wavelength_um is not ascending.
+            ValueError: If table_wavelength_um is not ascending, or ext,
+                albedo and asymmetry do not all have the shape
+                (nbin, len(table_wavelength_um)).
         """
         w = np.asarray(wavelength_um, float)
         tw = np.asarray(self.table_wavelength_um, float)
+        shapes = [np.shape(t) for t in (self.ext, self.albedo, self.asymmetry)]
+        if len(set(shapes)) > 1 or (shapes[0][0] and shapes[0][1:] !=
+                                    tw.shape):
+            raise ValueError(
+                f'{self.name}: ext, albedo and asymmetry have shapes '
+                f'{shapes}; each must be (nbin, {tw.size}), one column per '
+                'table wavelength')
         if tw.size > 1:
             checks.check_ascending(f'{self.name}: table_wavelength_um', tw)
         if w.size and tw.size:
@@ -566,6 +577,10 @@ def prepare(clouds, T, P, wavelength_um):
         if isinstance(c, BinnedCloud):
             f, b = c.field_on(T, P), np.asarray(c.bin, int)
             tabs = c.tables_on(w)
+            if b.size and (b.min() < 0 or b.max() >= tabs[0].shape[0]):
+                raise ValueError(
+                    f'{c.name}: bin indices {b.min()} to {b.max()} are '
+                    f'outside its {tabs[0].shape[0]} table rows')
             sa = sg = np.ones(np.shape(T))
         else:
             f, b = c.field_on(T, P), np.zeros(np.shape(T), int)
@@ -587,6 +602,9 @@ def prepare(clouds, T, P, wavelength_um):
                        albedo_scale=np.stack([p[3] for p in parts]),
                        asymmetry_scale=np.stack([p[4] for p in parts]),
                        names=[c.name for c in cloud_list])
+
+
+_G0_WEIGHTINGS = ('scattering', 'extinction')
 
 
 def cell_optics(fields, bins, albedo_scale, asymmetry_scale, ext, albedo,
@@ -616,7 +634,14 @@ def cell_optics(fields, bins, albedo_scale, asymmetry_scale, ext, albedo,
         (k_ext, k_sca, g_sum), each (...cells..., ...batch...): the summed
         extinction [1/m], the summed scattering [1/m], and the sum over
         clouds of g weighted as g0_weighting says [1/m].
+
+    Raises:
+        ValueError: If g0_weighting is neither 'scattering' nor
+            'extinction'.
     """
+    if g0_weighting not in _G0_WEIGHTINGS:
+        raise ValueError(f'g0_weighting must be one of {_G0_WEIGHTINGS}, '
+                         f'not {g0_weighting!r}')
     batch = ext.ndim - 2
 
     def cells(a):

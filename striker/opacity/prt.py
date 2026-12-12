@@ -277,8 +277,9 @@ class LineFile:
 
         Raises:
             ValueError: If the file isn't a pRT line-by-line table, its
-                grids aren't ascending, or its temperature grid depends on
-                pressure (not supported).
+                grids aren't finite and ascending, its wavenumbers aren't
+                positive, or its temperature grid depends on pressure (not
+                supported).
         """
         with _open(path) as f:
             missing = {'xsecarr', 'bin_edges', 'p', 't'} - set(f.keys())
@@ -306,11 +307,16 @@ class LineFile:
         if shape != expected:
             raise ValueError(f'{path}: xsecarr has shape {shape}, the grids '
                              f'(nP, nT, nwn) = {expected}')
-        for name in ('pressures_bar', 'temperatures'):
-            if np.any(np.diff(getattr(table, name)) <= 0):
-                raise ValueError(f'{path}: {name} is not ascending')
-        if np.any(np.diff(table.wavenumbers) < 0):
-            raise ValueError(f'{path}: wavenumbers are not ascending')
+        # The last wavenumber edge may repeat (see OpacityTable.from_prt).
+        for name, strict in (('pressures_bar', True), ('temperatures', True),
+                             ('wavenumbers', False)):
+            checks.check_ascending(f'{path}: {name}',
+                                   getattr(table, name),
+                                   strict=strict)
+        if table.wavenumbers[0] <= 0:
+            raise ValueError(
+                f'{path}: wavenumbers start at {table.wavenumbers[0]:g} '
+                'cm^-1; they must be positive (wavelength = 1e4 / wavenumber)')
         return table
 
     @property

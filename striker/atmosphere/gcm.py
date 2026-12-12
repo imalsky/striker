@@ -197,7 +197,9 @@ class Atmosphere:
         thick there, which clips their transit depths and emission (the
         transmission backend warns). The new levels continue the grid's top
         spacing upward until every column has gained at least scale_heights
-        scale heights. Each column stays isothermal at its own top
+        scale heights (a drop of ln P of at least scale_heights; with
+        g = GM / r^2 the scale height grows with height, and the extension
+        is sized for that). Each column stays isothermal at its own top
         temperature, with P falling hydrostatically: dz = (R T / g) d ln P,
         with g constant or GM / r^2 as meta says (meta gas_constant with
         gravity, or mass with r_bottom); without them, each column's scale
@@ -211,12 +213,15 @@ class Atmosphere:
           zero, so 'barotropic' is the same as 'isothermal': pass
           zero_top_winds=False to carry real winds up.)
 
-        Clouds are clear above the old top (zero extinction); native_top_z
-        is unchanged, so the opacity-range check ignores the new cells.
+        Clouds are clear above the old top (zero extinction). native_top_z
+        is unchanged: where the atmosphere has one (the readers set it), the
+        opacity-range check ignores the new cells; where it is None, that
+        check sees them.
 
         Args:
-            scale_heights: How far to extend, in scale heights at the top
-                (of the column with the largest one).
+            scale_heights: How far to extend: every column's ln P drops by at
+                least this much (sized by the column with the largest scale
+                height at the top).
             kind: 'isothermal' or 'barotropic'.
 
         Returns:
@@ -224,7 +229,8 @@ class Atmosphere:
 
         Raises:
             ValueError: For an unknown kind, scale_heights not finite and
-                positive, or fewer than two levels.
+                positive, fewer than two levels, or (with g = GM / r^2) more
+                scale heights than a column holds up to infinity.
         """
         if kind not in ('isothermal', 'barotropic'):
             raise ValueError("kind must be 'isothermal' or 'barotropic', not "
@@ -241,24 +247,38 @@ class Atmosphere:
         meta = self.meta
         R, g, mass = (meta.get(k) for k in ('gas_constant', 'gravity', 'mass'))
         r_bottom = meta.get('r_bottom')
+        gm_gravity = (R is not None and g is None and mass is not None and
+                      r_bottom is not None)
         if R is not None and g is not None:
             h_top = R * t_top / g
-        elif R is not None and mass is not None and r_bottom is not None:
+            height = scale_heights * h_top
+        elif gm_gravity:
             r_top = r_bottom + z[0]
-            h_top = R * t_top * r_top**2 / (constants.G * mass)
+            gm = constants.G * mass
+            h_top = R * t_top * r_top**2 / gm
+            # g falls with height, so a scale height grows: the extension
+            # that drops ln P by scale_heights solves
+            # GM / (R T) (1 / r_top - 1 / (r_top + height)) = scale_heights.
+            frac = scale_heights * h_top / r_top
+            if np.any(frac >= 1.0):
+                raise ValueError(
+                    f'extend_top: scale_heights={scale_heights:g} cannot be '
+                    'reached: with g = GM / r^2 a column drops ln P by at '
+                    f'most r / H = {np.min(r_top / h_top):.4g} going up to '
+                    'infinity (hot or light for this mass); ask for fewer '
+                    'scale heights')
+            height = scale_heights * h_top / (1.0 - frac)
         else:
             # Each column's top layer: H = dz / d ln P at its mean T, scaled
             # to the top level's T.
             t_layer = 0.5 * (T[..., 0] + T[..., 1])
             h_top = dz / np.log(P[..., 1] / P[..., 0]) * t_top / t_layer
-        n_new = int(np.ceil(scale_heights * np.max(h_top) / dz))
+            height = scale_heights * h_top
+        n_new = int(np.ceil(np.max(height) / dz))
         # (n_new,) new altitudes above the old top, highest first.
         dz_new = dz * np.arange(n_new, 0, -1, dtype=float)
-        if R is not None and g is None and mass is not None and (r_bottom
-                                                                 is not None):
+        if gm_gravity:
             # g = GM / r^2, integrated exactly: d ln P = -GM / (R T) d(-1/r).
-            r_top = r_bottom + z[0]
-            gm = constants.G * mass
             dlnp = gm / (R * t_top[..., None]) * (1.0 / r_top - 1.0 /
                                                   (r_top + dz_new))
         else:
@@ -437,7 +457,12 @@ def _check_cloud_shape(cloud, shape):
                              f'{np.shape(a)}; the atmosphere is {shape}')
     if isinstance(cloud, clouds_lib.BinnedCloud) and np.size(cloud.bin):
         b = np.asarray(cloud.bin)
-        if b.min() < 0 or b.max() >= np.shape(cloud.ext)[0]:
+        n_rows = np.shape(cloud.ext)[0]
+        # A table with no rows is allowed while there is no extinction
+        # (clouds.prepare leaves such a cloud out).
+        if n_rows == 0 and not np.any(np.asarray(cloud.field) != 0):
+            return
+        if b.min() < 0 or b.max() >= n_rows:
             raise ValueError(f'cloud {cloud.name!r}: bin indices '
                              f'{b.min()}..{b.max()} are outside its '
                              f'{np.shape(cloud.ext)[0]} table rows')
@@ -718,6 +743,14 @@ def _warn_outside(value, what, bounds, hint, once=False):
         _logger.warning(*args)
 
 
+def _check_n_levels(n_levels, caller, or_none=''):
+    """Raises ValueError unless n_levels is an integer >= 2 (not a bool)."""
+    if (isinstance(n_levels, bool) or
+            not isinstance(n_levels, (int, np.integer)) or n_levels < 2):
+        raise ValueError(f'{caller}: n_levels must be an integer >= 2'
+                         f'{or_none}, not {n_levels!r}')
+
+
 def _fort7_value(p7, key, path, what, positive=False):
     """Returns a required numeric fort.7 value, or raises a clear error.
 
@@ -729,8 +762,8 @@ def _fort7_value(p7, key, path, what, positive=False):
         positive: Also require a finite value > 0.
 
     Raises:
-        ValueError: If key is missing or not a number, or positive is True
-            and the value is not finite and positive.
+        ValueError: If key is missing, not a number or not finite, or
+            positive is True and the value is not > 0.
     """
     if key not in p7:
         raise ValueError(f'{path}: no {key} ({what}); read_rm needs it. Is '
@@ -738,10 +771,33 @@ def _fort7_value(p7, key, path, what, positive=False):
     v = p7[key]
     if isinstance(v, str):
         raise ValueError(f'{path}: {key} = {v!r} is not a number ({what})')
-    if positive and not (np.isfinite(v) and v > 0):
+    if not np.isfinite(v):
+        raise ValueError(f'{path}: {key} = {v:g} is not finite ({what})')
+    if positive and v <= 0:
         raise ValueError(f'{path}: {key} = {v:g}, but it must be a positive '
                          f'number ({what})')
     return v
+
+
+def _rm_cloud_settings(p7, fort7):
+    """Returns (MTLX, AERLAYERS, metallicity [x solar]) for rm_cloud_tau.
+
+    Raises:
+        ValueError: If MTLX or AERLAYERS is missing, not a number or not
+            positive, AERLAYERS is not a whole number, or METALLICITY is
+            present but not a finite number.
+    """
+    mtlx = _fort7_value(p7, 'MTLX', fort7, "the clouds' metallicity "
+                        'multiplier', positive=True)
+    layers = _fort7_value(p7, 'AERLAYERS', fort7,
+                          'the number of levels a cloud spans',
+                          positive=True)
+    if layers != int(layers):
+        raise ValueError(f'{fort7}: AERLAYERS = {layers:g} must be a whole '
+                         'number of levels')
+    dex = (_fort7_value(p7, 'METALLICITY', fort7, 'metallicity [dex]')
+           if 'METALLICITY' in p7 else 0.0)
+    return mtlx, int(layers), 10.0**dex
 
 
 # ------------------------------------------------------ fort-file reading
@@ -1240,7 +1296,8 @@ def columns_on_levels(z_nat,
     Args:
         z_nat: (..., n) native altitudes [m], top level first.
         ln_p: (..., n) ln of the native pressures [Pa].
-        zq: (nq,) altitudes [m], in the frame of z_nat, in any order.
+        zq: (nq,) altitudes [m], in the frame of z_nat, descending (the
+            floor on ln P that keeps P increasing with depth assumes it).
         temperature: (..., n) temperature [K].
         *others: (..., n) further fields linear in altitude (winds).
         gas_constant: Specific gas constant [J/kg/K], a scalar or an array
@@ -1477,11 +1534,7 @@ def read_rm(run_dir,
     if os.path.isfile(run_dir):
         raise ValueError(f'{run_dir} is a file: run_dir must be the '
                          'directory holding fort.7 / fort.26 / fort.50')
-    if (isinstance(n_levels, bool) or not isinstance(n_levels,
-                                                     (int, np.integer)) or
-            n_levels < 2):
-        raise ValueError(
-            f'read_rm: n_levels must be an integer >= 2, not {n_levels!r}')
+    _check_n_levels(n_levels, 'read_rm')
     if not (clouds is True or clouds is False or
             (isinstance(clouds, str) and clouds == 'auto')):
         raise ValueError(
@@ -1582,18 +1635,15 @@ def read_rm(run_dir,
             # g = GA (RADEA / r)^2, as the gas's hydrostatics do.
             g_cloud = (grav * (radea / (radea + z_nat))**2
                        if vary_gravity else grav)
-            tau = rm_clouds.rm_cloud_tau(
-                T,
-                sigma * surfp_bar,
-                gravity=g_cloud,
-                gas_constant=gascon,
-                molef=molef,
-                mtlx=_fort7_value(p7, 'MTLX', fort7,
-                                  'the clouds\' metallicity multiplier'),
-                aerosol_layers=int(
-                    _fort7_value(p7, 'AERLAYERS', fort7,
-                                 'the number of levels a cloud spans')),
-                met_x_solar=10.0**p7.get('METALLICITY', 0.0))
+            mtlx, aerosol_layers, met_x_solar = _rm_cloud_settings(p7, fort7)
+            tau = rm_clouds.rm_cloud_tau(T,
+                                         sigma * surfp_bar,
+                                         gravity=g_cloud,
+                                         gas_constant=gascon,
+                                         molef=molef,
+                                         mtlx=mtlx,
+                                         aerosol_layers=aerosol_layers,
+                                         met_x_solar=met_x_solar)
             cloud_list = rm_clouds.binned_clouds(
                 tau,
                 z_nat,
@@ -2018,6 +2068,9 @@ def _sum_up_from_bottom(layers, xp):
     return xp.concatenate([total, xp.zeros(total.shape[:-1] + (1,))], axis=-1)
 
 
+# Relative slack on comparing p_ref_bar with a column's top pressure.
+_P_REF_TOL = 1e-12
+
 # The coldest temperature rebuild_hydrostatic accepts [K].
 _MIN_REBUILD_T = 1e-3
 
@@ -2164,6 +2217,18 @@ def _rebuild_anchor(atm, meta, p_ref_bar, r_ref, scale):
         return default[0], float(r_ref), True
     _require_positive(p_ref_bar, 'p_ref_bar')
     p_ref = float(p_ref_bar) * PA_PER_BAR
+    top = P[..., 0]
+    if np.any(p_ref < top * (1 - _P_REF_TOL)):
+        i, j = np.unravel_index(np.argmax(top), top.shape)
+        raise ValueError(
+            f'rebuild_hydrostatic: p_ref_bar={p_ref_bar:g} is above the top '
+            f'of {int(np.sum(p_ref < top * (1 - _P_REF_TOL)))} column(s); '
+            f'the worst is lat index {i}, lon index {j} (lat '
+            f'{np.asarray(atm.lat)[i]:g}, lon {np.asarray(atm.lon)[j]:g}), '
+            f'whose top is {top[i, j] / PA_PER_BAR:.4g} bar. No radius can '
+            'be placed above a column. Use p_ref_bar >= '
+            f'{top.max() / PA_PER_BAR:.4g} bar, or build the atmosphere '
+            'with a lower top pressure')
     if r_ref is None and default[1] is not None:
         # The current atmosphere's mean radius at p_ref.
         T = np.asarray(atm.temperature, float)
@@ -2253,7 +2318,8 @@ def rebuild_hydrostatic(atm,
         gravity: Constant gravity [m/s^2]; default atm.meta's (set by
             read_rm and read_tp_table(gravity=...)). Given here, it replaces
             a meta['mass'].
-        p_ref_bar: Reference pressure [bar] (default: see above).
+        p_ref_bar: Reference pressure [bar] (default: see above). It must
+            not lie above any column's top (the pressure of its level 0).
         r_ref: Radius [m] at p_ref_bar. Default: the atmosphere's own (with
             a p_ref_bar given here, the mean radius of that pressure over
             the columns of atm).
@@ -2266,15 +2332,13 @@ def rebuild_hydrostatic(atm,
     Raises:
         ValueError: If the temperature has the wrong shape or is not
             positive, gas_constant, gravity, p_ref_bar or r_ref is not
-            positive, r_ref is given without a reference pressure, or only
+            positive, p_ref_bar lies above the top of any column, r_ref is
+            given without a reference pressure, or only
             one of the gas constant and gravity (or mass) is known. With
             neither, R / g is measured from atm's own columns.
     """
-    if n_levels is not None and (isinstance(n_levels, bool) or
-                                 not isinstance(n_levels, (int, np.integer))
-                                 or n_levels < 2):
-        raise ValueError(f'rebuild_hydrostatic: n_levels must be an integer '
-                         f'>= 2 (or None: as atm), not {n_levels!r}')
+    if n_levels is not None:
+        _check_n_levels(n_levels, 'rebuild_hydrostatic', ' (or None: as atm)')
     kept, dropped = _rebuildable_clouds(getattr(atm, 'clouds', None) or [])
     if dropped:
         _logger.warning(
@@ -2799,6 +2863,11 @@ def read_tp_table(source,
     if np.ndim(mu) != 0:
         raise ValueError('mu must be a scalar')
     _check_table_planet(r_planet, gravity, mass, mu, omega)
+    _check_n_levels(n_levels, 'read_tp_table')
+    for name, value in (('p_bottom_bar', p_bottom_bar), ('p_ref_bar',
+                                                          p_ref_bar)):
+        if value is not None:
+            _require_positive(value, f'{name} [bar]')
     cols, units = _table_columns(source, delimiter)
     _check_table_units(cols, units)
     lat, lon = np.unique(cols['lat']), np.unique(cols['lon'])

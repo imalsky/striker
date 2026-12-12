@@ -11,6 +11,8 @@ import logging
 import numpy as np
 import pytest
 
+import test_gcm
+from striker.atmosphere import clouds as clouds_lib
 from striker.atmosphere import gcm
 from striker.utils import log
 from striker import opacity
@@ -633,3 +635,88 @@ def test_with_temperature_written_extension_is_checked():
     # (The rebuilt grid has a new extension of its own above the columns.)
     assert cooled.native_mask[cooled.temperature < 60].any()
     assert not hotter.native_mask[hotter.temperature < 60].any()
+
+
+# ------------------------------------------- reference pressure, extension
+def test_with_temperature_refuses_p_ref_above_the_top():
+    """Checks a p_ref_bar above the columns' tops is refused, not clamped."""
+    atm = _read(_table())
+    top_bar = atm.pressure[..., 0].max() / 1e5
+    with pytest.raises(ValueError, match='above the top') as err:
+        atm.with_temperature(atm.temperature, p_ref_bar=top_bar / 100.0)
+    assert 'lat index' in str(err.value) and 'Use p_ref_bar >=' in str(
+        err.value)
+    # At the deepest column top itself it is allowed.
+    atm.with_temperature(atm.temperature, p_ref_bar=top_bar)
+
+
+@pytest.mark.parametrize('scale_heights', [5.0, 20.0])
+def test_extend_top_gains_the_scale_heights_with_varying_gravity(
+        scale_heights):
+    """Checks every column drops ln P by >= scale_heights with g = GM / r^2."""
+    atm = _read(_table(), gravity=None, mass=4e26)
+    ext = atm.extend_top(scale_heights)
+    drop = np.log(atm.pressure[..., 0] / ext.pressure[..., 0])
+    assert drop.min() >= scale_heights
+    # ... and not more than one level's worth beyond the largest request.
+    assert drop.min() < scale_heights + 0.5
+
+
+def test_extend_top_refuses_more_scale_heights_than_a_column_holds():
+    """Checks an extension that g = GM / r^2 cannot reach is refused."""
+    atm = _read(_table(), gravity=None, mass=4e26)
+    with pytest.raises(ValueError, match='cannot be reached'):
+        atm.extend_top(500.0)
+
+
+def test_validate_allows_an_empty_binned_cloud_without_extinction():
+    """Checks a BinnedCloud with no table rows and no field passes validate."""
+    atm = _read(_table())
+    empty = clouds_lib.BinnedCloud(field=np.zeros(atm.shape),
+                                   bin=np.zeros(atm.shape, int),
+                                   ext=np.zeros((0, 3)),
+                                   albedo=np.zeros((0, 3)),
+                                   asymmetry=np.zeros((0, 3)),
+                                   table_wavelength_um=[1.0, 2.0, 3.0])
+    dataclasses.replace(atm, clouds=[empty]).validate(
+        check_substellar_point=False)
+    empty.field = np.ones(atm.shape)
+    with pytest.raises(ValueError, match='table rows'):
+        dataclasses.replace(atm, clouds=[empty]).validate(
+            check_substellar_point=False)
+
+
+@pytest.mark.parametrize('kw, match', [
+    (dict(n_levels=0), 'n_levels'),
+    (dict(n_levels=2.5), 'n_levels'),
+    (dict(n_levels=True), 'n_levels'),
+    (dict(p_bottom_bar=np.nan), 'p_bottom_bar'),
+    (dict(p_bottom_bar=-1.0), 'p_bottom_bar'),
+    (dict(p_ref_bar=np.nan), 'p_ref_bar'),
+])
+def test_table_levels_and_reference_pressures_are_checked(kw, match):
+    """Checks read_tp_table names a bad n_levels, p_bottom_bar or p_ref_bar."""
+    with pytest.raises(ValueError, match=match):
+        _read(_table(), **kw)
+
+
+@pytest.mark.parametrize('extra, match', [
+    (' MTLX = -1,\n', 'MTLX'),
+    (' MTLX = 0,\n', 'MTLX'),
+    (' AERLAYERS = 0,\n', 'AERLAYERS'),
+    (' AERLAYERS = 2.7,\n', 'whole number'),
+    (" METALLICITY = 'abc',\n", 'METALLICITY'),
+    (' METALLICITY = NaN,\n', 'METALLICITY'),
+])
+def test_rm_cloud_settings_in_fort7_are_checked(tmp_path, extra, match):
+    """Checks read_rm refuses cloud settings that would give no clouds."""
+    key = extra.split('=')[0].strip()
+    run = tmp_path / 'run'
+    test_gcm._write_run(run, ' MOLEF = 1e-7, 4e-8,\n  0.0, 0.0,\n' + extra,
+                        drop=(key, ))
+    test_gcm._write_mie_tables(tmp_path / 'mie', ['KCl', 'ZnS'])
+    with pytest.raises(ValueError, match=match):
+        gcm.read_rm(run,
+                    n_levels=10,
+                    cloud_data_dir=tmp_path / 'mie',
+                    clouds=True)
