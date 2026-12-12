@@ -826,14 +826,15 @@ def raystrike_tau_batches(pressure,
     else:
         raise ValueError(f"shell must be 'c', 'mid' or 'linear', not {shell!r}")
     average = shell != 'linear'
+    # float64: the shells' geometric means sqrt(P_k P_k+1), and P0^2 below,
+    # underflow float32 below about 1e-19 Pa.
+    pressure = np.asarray(pressure, float)
     if shell == 'mid':
         # Prepend a level above the top, so the C averaging of "levels k and
         # k+1" on the padded arrays is levels k-1 and k of the real ones
         # (winds: level k-1, the upper level of the pair, as 'c' takes
         # level k).
-        # (float64: P0^2 underflows float32 below about 1e-19 Pa.)
-        pressure, temperature = np.asarray(pressure, float), np.asarray(
-            temperature)
+        temperature = np.asarray(temperature)
         vel_ew, vel_ns = np.asarray(vel_ew), np.asarray(vel_ns)
         p_top = pressure[..., :1]**2 / pressure[..., 1:2]
         pressure = np.concatenate([p_top, pressure], axis=-1)

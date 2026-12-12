@@ -206,8 +206,10 @@ def test_band_refuses_a_zero_wavelength():
         pc.band(0.0, 2.0)
 
 
-def test_raystrike_mid_shell_extrapolates_the_top_pressure_in_float64():
-    """P0^2 / P1 underflowed float32 for P0 < 1e-19 Pa: NaN optical depths."""
+@pytest.mark.parametrize('shell', ['mid', 'c', 'linear'])
+def test_raystrike_takes_pressure_products_in_float64(shell):
+    """P0^2 / P1 ('mid') and the shells' sqrt(P_k P_k+1) underflowed
+    float32 for P0 < 1e-19 Pa: NaN optical depths."""
     lat, lon = np.array([-45.0, 45.0]), np.arange(4) * 90.0
     alt = np.array([1e6, 5e5, 0.0])
     tab = r11._line_table(nw=4)
@@ -219,5 +221,5 @@ def test_raystrike_mid_shell_extrapolates_the_top_pressure_in_float64():
     tau = raystrike.build_raystrike_tau(
         pressure, temperature, wind, wind, lat, lon, r11.R0,
         ft.ds_from_alt(alt), np.asarray(tab.wavelength_um) * 1e-6, tab,
-        tab.log10_kappa, 90.0, 270.0, shell='mid')
+        tab.log10_kappa, 90.0, 270.0, shell=shell)
     assert all(np.isfinite(np.asarray(t)).all() for t in tau)
