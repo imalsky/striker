@@ -561,16 +561,15 @@ class Emission3D:
 
     def _kernel_flux_bwd(self, args, cotangent):
         """The gradient of the kernel path: jax.vjp of the plain-JAX path,
-        recomputed here. The table gets no gradient (None)."""
-        *fields, arrs = args
+        recomputed here, for the state's fields and the provider's arrays."""
 
-        def plain(*state):
-            thermal, _, limb, _, _ = self._jax_flux(*state, arrs, None, None,
-                                                    None, None)
+        def plain(*fields_and_arrs):
+            thermal, _, limb, _, _ = self._jax_flux(*fields_and_arrs, None,
+                                                    None, None, None)
             return thermal, limb
 
-        _, pullback = jax.vjp(plain, *fields)
-        return (*pullback(cotangent), None)
+        _, pullback = jax.vjp(plain, *args)
+        return pullback(cotangent)
 
     def _jax_flux(self, temperature, pressure_pa, altitude, r_planet, arrs,
                   abundances, cloud_top_pa, cloud_state, cloud_arrs,

@@ -152,29 +152,32 @@ def test_jit_vmap_and_lax_map_equal_single_calls(models, atm):
 
 
 def _chi_square(model, target, sigma):
-    def loss(temperature, pressure_pa, altitude, state):
+    def loss(temperature, pressure_pa, altitude, table, state):
         sample = state_lib.AtmosphereState(
             temperature, pressure_pa, state.vel_ew, state.vel_ns, altitude,
             state.r_planet)
-        return jnp.sum(((model.model(sample).fp_fs_ppm - target) / sigma)**2)
+        result = model.model(sample, arrs={**model.arrs, 'tab': table})
+        return jnp.sum(((result.fp_fs_ppm - target) / sigma)**2)
 
     return loss
 
 
 def test_gradients_equal_the_jax_paths(models, atm):
     """A chi-square against another state's spectrum, differentiated with
-    respect to temperature, pressure and altitude, as through the plain-JAX
-    path. (The cotangent depends on the kernel's value, so a sum would not
-    test it.)"""
+    respect to temperature, pressure, altitude and the opacity table, as
+    through the plain-JAX path. (The cotangent depends on the kernel's
+    value, so a sum would not test it. The kernel path gave the table no
+    gradient.)"""
     kernel, plain = models
     state = _state(atm)
     target = jax.jit(plain.model)(_state(atm, 1.04)).fp_fs_ppm
     sigma = 0.05 * jnp.mean(target)
-    args = (state.temperature, state.pressure_pa, state.altitude, state)
+    args = (state.temperature, state.pressure_pa, state.altitude,
+            plain.arrs['tab'], state)
     grads = {}
     for name, model in (('kernel', kernel), ('jax', plain)):
         grads[name] = jax.jit(jax.grad(_chi_square(model, target, sigma),
-                                       argnums=(0, 1, 2)))(*args)
+                                       argnums=(0, 1, 2, 3)))(*args)
     for got, want in zip(grads['kernel'], grads['jax']):
         assert np.all(np.isfinite(got)) and np.abs(want).max() > 0
         assert _peak_rtol(got, want) < GRAD_RTOL
