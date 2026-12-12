@@ -18,6 +18,7 @@ import analytic_emission as ae
 from striker.opacity import table
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
+from striker.retrieval.grid import Grid
 from striker.rt import _cuda, fast_transit
 
 pytestmark = pytest.mark.skipif(
@@ -67,9 +68,8 @@ def _opacity_table(n_pressure=30):
 def _model(atm, opac, dtype=np.float32, **kwargs):
     provider = fast_transit.TableOpacity(opac.log10_kappa, opac.temperatures,
                                          opac.pressures_log10, dtype=dtype)
-    return Emission3D(atm.lat, atm.lon, atm.z.size, ae.R_STAR, T_STAR, PHASES,
-                      opac.wavelength_um, provider, 1.0, dtype=dtype,
-                      chunk=CHUNK, **kwargs)
+    grid = Grid(atm.lat, atm.lon, atm.z.size, PHASES, opac.wavelength_um, 1.0)
+    return Emission3D(grid, ae.R_STAR, T_STAR, provider, chunk=CHUNK, **kwargs)
 
 
 def _state(atm, factor=1.0):

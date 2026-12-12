@@ -1,20 +1,27 @@
 """Settings and input checks shared by the retrieval models.
 
-DopplerSettings groups the Doppler options of Transmission3D and Emission3D
-and checks them when it is built. check_opacity checks an opacity provider
-against a model's precision and wavelength grid. See docs/retrievals.rst.
+DopplerSettings groups the Doppler options of Transmission3D and Emission3D,
+and Starlight the reflected starlight of Emission3D; each checks its values
+when it is built. check_doppler checks Doppler settings against a model's
+wavelengths, and check_opacity an opacity provider. See docs/retrievals.rst.
 """
 import dataclasses
 
 import numpy as np
 
 from striker.rt import doppler as doppler_lib
+from striker.rt import fast_transit
 
-__all__ = ['DopplerSettings', 'DOPPLER_MODES', 'check_opacity']
+__all__ = [
+    'DopplerSettings', 'DOPPLER_MODES', 'STELLAR_ANGLES', 'Starlight',
+    'check_doppler', 'check_opacity'
+]
 
 DOPPLER_MODES = ('off', 'exact', 'first', 'second')
 DEFAULT_VMAX_M_S = 30e3  # fastest line-of-sight speed of hot-Jupiter winds
+STELLAR_ANGLES = ('local', 'phase')
 _PROVIDER_MEMBERS = ('dtype', 'nw', 'pad')
+_PROVIDER_DTYPES = (np.float32, np.float64)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -66,20 +73,90 @@ class DopplerSettings:
                 f'[deg], not {self.ref_phases_deg!r}')
 
 
-def check_opacity(opacity, dtype, wavelength_um):
-    """Checks an opacity provider against a model's precision and wavelengths.
+# eq=False: incident_frac may be an array, whose == is elementwise.
+@dataclasses.dataclass(frozen=True, eq=False)
+class Starlight:
+    """The starlight Emission3D reflects, checked when built.
+
+    The reflected light is spectra.emission's with orbital_distance: only
+    clouds scatter, so a clear atmosphere reflects nothing.
+
+    Attributes:
+      orbital_distance: Star-planet separation [m], finite and positive
+        (the model also needs it above r_star).
+      incident_frac: Factor the starlight is scaled by, in [0, 1]: a number
+        or an (nlat, nlon) array (stored as a read-only float64 copy).
+      stellar_angle: The star's zenith angle in the reflected-light boundary
+        condition: 'local' (each column's own) or 'phase' (the C code's
+        single one), as emission's.
+    """
+    orbital_distance: float
+    incident_frac: float | np.ndarray = 1.0
+    stellar_angle: str = 'local'
+
+    def __post_init__(self):
+        distance = float(self.orbital_distance)
+        if not (np.isfinite(distance) and distance > 0):
+            raise ValueError('orbital_distance [m] must be finite and '
+                             f'positive, not {self.orbital_distance!r}')
+        frac = np.array(self.incident_frac, float)
+        if not np.all((frac >= 0) & (frac <= 1)):
+            raise ValueError('incident_frac must be in [0, 1] (a fraction, '
+                             f'not a percentage), not {self.incident_frac!r}')
+        if self.stellar_angle not in STELLAR_ANGLES:
+            raise ValueError(f'stellar_angle must be one of {STELLAR_ANGLES}, '
+                             f'not {self.stellar_angle!r}')
+        frac.setflags(write=False)
+        object.__setattr__(self, 'orbital_distance', distance)
+        object.__setattr__(self, 'incident_frac', frac)
+
+
+def check_doppler(doppler, wavelength_um):
+    """Checks a model's Doppler settings against its wavelength grid.
+
+    Args:
+      doppler: The model's doppler argument.
+      wavelength_um: (nw,) the model's wavelengths [um].
+
+    Raises:
+      TypeError: If doppler is not a DopplerSettings.
+      ValueError: If, with a mode other than 'off', the grid has fewer than
+        2 wavelengths or is not ln-uniform to the forward code's tolerance
+        (fast_transit.LN_UNIFORM_TOLERANCE): a shift is a whole number of
+        pixels plus a fraction only on such a grid.
+    """
+    if not isinstance(doppler, DopplerSettings):
+        raise TypeError('doppler must be a DopplerSettings, e.g. '
+                        "DopplerSettings(mode='exact', "
+                        f'rotation_period_days=2.0), not {doppler!r}')
+    if doppler.mode == 'off':
+        return
+    deviation = fast_transit.ln_uniform_deviation(wavelength_um)
+    if (np.size(wavelength_um) < 2 or
+            deviation > fast_transit.LN_UNIFORM_TOLERANCE):
+        raise ValueError(
+            'Doppler shifts need an ln-uniform wavelength grid with at least '
+            f'2 values: this one has {np.size(wavelength_um)} and deviates by '
+            f'{deviation:.2g} pixels, more than '
+            f'{fast_transit.LN_UNIFORM_TOLERANCE}. Resample it '
+            "(opacity.OpacityTable.to_ln_uniform) or use mode 'off'")
+
+
+def check_opacity(opacity, wavelength_um):
+    """Checks an opacity provider against a model's wavelengths.
+
+    The model computes in the provider's dtype.
 
     Args:
       opacity: A provider: (temperature, pressure_pa, start, n, abundances=,
         arrs=) -> ln kappa [1/m], with pad(lo, total) and the attributes
         dtype and nw (PCAOpacity, GridOpacity or fast_transit.TableOpacity).
-      dtype: The model's precision, a floating dtype.
       wavelength_um: (nw,) the model's wavelengths [um].
 
     Raises:
       TypeError: If the provider lacks dtype, nw or pad.
-      ValueError: If dtype is not floating or differs from the provider's,
-        or the provider has a different number of wavelengths.
+      ValueError: If the provider's dtype is not float32 or float64, or it
+        has a different number of wavelengths.
     """
     missing = [name for name in _PROVIDER_MEMBERS if not hasattr(opacity, name)]
     if missing:
@@ -87,12 +164,10 @@ def check_opacity(opacity, dtype, wavelength_um):
             f'the opacity provider {type(opacity).__name__} lacks '
             f'{", ".join(missing)}: use PCAOpacity, GridOpacity or '
             'fast_transit.TableOpacity, or give yours these members')
-    if np.dtype(dtype).kind != 'f' or np.dtype(opacity.dtype) != np.dtype(
-            dtype):
+    if np.dtype(opacity.dtype) not in _PROVIDER_DTYPES:
         raise ValueError(
-            f'dtype {dtype} must be a float type equal to the opacity '
-            f'provider\'s dtype ({opacity.dtype}); build the provider with '
-            'the same dtype')
+            f"the opacity provider's dtype is {opacity.dtype}: the models run "
+            'in float32 or float64; build the provider with one of them')
     if opacity.nw != np.size(wavelength_um):
         raise ValueError(
             f'wavelength_um has {np.size(wavelength_um)} values but the '

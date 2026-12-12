@@ -15,40 +15,7 @@ from striker.rt import doppler as doppler_lib
 from striker.rt import fast_transit, flux
 from striker.utils import constants
 
-__all__ = ['DopplerShifts', 'check_settings', 'crossing_longitudes',
-           'split_shift']
-
-_MODES = ('off', 'exact')
-
-
-def check_settings(doppler, wavelength_um):
-    """Checks that Emission3D can apply a DopplerSettings on a wavelength grid.
-
-    Args:
-      doppler: A DopplerSettings.
-      wavelength_um: (nw,) wavelengths [um].
-
-    Raises:
-      ValueError: If the mode is not 'off' or 'exact', or with 'exact' the
-        grid has fewer than 2 wavelengths or is not ln-uniform (a shift is a
-        whole number of pixels plus a fraction only on such a grid).
-    """
-    if doppler.mode not in _MODES:
-        raise ValueError(
-            f'doppler mode {doppler.mode!r} is not implemented in Emission3D '
-            "yet: use 'exact' (each phase shifted at its own velocities) or "
-            "'off'")
-    if doppler.mode == 'off':
-        return
-    deviation = fast_transit.ln_uniform_deviation(wavelength_um)
-    if (np.size(wavelength_um) < 2 or
-            deviation > fast_transit.LN_UNIFORM_TOLERANCE):
-        raise ValueError(
-            'Doppler shifts need an ln-uniform wavelength grid with at least '
-            f'2 values: this one has {np.size(wavelength_um)} and deviates by '
-            f'{deviation:.2g} pixels (limit '
-            f'{fast_transit.LN_UNIFORM_TOLERANCE:g}); resample the table '
-            '(opacity.OpacityTable.to_ln_uniform)')
+__all__ = ['DopplerShifts', 'crossing_longitudes', 'split_shift']
 
 
 def crossing_longitudes(phi, centers, n_levels):

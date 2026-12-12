@@ -24,10 +24,11 @@ from jax import lax
 
 from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import geometry
+from striker.retrieval.grid import check_grid
 from striker.retrieval.results import Diagnostics, TransmissionResult
-from striker.retrieval.settings import DopplerSettings, check_opacity
+from striker.retrieval.settings import (DopplerSettings, check_doppler,
+                                        check_opacity)
 from striker.rt import fast_transit
-from striker.rt import geometry as rt_geometry
 from striker.rt.fast_transit import los_velocity
 from striker.utils import constants
 
@@ -82,55 +83,33 @@ class _Call(NamedTuple):
     opacity_kw: dict
 
 
-def _check_grid(lat, lon, lat_weights):
-    """Raises ValueError unless lat is 1-D and ascending, lon a uniform
-    periodic ascending grid, and lat_weights (if given) valid."""
-    if lat.ndim != 1 or lon.ndim != 1:
-        raise ValueError('lat and lon must be 1-D, not shapes '
-                         f'{lat.shape} and {lon.shape}')
-    rt_geometry.check_lat_lon(lat, lon)
+def _check_uniform_lon(lon):
+    """Raises ValueError unless lon is a uniform periodic grid: the pair
+    superset and the path weights take one longitude step."""
     dlon = np.diff(lon)
     if lon.size < 2 or not (np.allclose(dlon, dlon[0]) and
                             np.isclose(dlon[0] * lon.size, 360.0)):
         raise ValueError('lon must be a uniform periodic grid [deg] '
                          '(striker.rt.fast_transit.fine_lon)')
-    if lat_weights is not None:
-        geometry.check_lat_weights(lat_weights, lat)
-
-
-def _check_wavelengths(wavelength_um, doppler):
-    """Raises ValueError unless the wavelengths are 1-D and positive, and,
-    with Doppler shifts, ln-uniform as the forward code accepts."""
-    if wavelength_um.ndim != 1 or wavelength_um.size < 2 or not np.all(
-            wavelength_um > 0.0):
-        raise ValueError('wavelength_um must be 1-D, positive, with at '
-                         f'least 2 values, not shape {wavelength_um.shape}')
-    if doppler.mode == 'off':
-        return
-    deviation = fast_transit.ln_uniform_deviation(wavelength_um)
-    if deviation > fast_transit.LN_UNIFORM_TOLERANCE:
-        raise ValueError(
-            'Doppler shifts need an ln-uniform wavelength grid: this one '
-            f'deviates by {deviation:.2g} pixels, more than '
-            f'{fast_transit.LN_UNIFORM_TOLERANCE}. Resample it (see '
-            "opacity.OpacityTable.to_ln_uniform) or use mode 'off'")
 
 
 class Transmission3D:
     """3D transmission with the geometry computed in every call.
 
-    Fixed at construction: the latitudes, a uniform periodic longitude grid
-    (fine_lon), the number of levels, the phase nodes and the (column,
-    level) pairs: every pair some ray reaches for any atmosphere with z_top
-    / r_planet <= zmax_ratio. Each call takes an AtmosphereState.
+    Fixed at construction: the grid (whose longitudes must be a uniform
+    periodic grid, fine_lon) and the (column, level) pairs: every pair some
+    ray reaches for any atmosphere with z_top / r_planet <= zmax_ratio. Each
+    call takes an AtmosphereState.
 
     Doppler shifts are set by a DopplerSettings. Make its reference phases
     nodes themselves (those need no expansion), about 15 deg apart: mode
     'second' is then within 0.3% of 'exact' on the line signal.
 
     Attributes:
-      lat, lon: Latitudes and longitude columns [deg].
-      phases_deg: Phase nodes [deg].
+      grid: The Grid.
+      lat, lon: Latitudes and longitude columns [deg] (the grid's).
+      phases_deg: Phase nodes [deg] (the grid's).
+      dtype: Precision of the path weights and opacities: the provider's.
       doppler: The DopplerSettings.
       pairs: The (column, level) pairs, a geometry.Pairs.
       cols: The columns any pair uses.
@@ -141,90 +120,70 @@ class Transmission3D:
     """
 
     def __init__(self,
-                 lat,
-                 lon,
-                 n_levels,
+                 grid,
                  r_star,
-                 phases_deg,
-                 wavelength_um,
                  opacity,
-                 zmax_ratio,
                  *,
-                 chunk=DEFAULT_CHUNK,
                  doppler=DopplerSettings(),
-                 dtype=np.float32,
-                 precision='highest',
-                 lat_weights=None,
-                 clouds=None):
+                 clouds=None,
+                 chunk=DEFAULT_CHUNK,
+                 precision='highest'):
         """Builds the pair superset and pads the opacity provider.
 
         Args:
-          lat: (nlat,) latitudes [deg].
-          lon: (nlon,) uniform periodic longitude grid [deg] (fine_lon).
-          n_levels: Number of altitude levels of each call.
+          grid: A Grid. Its lon must be a uniform periodic grid [deg]
+            (fine_lon), and with Doppler shifts its wavelengths ln-uniform.
           r_star: Stellar radius [m].
-          phases_deg: Phase nodes [deg] (0 = mid-transit).
-          wavelength_um: (nw,) wavelengths [um], the provider's grid;
-            ln-uniform if there are Doppler shifts.
           opacity: A provider (PCAOpacity, GridOpacity or
-            fast_transit.TableOpacity) in the model's dtype, with the same
-            number of wavelengths.
-          zmax_ratio: Largest z_top / r_planet a call may use.
-          chunk: Wavelengths per batch (an integer).
+            fast_transit.TableOpacity) on the grid's wavelengths. Its dtype
+            (float32 or float64) is the model's precision.
           doppler: A DopplerSettings (default: no Doppler shifts).
-          dtype: Precision of the path weights and opacities.
-          precision: Matrix-product precision ('highest', 'high' or
-            'default'; jax.lax.Precision). On a GPU, float32 products at
-            'default' and 'high' use reduced-precision units.
-          lat_weights: Optional (nlat,) limb-arc weights [rad] (e.g.
-            Gauss-Legendre).
-          clouds: Optional RMClouds on the model's wavelengths, padded here
+          clouds: Optional RMClouds on the grid's wavelengths, padded here
             (build one per model). On the limb only their extinction
             counts, added to the gas's as the forward transmission does,
             and it is not Doppler shifted.
+          chunk: Wavelengths per batch (an integer).
+          precision: Matrix-product precision ('highest', 'high' or
+            'default'; jax.lax.Precision). On a GPU, float32 products at
+            'default' and 'high' use reduced-precision units.
 
         Raises:
-          TypeError: If doppler is not a DopplerSettings, or the provider
-            lacks dtype, nw or pad.
-          ValueError: If an argument is out of range: lat not ascending,
-            lon not uniform, ascending and periodic, lat_weights not
-            positive and summing to pi, wavelength_um not as long as the
-            provider's grid or, with Doppler shifts, not ln-uniform, a
-            non-integer chunk, an unknown precision, a provider whose dtype
-            is not dtype, or clouds on another number of wavelengths.
+          TypeError: If grid is not a Grid, doppler is not a
+            DopplerSettings, or the provider lacks dtype, nw or pad.
+          ValueError: If an argument is out of range: lon not a uniform
+            periodic grid, fewer than 2 wavelengths, wavelengths not as many
+            as the provider's or, with Doppler shifts, not ln-uniform, a
+            non-positive r_star, a non-integer chunk, an unknown precision,
+            a provider dtype other than float32 and float64, or clouds on
+            another number of wavelengths.
         """
-        if not isinstance(doppler, DopplerSettings):
-            raise TypeError('doppler must be a DopplerSettings, e.g. '
-                            f"DopplerSettings(mode='exact', "
-                            f'rotation_period_days=2.0), not {doppler!r}')
-        self.lat, self.lon = np.asarray(lat, float), np.asarray(lon, float)
-        lat_weights = (None if lat_weights is None else np.asarray(
-            lat_weights, float))
-        _check_grid(self.lat, self.lon, lat_weights)
-        wavelength_um = np.asarray(wavelength_um, float)
-        _check_wavelengths(wavelength_um, doppler)
+        check_grid(grid)
+        wavelength_um = grid.wavelength_um
+        _check_uniform_lon(grid.lon)
+        if wavelength_um.size < 2:
+            raise ValueError('Transmission3D needs at least 2 wavelengths, '
+                             f'not {wavelength_um.size}')
+        check_doppler(doppler, wavelength_um)
         if precision not in PRECISIONS:
             raise ValueError(f'precision must be one of {PRECISIONS}, not '
                              f'{precision!r}')
-        if int(n_levels) != n_levels or n_levels < 2:
-            raise ValueError('n_levels must be an integer >= 2, not '
-                             f'{n_levels!r}')
-        for name, value in (('r_star [m]', r_star), ('zmax_ratio', zmax_ratio)):
-            if not value > 0:
-                raise ValueError(f'{name} must be positive, not {value!r}')
+        if not (np.isfinite(r_star) and r_star > 0):
+            raise ValueError('r_star [m] must be finite and positive, not '
+                             f'{r_star!r}')
         if not (np.isfinite(chunk) and chunk >= 1 and int(chunk) == chunk):
             raise ValueError(f'chunk must be a positive integer, not '
                              f'{chunk!r}')
-        check_opacity(opacity, dtype, wavelength_um)
+        check_opacity(opacity, wavelength_um)
         if clouds is not None and clouds.nw != wavelength_um.size:
             raise ValueError(f'wavelength_um has {wavelength_um.size} values; '
                              f'the clouds have {clouds.nw}: build the '
                              'RMClouds on the same wavelengths')
-        self.doppler = doppler
+        self.grid, self.doppler = grid, doppler
+        self.lat, self.lon = grid.lat, grid.lon
+        self.phases_deg = grid.phases_deg
         self.nlat, self.nlon, self.nlev = (self.lat.size, self.lon.size,
-                                           int(n_levels))
+                                           grid.n_levels)
         self.r_star = float(r_star)
-        self.phases_deg = np.atleast_1d(np.asarray(phases_deg, float))
         self.ref_phases_deg = np.atleast_1d(
             np.asarray(doppler.ref_phases_deg, float))
         # Each node's reference phase, and the nodes that are references.
@@ -238,14 +197,14 @@ class Transmission3D:
         self.q_ref = int(np.argmin(np.abs(self.phases_deg)))  # phase of level
         self.dlnlam = float(np.diff(np.log(wavelength_um)).mean())
         self.nw = wavelength_um.size
-        self.dtype, self.precision = dtype, precision
+        self.dtype, self.precision = np.dtype(opacity.dtype), precision
         self.pairs = geometry.pair_superset(self.lat, self.lon,
                                             float(np.diff(self.lon)[0]),
-                                            self.nlev, zmax_ratio,
+                                            self.nlev, grid.zmax_ratio,
                                             self.phases_deg)
-        self.zmax_ratio = float(zmax_ratio)
+        self.zmax_ratio = grid.zmax_ratio
         self.cols = np.unique(self.pairs.column)
-        self.band_width = geometry.band_widths(self.lat, lat_weights)
+        self.band_width = geometry.band_widths(self.lat, grid.lat_weights)
         self.pad = (fast_transit.doppler_pad(doppler.vmax, self.dlnlam,
                                              _PAD_MARGIN)
                     if doppler.mode != 'off' else 0)

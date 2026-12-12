@@ -4,6 +4,16 @@ striker.retrieval
 .. automodule:: striker.retrieval
    :no-members:
 
+striker.retrieval.grid
+----------------------
+
+.. automodule:: striker.retrieval.grid
+
+striker.retrieval.settings
+--------------------------
+
+.. automodule:: striker.retrieval.settings
+
 striker.retrieval.state
 -----------------------
 

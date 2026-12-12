@@ -17,7 +17,8 @@ import numpy as np
 import pytest
 
 from striker.opacity.providers import GridOpacity, PCAOpacity
-from striker.retrieval import DopplerSettings, Transmission3D, depth_ppm
+from striker.retrieval import (DopplerSettings, Grid, Transmission3D,
+                               depth_ppm)
 from striker.retrieval import state as state_lib
 from striker.rt import fast_transit
 from striker.utils import constants
@@ -150,8 +151,8 @@ def _model(doppler,
     lon = fast_transit.fine_lon(lon_step)
     wl = 0.5 * np.exp(np.arange(nw) * 2e-5)
     opac = PCAOpacity(op, layer_pa, abund, dtype=dtype, tonly=tonly)
-    model = Transmission3D(LAT, lon, n_levels, R_STAR, phases, wl, opac, 0.1,
-                           chunk=nw, dtype=dtype,
+    model = Transmission3D(Grid(LAT, lon, n_levels, phases, wl, 0.1), R_STAR,
+                           opac, chunk=nw,
                            doppler=DopplerSettings(doppler,
                                                    rotation_period_days=2.0))
     return model, _state(n_levels, z_top=3.0e6, lon=lon), jnp.asarray(abund)
@@ -251,8 +252,8 @@ def test_exact_doppler_converges_to_the_forward_code_at_second_order():
         state = _state(12, lon=lon)
         depth = {}
         for mode in ('off', 'exact'):
-            model = Transmission3D(LAT, lon, 12, R_STAR, phases, wl, opac, 0.1,
-                                   chunk=32, dtype=np.float64,
+            model = Transmission3D(Grid(LAT, lon, 12, phases, wl, 0.1),
+                                   R_STAR, opac, chunk=32,
                                    doppler=DopplerSettings(
                                        mode, rotation_period_days=2.0))
             depth[mode] = np.asarray(depth_ppm(model.model(state)))

@@ -10,7 +10,8 @@ import pytest
 
 from striker.atmosphere import clouds as clouds_lib
 from striker.atmosphere import rm_clouds
-from striker.retrieval import AtmosphereState, DopplerSettings, Transmission3D
+from striker.retrieval import (AtmosphereState, DopplerSettings, Grid,
+                               Transmission3D)
 from striker.retrieval import clouds as rclouds
 from striker.retrieval import depth_ppm
 from striker.rt import fast_transit
@@ -63,16 +64,10 @@ def _model(ref, mie_dir, lon=LON, doppler=None, with_clouds=True, chunk=NW):
                                         logp,
                                         dtype=np.float64)
     return Transmission3D(
-        LAT,
-        lon,
-        NLEV,
+        Grid(LAT, lon, NLEV, PHASES, WAVELENGTH_UM, 1.2 * Z_TOP / R_P),
         R_STAR,
-        PHASES,
-        WAVELENGTH_UM,
         opacity,
-        1.2 * Z_TOP / R_P,
         chunk=chunk,
-        dtype=np.float64,
         doppler=DopplerSettings() if doppler is None else doppler,
         clouds=_clouds(ref, mie_dir) if with_clouds else None)
 
@@ -251,15 +246,9 @@ def test_clouds_are_checked_at_construction_and_at_the_call(ref, mie_dir):
                              WAVELENGTH_UM[:3],
                              dtype=np.float64)
     with pytest.raises(ValueError, match='clouds have 3'):
-        Transmission3D(LAT,
-                       LON,
-                       NLEV,
+        Transmission3D(Grid(LAT, LON, NLEV, PHASES, WAVELENGTH_UM, 0.1),
                        R_STAR,
-                       PHASES,
-                       WAVELENGTH_UM,
                        opacity,
-                       0.1,
-                       dtype=np.float64,
                        clouds=short)
     model = _model(ref, mie_dir)
     clear = _model(ref, mie_dir, with_clouds=False)

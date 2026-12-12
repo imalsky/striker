@@ -22,6 +22,8 @@ from striker.opacity import table
 from striker.retrieval import clouds as rclouds
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
+from striker.retrieval.grid import Grid
+from striker.retrieval.settings import Starlight
 from striker.rt import emission as forward_emission
 from striker.rt import fast_transit
 from striker.rt import two_stream
@@ -35,6 +37,7 @@ LAM = np.array([0.5e-6, 0.8e-6, 1.2e-6, 2e-6])
 T_STAR = 5000.0
 PHASES = [0.0, 70.0, 180.0]
 GRAVITY = 6.0
+STAR = Starlight(ae.ORBIT)
 
 
 def _hot(lat, lon, z):
@@ -119,18 +122,8 @@ def _model(atm, opac, clouds, dtype=np.float64, phases=PHASES, **kw):
                                          opac.temperatures,
                                          opac.pressures_log10,
                                          dtype=dtype)
-    return Emission3D(atm.lat,
-                      atm.lon,
-                      atm.z.size,
-                      ae.R_STAR,
-                      T_STAR,
-                      phases,
-                      opac.wavelength_um,
-                      provider,
-                      1.0,
-                      dtype=dtype,
-                      clouds=clouds,
-                      **kw)
+    grid = Grid(atm.lat, atm.lon, atm.z.size, phases, opac.wavelength_um, 1.0)
+    return Emission3D(grid, ae.R_STAR, T_STAR, provider, clouds=clouds, **kw)
 
 
 def _state(atm, scale=1.0):
@@ -183,40 +176,38 @@ def forward_log_blend(monkeypatch):
     monkeypatch.setattr(fast_transit, 'DEFAULT_KAPPA_BLEND', 'log')
 
 
-# name -> the clouds' weighting, Emission3D's and spectra.emission's keywords,
-# the model's dtype and the tolerance of the disc's flux (the lookup's
-# rounding in float32).
+# name -> the clouds' weighting, Emission3D's keywords, the Starlight's
+# options, spectra.emission's keywords, the model's dtype and the tolerance of
+# the disc's flux (the lookup's rounding in float32).
 CASES = {
-    'scattering': ('scattering', {}, {}, np.float64, 1e-12),
-    'extinction': ('extinction',
-                   dict(delta_eddington=False,
-                        stellar_angle='phase',
-                        incident_frac=0.5),
+    'scattering': ('scattering', {}, {}, {}, np.float64, 1e-12),
+    'extinction': ('extinction', dict(delta_eddington=False),
+                   dict(stellar_angle='phase', incident_frac=0.5),
                    dict(delta_eddington=False,
                         stellar_angle='phase',
                         incident_frac=0.5), np.float64, 1e-12),
-    'float32': ('scattering', {}, {}, np.float32, 1e-5),
+    'float32': ('scattering', {}, {}, {}, np.float32, 1e-5),
 }
 
 
 @pytest.mark.parametrize('case', CASES)
 def test_disc_and_limb_match_forward_with_clouds_and_reflected_light(
         atm, opac, ref, mie_dir, forward_log_blend, case):
-    """With RM clouds and orbital_distance, the disc's thermal flux, its
+    """With RM clouds and starlight, the disc's thermal flux, its
     reflected light and the limb equal spectra.emission, at three phases.
 
     The thermal disc is the same solve (float64, whatever the model's
     dtype): 1e-12 in float64, the lookup's rounding in float32. The
     reflected light is the same solve spread over the tau = 2/3 radius of
     the limb's chords: it is the difference between the models with and
-    without orbital_distance, against the forward reflected flux times
+    without starlight, against the forward reflected flux times
     emitting_radii (the forward radii with the limb kernel's gas blend: the
     default 'state' blend moves the reflected light by 5e-7 to 2e-6). The limb to
     1e-7 of the peak (float32 kernel). The cases use both weightings of the
     asymmetry, and the other options of the starlight.
     """
-    weighting, kw, fwd_kw, dtype, tol = CASES[case]
-    star_kw = dict(kw, orbital_distance=ae.ORBIT)
+    weighting, kw, light_kw, fwd_kw, dtype, tol = CASES[case]
+    star_kw = dict(kw, starlight=Starlight(ae.ORBIT, **light_kw))
     state64 = _state(atm)
     state = state64.astype(dtype)
     clouds = _clouds(ref, mie_dir, opac.wavelength_um,
@@ -279,7 +270,7 @@ def test_jit_vmap_and_lax_map_equal_an_eager_call(atm, opac, ref, mie_dir):
     cloud states, the arrays passed as arguments) give the eager numbers:
     the disc to 1e-12, the limb to 1e-6 of the peak."""
     clouds = _clouds(ref, mie_dir, opac.wavelength_um)
-    model = _model(atm, opac, clouds, orbital_distance=ae.ORBIT)
+    model = _model(atm, opac, clouds, starlight=STAR)
     samples = [_state(atm, scale) for scale in (1.0, 0.9)]
     cloud_states = [
         _cloud_state(ref, clouds, s, scale)
@@ -330,7 +321,7 @@ def test_gradients_with_clouds_and_reflected_light(ref, mie_dir, part):
     opac = _table(LAM[1::2], SIGMA[1::2])
     clouds = _clouds(ref, mie_dir, opac.wavelength_um)
     model = _model(atm, opac, clouds, phases=[70.0, 180.0],
-                   orbital_distance=ae.ORBIT)
+                   starlight=STAR)
     state = _state(atm)
     native_temperature, native_altitude = _native(
         ref, *state.temperature.shape[:2])
@@ -384,7 +375,7 @@ def test_memory_estimate_bounds_the_cloudy_program(atm, opac, ref, mie_dir):
         for chunk in (2, 4):
             clouds = _clouds(ref, mie_dir, opac.wavelength_um)
             model = _model(atm, opac, clouds, dtype=dtype, chunk=chunk,
-                           orbital_distance=ae.ORBIT)
+                           starlight=STAR)
             state = _state(atm).astype(dtype)
             cloud_state = _cloud_state(ref, clouds, state)
             compiled = jax.jit(model.model).lower(
@@ -396,7 +387,7 @@ def test_memory_estimate_bounds_the_cloudy_program(atm, opac, ref, mie_dir):
 def test_arguments_are_checked_and_a_clear_atmosphere_reflects_nothing(
         atm, opac, ref, mie_dir):
     """The model refuses clouds that do not match its construction, and a
-    bad starlight; without clouds orbital_distance changes nothing (the gas
+    bad starlight; without clouds the starlight changes nothing (the gas
     does not scatter), as in the forward code."""
     state = _state(atm)
     clouds = _clouds(ref, mie_dir, opac.wavelength_um)
@@ -414,12 +405,14 @@ def test_arguments_are_checked_and_a_clear_atmosphere_reflects_nothing(
         _model(atm, opac,
                _clouds(ref, mie_dir, opac.wavelength_um[:2]))
     with pytest.raises(ValueError, match='orbital_distance'):
-        _model(atm, opac, None, orbital_distance=ae.R_STAR / 2)
+        _model(atm, opac, None, starlight=Starlight(ae.R_STAR / 2))
     with pytest.raises(ValueError, match='incident_frac'):
-        _model(atm, opac, None, orbital_distance=ae.ORBIT, incident_frac=2.0)
+        Starlight(ae.ORBIT, incident_frac=2.0)
     with pytest.raises(ValueError, match='stellar_angle'):
-        _model(atm, opac, None, stellar_angle='sub')
-    with_star = _model(atm, opac, None, orbital_distance=ae.ORBIT)
+        Starlight(ae.ORBIT, stellar_angle='sub')
+    with pytest.raises(ValueError, match='orbital_distance'):
+        Starlight(-ae.ORBIT)
+    with_star = _model(atm, opac, None, starlight=STAR)
     np.testing.assert_array_equal(with_star.model(state).fp_fs_ppm,
                                   clear.model(state).fp_fs_ppm)
 
@@ -430,7 +423,7 @@ def test_gray_deck_adds_to_the_clouds(atm, opac, ref, mie_dir):
     state = _state(atm)
     clouds = _clouds(ref, mie_dir, opac.wavelength_um)
     cloud_state = _cloud_state(ref, clouds, state)
-    model = _model(atm, opac, clouds, orbital_distance=ae.ORBIT)
+    model = _model(atm, opac, clouds, starlight=STAR)
     p_mid = float(np.median(np.asarray(state.pressure_pa)))
     plain = model.model(state, cloud_state=cloud_state)
     decked = model.model(state, cloud_state=cloud_state, cloud_top_pa=p_mid)

@@ -43,7 +43,7 @@ the rotation period in days.
     import jax.numpy as jnp
     import numpy as np
     from striker.opacity.providers import GridOpacity, PCAOpacity
-    from striker.retrieval import (AtmosphereState, DopplerSettings,
+    from striker.retrieval import (AtmosphereState, DopplerSettings, Grid,
                                    Transmission3D, depth_ppm, level_altitudes,
                                    native_altitudes, on_altitude_levels)
     from striker.rt.fast_transit import fine_lon
@@ -52,9 +52,9 @@ the rotation period in days.
     opacity = GridOpacity(pca, temperature_nodes)
     doppler = DopplerSettings('second', rotation_period_days=2.0,
                               ref_phases_deg=(-7.5, 7.5))
-    model = Transmission3D(lat, fine_lon(10.0), 30, r_star, phases_deg,
-                           wavelength_um, opacity, zmax_ratio=0.6,
-                           doppler=doppler, dtype=np.float64)
+    grid = Grid(lat, fine_lon(10.0), 30, phases_deg, wavelength_um,
+                zmax_ratio=0.6)
+    model = Transmission3D(grid, r_star, opacity, doppler=doppler)
 
     def sample(temperature, wind_ew, wind_ns, ln_abundances):
         # temperature, wind_*: (nlat, nlon, nP) on the native pressure levels
@@ -70,6 +70,14 @@ the rotation period in days.
 
     result = jax.jit(jax.vmap(sample))(...)
     depth = depth_ppm(result)  # (sample, nphase, nw) [ppm]
+
+Both models are built the same way. A
+:class:`~striker.retrieval.grid.Grid` holds what they fix when they are built:
+``lat`` and ``lon`` [deg], ``n_levels``, ``phases_deg``, ``wavelength_um``,
+``zmax_ratio`` and the optional ``lat_weights``. It checks them once, when it
+is built. The model takes the grid, the stellar radius (and for
+``Emission3D`` the stellar temperature) and the opacity provider. The other
+arguments are keyword-only. The model computes in the provider's ``dtype``.
 
 ``native_altitudes`` finds the altitudes of the native levels, and so the
 highest column top. ``level_altitudes`` chooses the levels from it, and
@@ -131,7 +139,7 @@ its own shift, as the forward emission does.
 - On the limb, each crossing cell is projected at the longitude of the
   crossing (:func:`striker.rt.fast_transit.los_velocity`), and the limb
   kernel interpolates linearly in pixels, as ``Transit3D.limb_emission`` does.
-  With clouds and ``orbital_distance`` the chords that give the emitting
+  With clouds and ``starlight`` the chords that give the emitting
   radius are shifted the same way.
 - The Planck function and the clouds stay at the observed wavelength. The
   clouds' extinction is not shifted.
@@ -178,8 +186,8 @@ a provider without them, or one whose ``nw`` is not the length of
 
 :class:`striker.rt.fast_transit.TableOpacity` also works with
 ``Transmission3D``. It has no abundances, so the model does not pass them,
-and it refuses ``abundances=``. A provider must have the same ``dtype`` as the
-model. The model refuses it otherwise.
+and it refuses ``abundances=``. The provider's ``dtype`` is the model's
+precision. It must be float32 or float64; the model refuses any other.
 
 ``pad(lo, total)`` pads the tables along wavelength and moves them to the
 device. ``PCAOpacity.pad`` frees the host tables, which can take GBs, so it
@@ -223,15 +231,18 @@ pressure ``_pa``, wavelength ``_um``, angles ``_deg``, rotation period
 deg, as in the forward code. The latitudes must be strictly ascending (south
 to north). ``lat_weights``, if given, are the limb arc of each latitude [rad]:
 positive, and summing to pi (raw Gauss-Legendre weights sum to 2: multiply
-them by pi / 2). Both models check them when built. With
-Doppler shifts the wavelength grid must be ln-uniform, to the forward code's
-tolerance (:data:`striker.rt.fast_transit.LN_UNIFORM_TOLERANCE`, 0.01
-pixel). Without them any grid works.
+them by pi / 2). The ``Grid`` checks them when it is built.
+``Transmission3D`` also needs a uniform periodic longitude grid
+(``fine_lon``) and at least 2 wavelengths. With Doppler shifts the
+wavelength grid must be ln-uniform, to the forward code's tolerance
+(:data:`striker.rt.fast_transit.LN_UNIFORM_TOLERANCE`, 0.01 pixel). Without
+them any grid works.
 
 ``Transmission3D`` casts the state's temperature and pressure to its ``dtype``
-for the opacity lookup, so a float64 state on a float32 model does not run the
-lookup in float64 (slow on GPUs). The altitudes and the planet radius keep
-their precision: a chord is a difference of nearly equal radii.
+(the provider's) for the opacity lookup, so a float64 state on a float32
+model does not run the lookup in float64 (slow on GPUs). The altitudes and
+the planet radius keep their precision: a chord is a difference of nearly
+equal radii.
 
 The PCA tables' layers are often in bar. Multiply them by
 ``striker.constants.PA_PER_BAR`` when you build the provider. The provider
@@ -285,11 +296,10 @@ light. The phases are in deg, 0 at mid-transit and 180 at secondary eclipse.
 
 .. code-block:: python
 
-    from striker.retrieval.emission import Emission3D
+    from striker.retrieval import Emission3D, Grid
 
-    model = Emission3D(lat, lon, 30, r_star, t_star, phases_deg,
-                       wavelength_um, opacity, zmax_ratio=0.6,
-                       dtype=np.float32)
+    grid = Grid(lat, lon, 30, phases_deg, wavelength_um, zmax_ratio=0.6)
+    model = Emission3D(grid, r_star, t_star, opacity)  # a float32 provider
     result = jax.jit(model.model)(state)       # one sample
     batch = jax.vmap(model.model)(states)      # many samples
 
@@ -310,15 +320,19 @@ geometry computed in the call:
   ``fast_transit.crossing_rows`` with this call's level geometry. The gas is
   blended in ln kappa between a crossing's cells, with latitude drift, as
   ``Transit3D.limb_emission`` does by default. The kernel runs in the
-  precision of ``dtype``. With float32 it is the forward code's own.
+  provider's precision. With float32 it is the forward code's own.
+
+The disc is ``striker.retrieval.emission_disc`` and the limb
+``striker.retrieval.emission_limb``. ``Emission3D`` builds both and runs them
+in each call.
 
 Every (column, level) cell is a pair, so one opacity lookup on all cells
 serves the disc and the limb. ``chunk`` is the number of wavelengths per
 batch. By default it is the most that fits a quarter of
 ``WORKING_MEMORY_GB``, by an estimate that was measured to be an upper bound
 (with Doppler shifts, less the 2 pad padding pixels of a batch).
-``lat_weights`` sets the limb rays' areas. The disc keeps the latitude cells
-of the forward code.
+The grid's ``lat_weights`` set the limb rays' areas. The disc keeps the
+latitude cells of the forward code.
 
 Clouds and reflected starlight
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -339,16 +353,31 @@ clouds act in two ways.
 - **Limb.** Only their extinction counts, added to the gas's linearly, as in
   ``Transit3D.limb_emission``. The clouds absorb there and do not scatter.
 
-``orbital_distance`` [m] adds the reflected starlight, as the forward
-``orbital_distance`` does. Only clouds scatter, so a model without clouds
-reflects nothing: it warns once, and ``reflected_ppm`` is 0. The starlight on
-each visible column comes from ``incident_frac`` (a number, or an array on
-the grid, in [0, 1]) and ``stellar_angle``: ``'local'`` uses each column's
-own zenith angle, ``'phase'`` the C code's single one. ``delta_eddington``
-scales the cloudy solve as the forward code does. The reflected flux is
-spread over the radius where the limb rays' chord optical depth is 2/3
-(``emitting_radius='limb'`` in the forward code), averaged around the limb
-with ``lat_weights``. It goes to ``reflected_ppm``, never to ``disc_ppm``.
+``starlight=`` adds the reflected starlight. It takes a frozen
+:class:`striker.retrieval.settings.Starlight`, which checks its values when it
+is built:
+
+.. code-block:: python
+
+    from striker.retrieval import Starlight
+
+    starlight = Starlight(orbital_distance, incident_frac=1.0,
+                          stellar_angle='local')
+    model = Emission3D(grid, r_star, t_star, opacity, clouds=clouds,
+                       starlight=starlight)
+
+``orbital_distance`` [m] acts as the forward ``orbital_distance`` does, and
+the model refuses one that is not above ``r_star``. Only clouds scatter, so a
+model without clouds reflects nothing: it warns once, and ``reflected_ppm`` is
+0. The starlight on each visible column comes from ``incident_frac`` (a
+number, or an array on the grid, in [0, 1]) and ``stellar_angle``:
+``'local'`` uses each column's own zenith angle, ``'phase'`` the C code's
+single one. ``delta_eddington``, a keyword of ``Emission3D`` (default True),
+scales the cloudy solve as the forward code does, with or without starlight.
+The reflected flux is spread over the radius where the limb rays' chord
+optical depth is 2/3 (``emitting_radius='limb'`` in the forward code),
+averaged around the limb with ``lat_weights``. It goes to ``reflected_ppm``,
+never to ``disc_ppm``.
 
 CUDA kernels
 ^^^^^^^^^^^^
@@ -482,9 +511,9 @@ for JAX 0.4.31.
      - striker.retrieval
    * - ``Transit3DLive(lat, lon, nlev, r_star, phases, wl, opacity,
        zmax_ratio, ...)``
-     - ``Transmission3D(lat, lon, n_levels, r_star, phases_deg,
-       wavelength_um, opacity, zmax_ratio, *, ...)``. Everything after
-       ``zmax_ratio`` is keyword-only.
+     - ``Transmission3D(Grid(lat, lon, n_levels, phases_deg, wavelength_um,
+       zmax_ratio), r_star, opacity, *, ...)``. Everything after ``opacity``
+       is keyword-only, and the precision is the provider's ``dtype``.
    * - ``p_rot``, ``ref_phases``, ``vmax``, ``wind``, ``rotation``
      - The fields ``rotation_period_days``, ``ref_phases_deg``, ``vmax``,
        ``wind`` and ``rotation`` of ``DopplerSettings``, passed as
@@ -552,12 +581,12 @@ Other differences:
 - Bad arguments raise an error when the model is built: an unknown Doppler
   mode, a missing, zero or negative ``rotation_period_days`` (zero gave a
   ``ZeroDivisionError``, a negative one was accepted), a ``vmax`` that is
-  infinite (an ``OverflowError``), zero or above 0.01 c, a provider of
-  another dtype, without ``dtype`` or ``nw``, or whose ``nw`` differs from
-  the length of ``wavelength_um`` (accepted before). The older code raised
-  ``AssertionError``, or failed inside the first call. Abundances without
-  one row per species also raise an error: an extra row was ignored, and a
-  short one failed inside the scan.
+  infinite (an ``OverflowError``), zero or above 0.01 c, a provider whose
+  dtype is not float32 or float64, without ``dtype`` or ``nw``, or whose
+  ``nw`` differs from the length of ``wavelength_um`` (accepted before). The
+  older code raised ``AssertionError``, or failed inside the first call.
+  Abundances without one row per species also raise an error: an extra row
+  was ignored, and a short one failed inside the scan.
 - Latitudes that are not ascending are refused (descending ones gave negative
   band areas and a wrong depth, silently), and so are ``lat_weights`` that
   are not positive and do not sum to pi. A non-integer ``chunk`` is refused

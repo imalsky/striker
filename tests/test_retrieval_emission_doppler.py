@@ -20,7 +20,8 @@ from striker.opacity import table
 from striker.retrieval import emission as emission_module
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
-from striker.retrieval.settings import DopplerSettings
+from striker.retrieval.grid import Grid
+from striker.retrieval.settings import DopplerSettings, Starlight
 from striker.rt import _cuda, fast_transit, two_stream
 from striker.rt import emission as forward_emission
 from striker.utils import constants
@@ -83,8 +84,8 @@ def _doppler(mode='exact', **kw):
 def _model(atm, opac, phases=PHASES, dtype=np.float64, doppler=None, **kw):
     provider = fast_transit.TableOpacity(opac.log10_kappa, opac.temperatures,
                                          opac.pressures_log10, dtype=dtype)
-    return Emission3D(atm.lat, atm.lon, atm.z.size, ae.R_STAR, T_STAR, phases,
-                      opac.wavelength_um, provider, 1.0, dtype=dtype,
+    grid = Grid(atm.lat, atm.lon, atm.z.size, phases, opac.wavelength_um, 1.0)
+    return Emission3D(grid, ae.R_STAR, T_STAR, provider,
                       doppler=DopplerSettings() if doppler is None else doppler,
                       **kw)
 
@@ -270,11 +271,11 @@ def test_diagnostics_count_the_speeds_above_vmax(atm, opac):
     vmax = 0.5 * u0
     model = _model(uniform, opac, doppler=_doppler(rotation=False, vmax=vmax))
     phases = np.asarray(PHASES)
-    columns = np.asarray(model._visible)
+    columns = model._disc.columns.index
     angle = np.radians(uniform.lon[columns] + phases[:, None])
     fast = u0 * np.abs(np.sin(angle)) > vmax  # (nphase, ncol)
-    disc = NLAT * NLEV * np.sum(fast & np.asarray(model._disc_real))
-    layouts = model._limb_layout(state.altitude, state.r_planet)
+    disc = NLAT * NLEV * np.sum(fast & np.asarray(model._disc.columns.real))
+    layouts = model._limb.layout(state.altitude, state.r_planet)
     limb = sum(
         np.sum((u0 * np.abs(np.sin(np.radians(np.asarray(c.longitude) + p)))
                 [:, None] > vmax) & (np.asarray(c.wts) > 0))
@@ -373,7 +374,7 @@ def test_a_model_with_doppler_takes_the_jax_path(atm, opac):
 
 def test_doppler_with_clouds_and_reflected_light_matches_forward(
         atm, ref, mie_dir, forward_log_blend):
-    """With RM clouds and orbital_distance, the disc's thermal flux, its
+    """With RM clouds and starlight, the disc's thermal flux, its
     reflected light and the limb equal spectra.emission with Doppler shifts.
 
     The clouds' optics are not shifted, the gas's opacity is, in the disc's
@@ -386,10 +387,10 @@ def test_doppler_with_clouds_and_reflected_light_matches_forward(
     state = _state(atm)
     cloud_state = clouds_tests._cloud_state(ref, clouds, state)
     model = _model(atm, opac, doppler=_doppler(), clouds=clouds,
-                   orbital_distance=ae.ORBIT)
+                   starlight=Starlight(ae.ORBIT))
     got = model.model(state, cloud_state=cloud_state)
     still = _model(atm, opac, clouds=clouds_tests._clouds(
-        ref, mie_dir, opac.wavelength_um), orbital_distance=ae.ORBIT)
+        ref, mie_dir, opac.wavelength_um), starlight=Starlight(ae.ORBIT))
     dark = still.model(state, cloud_state=cloud_state)
     forward_clouds = clouds_tests._forward_clouds(mie_dir, ref, clouds,
                                                   cloud_state)

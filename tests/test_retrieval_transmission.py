@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import pytest
 
 from striker.opacity.providers import PCAOpacity
-from striker.retrieval import (AtmosphereState, DopplerSettings,
+from striker.retrieval import (AtmosphereState, DopplerSettings, Grid,
                                Transmission3D, depth_ppm, geometry)
 from striker.rt import fast_transit
 
@@ -63,10 +63,9 @@ def _model(table_args, nlev, phases, doppler, chunk, **kw):
         k: kw.pop(k)
         for k in ('rotation_period_days', 'ref_phases_deg', 'vmax') if k in kw
     }
-    return Transmission3D(LAT, LON, nlev, R_STAR, phases, wl, opac,
-                          kw.pop('zmax_ratio', 0.1), chunk=chunk,
-                          doppler=_doppler(doppler, **fields),
-                          dtype=np.float64, **kw)
+    grid = Grid(LAT, LON, nlev, phases, wl, kw.pop('zmax_ratio', 0.1))
+    return Transmission3D(grid, R_STAR, opac, chunk=chunk,
+                          doppler=_doppler(doppler, **fields), **kw)
 
 
 # (longitude step [deg], levels, zmax_ratio / the state's z_top / r_planet,
@@ -94,9 +93,9 @@ def test_model_equals_the_fixed_geometry_model_without_doppler(
     state = _state(nlev, lon=lon, alt=alt)
     phases = np.array([-12.0, 0.0, 9.0])
     opac = fast_transit.TableOpacity(table, t_nodes, logp, dtype=np.float64)
-    live = Transmission3D(LAT, lon, nlev, R_STAR, phases, wl, opac,
-                          zmax_factor * z_top / R_P, chunk=32,
-                          dtype=np.float64)
+    live = Transmission3D(Grid(LAT, lon, nlev, phases, wl,
+                               zmax_factor * z_top / R_P), R_STAR, opac,
+                          chunk=32)
     got = np.asarray(depth_ppm(live.model(state)))
     for k, ph in enumerate(phases):
         fixed = fast_transit.Transit3D(LAT, lon, np.asarray(state.altitude),
@@ -198,8 +197,8 @@ def _pca_model(dtype, doppler, **kw):
     opac = PCAOpacity(op, p_lay, abund, dtype=dtype)
     wl = 0.5 * np.exp(np.arange(nw) * 2e-5)
     fields = {k: kw.pop(k) for k in ('vmax',) if k in kw}
-    return Transmission3D(LAT, LON, 12, R_STAR, [-10.0, 0.0, 10.0], wl, opac,
-                          0.1, chunk=32, dtype=dtype,
+    grid = Grid(LAT, LON, 12, [-10.0, 0.0, 10.0], wl, 0.1)
+    return Transmission3D(grid, R_STAR, opac, chunk=32,
                           doppler=_doppler(doppler, **fields), **kw), abund
 
 
@@ -251,24 +250,31 @@ def test_diagnostics_count_the_clamps():
 
 
 def _build(**kw):
-    """A float64 Transmission3D on a table, with the arguments in kw
-    replaced."""
+    """A float64 Transmission3D on a table, with the Grid fields and the
+    arguments in kw replaced."""
     table, t_nodes, logp = _table()
-    args = dict(lat=LAT, lon=LON, n_levels=8, r_star=R_STAR, phases_deg=[0.0],
+    grid = dict(lat=LAT, lon=LON, n_levels=8, phases_deg=[0.0],
                 wavelength_um=0.5 * np.exp(np.arange(table.shape[-1]) * 3e-5),
+                zmax_ratio=0.1, lat_weights=None)
+    args = dict(r_star=R_STAR,
                 opacity=fast_transit.TableOpacity(table, t_nodes, logp,
-                                                  dtype=np.float64),
-                zmax_ratio=0.1, dtype=np.float64)
-    args.update(kw)
-    return Transmission3D(**args)
+                                                  dtype=np.float64))
+    for name, value in kw.items():
+        (grid if name in grid else args)[name] = value
+    return Transmission3D(Grid(**grid), **args)
 
 
 def test_construction_and_call_checks_name_the_value_and_the_fix():
     """Checks the errors of bad arguments: provider dtype, a Doppler setting
     given as a string, lon grid, wavelength grid, and a state of the wrong
     shape."""
+    # The model runs in its provider's dtype, which must be float32 or
+    # float64.
+    table, t_nodes, logp = _table()
+    half = fast_transit.TableOpacity(table, t_nodes, logp, dtype=np.float64)
+    half.dtype = np.float16
     with pytest.raises(ValueError, match='opacity provider'):
-        _build(dtype=np.float32)
+        _build(opacity=half)
     with pytest.raises(TypeError, match='DopplerSettings'):
         _build(doppler='exact')
     with pytest.raises(ValueError, match='uniform periodic'):

@@ -19,6 +19,7 @@ from striker.opacity.providers import PCAOpacity
 from striker.retrieval import geometry as retrieval_geometry
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
+from striker.retrieval.grid import Grid
 from striker.retrieval.settings import DopplerSettings
 from striker.rt import fast_transit
 from striker.rt import two_stream
@@ -54,18 +55,15 @@ def _provider(opac, dtype):
                                      dtype=dtype)
 
 
-def _model(atm, opac, phases=PHASES, dtype=np.float64, **kw):
-    return Emission3D(atm.lat,
-                      atm.lon,
-                      atm.z.size,
-                      ae.R_STAR,
-                      T_STAR,
-                      phases,
-                      opac.wavelength_um,
-                      _provider(opac, dtype),
-                      1.0,
-                      dtype=dtype,
-                      **kw)
+def _grid(atm, opac, phases=PHASES, lat_weights=None):
+    return Grid(atm.lat, atm.lon, atm.z.size, phases, opac.wavelength_um, 1.0,
+                lat_weights=lat_weights)
+
+
+def _model(atm, opac, phases=PHASES, dtype=np.float64, lat_weights=None,
+           **kw):
+    return Emission3D(_grid(atm, opac, phases, lat_weights), ae.R_STAR,
+                      T_STAR, _provider(opac, dtype), **kw)
 
 
 def _state(atm, dtype=np.float64):
@@ -331,13 +329,15 @@ def test_construction_refuses_bad_input(hot_atm, opac):
     with pytest.raises(ValueError, match='ln-uniform'):
         _model(hot_atm, opac,
                doppler=DopplerSettings('exact', rotation_period_days=2.0))
+    # The model runs in its provider's dtype, which must be float32 or
+    # float64.
+    half = _provider(opac, np.float64)
+    half.dtype = np.float16
     with pytest.raises(ValueError, match='dtype'):
-        Emission3D(hot_atm.lat, hot_atm.lon, NLEV, ae.R_STAR, T_STAR, PHASES,
-                   opac.wavelength_um, _provider(opac, np.float32), 1.0,
-                   dtype=np.float64)
+        Emission3D(_grid(hot_atm, opac), ae.R_STAR, T_STAR, half)
     with pytest.raises(ValueError, match='t_star'):
-        Emission3D(hot_atm.lat, hot_atm.lon, NLEV, ae.R_STAR, -1.0, PHASES,
-                   opac.wavelength_um, _provider(opac, np.float64), 1.0)
+        Emission3D(_grid(hot_atm, opac), ae.R_STAR, -1.0,
+                   _provider(opac, np.float64))
     model = _model(hot_atm, opac)
     bad = _state(hot_atm)
     bad = state_lib.AtmosphereState(bad.temperature[:, :-1], bad.pressure_pa,
@@ -416,9 +416,9 @@ def test_gradients_with_respect_to_the_abundances():
     provider = PCAOpacity(
         dict(coefT=coef, vec=np.stack([vec] * n_species), logT=log_t),
         layer_pa, ln_abundance, dtype=np.float64)
-    model = Emission3D(atm.lat, atm.lon, atm.z.size, ae.R_STAR, T_STAR,
-                       [0.0, 70.0], np.array([2.0, 4.5]), provider, 1.0,
-                       dtype=np.float64)
+    grid = Grid(atm.lat, atm.lon, atm.z.size, [0.0, 70.0],
+                np.array([2.0, 4.5]), 1.0)
+    model = Emission3D(grid, ae.R_STAR, T_STAR, provider)
     state = _state(atm)
     for part in ('disc_ppm', 'limb_ppm'):
 
