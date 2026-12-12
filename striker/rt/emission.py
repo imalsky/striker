@@ -2786,8 +2786,11 @@ def emission(atmosphere,
             ray's intensity (limb_intensity, (2 [evening, morning], nlat,
             ntau, nw)) and area (limb_area_m2, (nlat, ntau) per limb), so
             that F_p d^2 = sum(I_col A_col) + sum(I_limb A_limb) (+
-            reflected light over the 'tau=2/3' radius). Holds nw x nlat x
-            nlon values: for modest wavelength counts.
+            reflected light over the 'tau=2/3' radius). With any other
+            emitting_radius there are no limb rays and the disc is scaled
+            to that radius: F_p d^2 = (r_emit / r_planet)^2 sum(I_col
+            A_col). Holds nw x nlat x nlon values: for modest wavelength
+            counts.
 
     Returns:
         An EmissionSpectrum.
