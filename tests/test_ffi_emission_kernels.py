@@ -363,6 +363,11 @@ def test_column_workspaces_do_not_accumulate(column_case, monkeypatch):
     a smaller one reuses it, and a Pending dropped without result() gives its workspace back."""
     c = column_case
     ordinal = jax.devices()[0].local_hardware_id
+    # Start with no idle workspace: one left by an earlier test (a larger
+    # launch in test_column_cuda.py) would hold both sizes below.
+    leftover = column_cuda._IDLE.pop(ordinal, None)
+    if leftover is not None:
+        leftover.free()
 
     def run(ncol, take_result=True):
         monkeypatch.setitem(globals(), 'COL_NCOL', ncol)
