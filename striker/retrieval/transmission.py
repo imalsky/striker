@@ -342,11 +342,15 @@ class Transmission3D:
         column, level = self.pairs.column, self.pairs.level
         # The lookup runs in the model's precision whatever the state's (a
         # float64 state on a float32 model would run it in float64). The
-        # geometry (altitude, radius) and the winds keep the state's.
+        # geometry (altitude, radius) and the winds keep the state's. A
+        # column cooled far below the table reaches 1e-43 Pa, which is 0 in
+        # float32, and log(0) has no gradient: the pressure is floored, as
+        # in Emission3D (kappa is negligible there anyway).
         temperature = jnp.asarray(state.temperature,
                                   self.dtype)[:, column, level]
-        pressure_pa = jnp.asarray(state.pressure_pa,
-                                  self.dtype)[:, column, level]
+        pressure_pa = jnp.maximum(
+            jnp.asarray(state.pressure_pa, self.dtype),
+            fast_transit.P_FLOOR)[:, column, level]
         deck_depth = (None if cloud_top_pa is None else self._deck_depth(
             path, pressure_pa, cloud_top_pa))
         if self.clouds is not None:

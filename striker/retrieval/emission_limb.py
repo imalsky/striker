@@ -159,11 +159,6 @@ class Limb:
         def kappa(start):
             ln_gas = ln_kappa(start, n + 2 * pad).reshape(
                 1, n_cells, n + 2 * pad)
-            if pad:
-                # The last sub-batch reads past the padded end by the
-                # batches' padding (a slice that overshoots is moved back).
-                ln_gas = jnp.pad(ln_gas, ((0, 0), (0, 0), (0, nb * sub - n)),
-                                 mode='edge')
             return ln_gas, None if linear is None else linear(start)
 
         return fast_transit.limb_sweep(kappa,

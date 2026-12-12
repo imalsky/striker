@@ -413,3 +413,24 @@ def test_vmax_just_above_the_largest_speed_changes_nothing(mode):
     assert int(result.diagnostics.doppler_over_vmax) == 0
     np.testing.assert_array_equal(result.sector_area,
                                   big.model(state).sector_area)
+
+
+@pytest.mark.parametrize('doppler', ['off', 'exact', 'first', 'second'])
+def test_a_float32_model_keeps_gradients_where_the_pressure_underflows(
+        doppler):
+    """A top level at 1e-43 Pa (a column cooled far below the table) is 0 in
+    float32; the lookup's log(0) gave NaN gradients, and in 'first' and
+    'second' a NaN depth."""
+    model, _ = _pca_model(np.float32, doppler)
+    state = _state(12)
+    p = np.array(state.pressure_pa)
+    p[:, :, 0] = 1e-43
+
+    def total(ln_p):
+        sample = dataclasses.replace(state, pressure_pa=jnp.exp(ln_p))
+        return model.model(sample).sector_area.sum()
+
+    ln_p = jnp.log(jnp.asarray(p))
+    assert np.isfinite(total(ln_p))
+    assert np.all(np.isfinite(jax.grad(total)(ln_p)))
+

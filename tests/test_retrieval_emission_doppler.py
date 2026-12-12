@@ -293,11 +293,11 @@ def test_chunks_and_limb_batches_do_not_change_the_result(atm, monkeypatch):
     """Wavelength chunks, and sub-batches of the limb kernel inside a chunk,
     give the one-chunk numbers.
 
-    A chunk carries 2 pad pixels of opacity, and the kernel's last sub-batch
-    reads past them when the padding it adds to the chunk (here 100 wavelengths
-    in 15 sub-batches of 7: 5 pixels) is more than the padding leaves: a slice
-    that overshoots is moved back, which shifted the last wavelengths of a
-    chunk by up to 0.1% of the peak.
+    The kernel's last sub-batch reads past a chunk's Doppler padding by the
+    padding it adds to the chunk (here 100 wavelengths in 15 sub-batches of
+    7: 5 pixels); the forward limb kernel pads for it. Before, a slice that
+    overshot was moved back, which shifted the last wavelengths of a chunk by
+    up to 0.1% of the peak.
     """
     fine = _table(200, 1e-5)  # 1 pixel is 3 km/s: the winds shift by 2 pixels
     doppler = _doppler(vmax=9e3)
