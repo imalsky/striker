@@ -21,7 +21,7 @@ from striker.atmosphere import clouds as clouds_lib
 from striker.atmosphere import rm_clouds
 from striker.utils import constants
 
-__all__ = ['CloudState', 'RMClouds', 'gray_deck_kappa']
+__all__ = ['CloudState', 'RMClouds', 'check_cloud_state', 'gray_deck_kappa']
 
 _ASYMMETRY_WEIGHTINGS = ('scattering', 'extinction')
 # Opacity of the gray cloud deck in the cells at or below its top [1/m]: tau
@@ -46,6 +46,38 @@ def gray_deck_kappa(pressure_pa, cloud_top_pa, dtype):
       at or below the top, 0 above.
     """
     return GRAY_DECK_KAPPA_PER_M * (pressure_pa >= cloud_top_pa).astype(dtype)
+
+
+def check_cloud_state(clouds, cloud_state, cloud_arrs, shape):
+    """Raises ValueError unless the clouds given to a model call fit it.
+
+    Args:
+      clouds: The model's RMClouds, or None if it was built without clouds.
+      cloud_state: The call's CloudState, or None.
+      cloud_arrs: The call's padded cloud arrays, or None.
+      shape: The model's (nlat, nlon, n_levels).
+
+    Raises:
+      ValueError: If clouds are given to a model without clouds, are
+        missing from a model with clouds, or have the wrong shapes.
+    """
+    if clouds is None:
+        if cloud_state is not None or cloud_arrs is not None:
+            raise ValueError('cloud_state and cloud_arrs were given but the '
+                             'model was built without clouds: pass clouds= '
+                             '(an RMClouds) when building it')
+        return
+    if cloud_state is None:
+        raise ValueError('the model has clouds: pass cloud_state '
+                         '(RMClouds.state(...) of this sample)')
+    expected = {'extinction': (len(clouds.species),) + tuple(shape),
+                'row': tuple(shape)}
+    for name, want in expected.items():
+        got = jnp.shape(getattr(cloud_state, name))
+        if got != want:
+            raise ValueError(
+                f'cloud_state.{name} has shape {got}; this model needs '
+                f'{want} (the species, then (nlat, nlon, n_levels))')
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -92,7 +124,7 @@ class RMClouds:
                  mtlx,
                  aerosol_layers,
                  met_x_solar,
-                 gas_constant_j_kg_k,
+                 gas_constant,
                  wavelength_um,
                  qext_reference=None,
                  asymmetry_weighting='scattering',
@@ -110,7 +142,7 @@ class RMClouds:
             AERLAYERS).
           met_x_solar: Metallicity [x solar], selecting the condensation
             curves.
-          gas_constant_j_kg_k: Specific gas constant [J/kg/K].
+          gas_constant: Specific gas constant [J/kg/K].
           wavelength_um: (nw,) the model's wavelengths [um], ascending.
           qext_reference: If set, each native layer's tau is first
             multiplied by Q_ext at this table wavelength column (read_rm's
@@ -145,7 +177,7 @@ class RMClouds:
         p_native_pa = pressure[::-1]  # top first, as rm_cloud_tau
         self._p_native_bar = p_native_pa / constants.PA_PER_BAR
         self._molef = molef
-        self._rm_args = (float(gas_constant_j_kg_k), float(mtlx),
+        self._rm_args = (float(gas_constant), float(mtlx),
                          int(aerosol_layers), float(met_x_solar))
         index = [c for c, m in enumerate(molef) if m > 0]
         self.species = [rm_clouds.CLOUD_SPECIES[c] for c in index]
@@ -197,7 +229,7 @@ class RMClouds:
         return self.arrs
 
     def state(self, temperature_native, altitude_native, altitude,
-              pressure_pa, gravity_m_s2):
+              pressure_pa, gravity):
         """Puts one sample's clouds on its altitude levels.
 
         Args:
@@ -207,13 +239,13 @@ class RMClouds:
             increasing (its z output).
           altitude: (nlev,) the sample's level altitudes [m], descending.
           pressure_pa: (nlat, nlon, nlev) pressure [Pa] on those levels.
-          gravity_m_s2: Gravity [m/s^2]: a scalar, or (nlat, nlon, nP) per
+          gravity: Gravity [m/s^2]: a scalar, or (nlat, nlon, nP) per
             native level, deepest first.
 
         Returns:
           A CloudState on the levels.
         """
-        gravity = jnp.asarray(gravity_m_s2, float)
+        gravity = jnp.asarray(gravity, float)
         if gravity.ndim:
             gravity = gravity[..., ::-1]
         gas_constant, mtlx, layers, met = self._rm_args

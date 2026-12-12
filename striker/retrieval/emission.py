@@ -380,8 +380,9 @@ class Emission3D(emission_kernels.KernelPath):
         return -(-self.nw // -(-self.nw // chunk))
 
     def _check_state(self, state, cloud_state, cloud_arrs):
-        """Raises ValueError if the state's shapes do not fit the model, or
-        the clouds are given when the model has none (or the reverse)."""
+        """Raises ValueError if the state's or the clouds' shapes do not fit
+        the model, or the clouds are given when the model has none (or the
+        reverse)."""
         shape = (self.nlat, self.nlon, self.nlev)
         for name in ('temperature', 'pressure_pa'):
             got = jnp.shape(getattr(state, name))
@@ -392,23 +393,8 @@ class Emission3D(emission_kernels.KernelPath):
             raise ValueError(
                 f'state.altitude has shape {jnp.shape(state.altitude)}; '
                 f'this model needs ({self.nlev},)')
-        if self.clouds is None:
-            if cloud_state is not None or cloud_arrs is not None:
-                raise ValueError('cloud_state and cloud_arrs were given but '
-                                 'the model was built without clouds: pass '
-                                 'clouds= (an RMClouds) to Emission3D')
-            return
-        if cloud_state is None:
-            raise ValueError('the model has clouds: pass cloud_state '
-                             '(RMClouds.state(...) of this sample)')
-        nspecies = len(self.clouds.species)
-        for name, expected in (('extinction', (nspecies,) + shape),
-                               ('row', shape)):
-            got = jnp.shape(getattr(cloud_state, name))
-            if got != expected:
-                raise ValueError(
-                    f'cloud_state.{name} has shape {got}; this model needs '
-                    f'{expected} (the species, then (nlat, nlon, n_levels))')
+        retrieval_clouds.check_cloud_state(self.clouds, cloud_state,
+                                           cloud_arrs, shape)
 
     def model(self,
               state,

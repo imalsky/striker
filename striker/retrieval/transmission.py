@@ -9,9 +9,10 @@ The output is the absorbing area of each limb sector (east / west, latitude
 band) at each phase node, from which a retrieval builds per-exposure spectra
 through ingress and egress.
 
-The vertical scheme is fast_transit's shell='linear'. Units: SI (K, Pa, m,
-m/s); wavelengths in um (ln-uniform), phases in deg, rotation period in days.
-See docs/retrievals.rst.
+The vertical scheme is fast_transit's shell='linear'. RM clouds (RMClouds)
+add their extinction to the gas's. Units: SI (K, Pa, m, m/s); wavelengths in
+um (ln-uniform), phases in deg, rotation period in days. See
+docs/retrievals.rst.
 """
 import functools
 from typing import NamedTuple
@@ -21,7 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from striker.retrieval import clouds
+from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import geometry
 from striker.retrieval.results import Diagnostics, TransmissionResult
 from striker.retrieval.settings import DopplerSettings, check_opacity
@@ -61,8 +62,11 @@ class _Call(NamedTuple):
       path: (nlat, 2, nphase, nlev, nh) path weights [m].
       temperature, pressure_pa: (nlat, npair) values at the pairs [K, Pa].
       disc: (nlat, nlev) disc weight of each tangent level, divided by pi.
-      cloud_depth: (nlat, 2, nphase, nlev, 1) optical depth of the gray
+      deck_depth: (nlat, 2, nphase, nlev, 1) optical depth of the gray
         deck, or None.
+      cloud_state: The RM clouds on the pairs (a CloudState whose extinction
+        is (nspecies, nlat, npair) and row (nlat, npair)), or None.
+      cloud_arrs: The RM clouds' padded arrays, or None.
       shifts: The Doppler shifts, or None ('off').
       opacity_kw: Keyword arguments of the provider (arrs, abundances).
     """
@@ -70,7 +74,9 @@ class _Call(NamedTuple):
     temperature: jax.Array
     pressure_pa: jax.Array
     disc: jax.Array
-    cloud_depth: jax.Array | None
+    deck_depth: jax.Array | None
+    cloud_state: retrieval_clouds.CloudState | None
+    cloud_arrs: dict | None
     shifts: _Shifts | None
     opacity_kw: dict
 
@@ -120,6 +126,9 @@ class Transmission3D:
       pairs: The (column, level) pairs, a geometry.Pairs.
       cols: The columns any pair uses.
       arrs: The provider's padded arrays (opacity.pad's result).
+      clouds: The RMClouds, or None.
+      cloud_arrs: The clouds' padded arrays (RMClouds.pad's result), or
+        None.
     """
 
     def __init__(self,
@@ -136,7 +145,8 @@ class Transmission3D:
                  doppler=DopplerSettings(),
                  dtype=np.float32,
                  precision='highest',
-                 lat_weights=None):
+                 lat_weights=None,
+                 clouds=None):
         """Builds the pair superset and pads the opacity provider.
 
         Args:
@@ -159,14 +169,18 @@ class Transmission3D:
             'default' and 'high' use reduced-precision units.
           lat_weights: Optional (nlat,) limb-arc weights [rad] (e.g.
             Gauss-Legendre).
+          clouds: Optional RMClouds on the model's wavelengths, padded here
+            (build one per model). On the limb only their extinction
+            counts, added to the gas's as the forward transmission does,
+            and it is not Doppler shifted.
 
         Raises:
           TypeError: If doppler is not a DopplerSettings, or the provider
             lacks dtype, nw or pad.
           ValueError: If an argument is out of range: lon not uniform and
             periodic, wavelength_um not ln-uniform or not as long as the
-            provider's grid, an unknown precision, or a provider whose
-            dtype is not dtype.
+            provider's grid, an unknown precision, a provider whose dtype
+            is not dtype, or clouds on another number of wavelengths.
         """
         if not isinstance(doppler, DopplerSettings):
             raise TypeError('doppler must be a DopplerSettings, e.g. '
@@ -189,6 +203,10 @@ class Transmission3D:
             if not value > 0:
                 raise ValueError(f'{name} must be positive, not {value!r}')
         check_opacity(opacity, dtype, wavelength_um)
+        if clouds is not None and clouds.nw != wavelength_um.size:
+            raise ValueError(f'wavelength_um has {wavelength_um.size} values; '
+                             f'the clouds have {clouds.nw}: build the '
+                             'RMClouds on the same wavelengths')
         self.doppler = doppler
         self.nlat, self.nlon, self.nlev = (self.lat.size, self.lon.size,
                                            int(n_levels))
@@ -223,6 +241,11 @@ class Transmission3D:
         self.opacity = opacity
         self.arrs = opacity.pad(self.pad,
                                 self.nchunk * self.chunk + 2 * self.pad)
+        # The clouds are not shifted, so their batches start at the
+        # wavelength itself: no Doppler padding.
+        self.clouds = clouds
+        self.cloud_arrs = (None if clouds is None else clouds.pad(
+            0, self.nchunk * self.chunk))
 
     def weights(self, altitude, r_planet):
         """Path weights of each limb's rays on that limb's pairs.
@@ -252,15 +275,20 @@ class Transmission3D:
         uc, vc = state.vel_ew[:, col, lev], state.vel_ns[:, col, lev]
         lon, lat = self.lon[col][None], self.lat[:, None]
         pair_alt = jnp.asarray(state.altitude)[lev][None]  # the gas there
+        # With neither wind nor rotation the speed is a scalar 0.
         return jnp.stack([
-            los_velocity(uc, vc, lon, lat, pair_alt, state.r_planet,
-                         self.doppler.rotation_period_days, ph, 'obs',
-                         self.doppler.wind, self.doppler.rotation)
+            jnp.broadcast_to(
+                los_velocity(uc, vc, lon, lat, pair_alt, state.r_planet,
+                             self.doppler.rotation_period_days, ph, 'obs',
+                             self.doppler.wind, self.doppler.rotation),
+                uc.shape)
             for ph in (self.phases_deg if phases_deg is None else phases_deg)
         ])
 
-    def _check_state(self, state):
-        """Raises ValueError if the state's shapes do not fit the model."""
+    def _check_state(self, state, cloud_state, cloud_arrs):
+        """Raises ValueError if the state's or the clouds' shapes do not fit
+        the model, or the clouds are given when the model has none (or the
+        reverse)."""
         shape = (self.nlat, self.nlon, self.nlev)
         for name in ('temperature', 'pressure_pa', 'vel_ew', 'vel_ns'):
             got = jnp.shape(getattr(state, name))
@@ -271,8 +299,16 @@ class Transmission3D:
             raise ValueError(
                 f'state.altitude has shape {jnp.shape(state.altitude)}; '
                 f'this model needs ({self.nlev},)')
+        retrieval_clouds.check_cloud_state(self.clouds, cloud_state,
+                                           cloud_arrs, shape)
 
-    def model(self, state, arrs=None, abundances=None, cloud_top_pa=None):
+    def model(self,
+              state,
+              arrs=None,
+              abundances=None,
+              cloud_top_pa=None,
+              cloud_state=None,
+              cloud_arrs=None):
         """Absorbing area of each limb sector, per phase node.
 
         Pure JAX: it can be jitted and vmapped over samples, with the
@@ -285,6 +321,10 @@ class Transmission3D:
             provider's own). Not passed to TableOpacity, which has none.
           cloud_top_pa: Gray cloud top [Pa] (opaque at P >= cloud_top_pa),
             or None.
+          cloud_state: The sample's CloudState (RMClouds.state on the
+            sample's native temperatures and these levels). Needed exactly
+            when the model has clouds.
+          cloud_arrs: The clouds' padded arrays (default self.cloud_arrs).
 
         Returns:
           A TransmissionResult. sector_area (nphase, 2, nlat, nw) is the
@@ -294,11 +334,13 @@ class Transmission3D:
           at the phase nearest 0.
 
         Raises:
-          ValueError: If the state's shapes do not fit the model.
+          ValueError: If the state's shapes do not fit the model, or
+            cloud_state is missing or given without clouds.
         """
-        self._check_state(state)
+        self._check_state(state, cloud_state, cloud_arrs)
         call, core, over_vmax = self._call_arrays(state, arrs, abundances,
-                                                  cloud_top_pa)
+                                                  cloud_top_pa, cloud_state,
+                                                  cloud_arrs)
         starts = jnp.arange(self.nchunk) * self.chunk
         sector, level = lax.map(functools.partial(self._batch, call), starts)
         sector = jnp.moveaxis(sector, 0, 3).reshape(sector.shape[1:4] +
@@ -310,7 +352,8 @@ class Transmission3D:
             Diagnostics(doppler_over_vmax=over_vmax, top_above_zmax=top_above,
                         temperature_outside_range=jnp.zeros((), jnp.int32)))
 
-    def _call_arrays(self, state, arrs, abundances, cloud_top_pa):
+    def _call_arrays(self, state, arrs, abundances, cloud_top_pa, cloud_state,
+                     cloud_arrs):
         """Builds the arrays every wavelength batch of a call uses.
 
         Returns:
@@ -327,17 +370,22 @@ class Transmission3D:
         column, level = self.pairs.column, self.pairs.level
         temperature = state.temperature[:, column, level]
         pressure_pa = state.pressure_pa[:, column, level]
-        cloud_depth = (None if cloud_top_pa is None else self._cloud_depth(
+        deck_depth = (None if cloud_top_pa is None else self._deck_depth(
             path, pressure_pa, cloud_top_pa))
+        if self.clouds is not None:
+            cloud_state = retrieval_clouds.CloudState(
+                cloud_state.extinction[:, :, column, level],
+                cloud_state.row[:, column, level])
+            cloud_arrs = self.cloud_arrs if cloud_arrs is None else cloud_arrs
         shifts, over_vmax = None, jnp.zeros((), jnp.int32)
         if self.doppler.mode != 'off':
             shifts, over_vmax = self._doppler_shifts(state)
         call = _Call(path, temperature, pressure_pa,
-                     (disc / np.pi).astype(self.dtype), cloud_depth, shifts,
-                     opacity_kw)
+                     (disc / np.pi).astype(self.dtype), deck_depth, cloud_state,
+                     cloud_arrs, shifts, opacity_kw)
         return call, core, over_vmax
 
-    def _cloud_depth(self, path, pressure_pa, cloud_top_pa):
+    def _deck_depth(self, path, pressure_pa, cloud_top_pa):
         """Optical depth of the gray deck along each ray (one product per
         call, added to every batch).
 
@@ -349,7 +397,7 @@ class Transmission3D:
         Returns:
           (nlat, 2, nphase, nlev, 1) optical depth.
         """
-        opacity = clouds.gray_deck_kappa(pressure_pa, cloud_top_pa,
+        opacity = retrieval_clouds.gray_deck_kappa(pressure_pa, cloud_top_pa,
                                          self.dtype).reshape(
                                              self.nlat, 2, self.pairs.nh)
         return jnp.einsum('lkqja,lka->lkqj',
@@ -399,8 +447,14 @@ class Transmission3D:
         ln_kappa = self.opacity(call.temperature, call.pressure_pa, start,
                                 self.chunk + 2 * self.pad, **call.opacity_kw)
         tau = self._optical_depth(call, ln_kappa)
-        if call.cloud_depth is not None:
-            tau = tau + call.cloud_depth
+        if call.deck_depth is not None:
+            tau = tau + call.deck_depth
+        if call.cloud_state is not None:
+            # (nlat, npair, chunk) extinction [1/m], added to the gas's
+            # linearly: the optical depth is linear in kappa.
+            k_ext = self.clouds.cell_sums(call.cloud_state, start, self.chunk,
+                                          call.cloud_arrs)[0]
+            tau = tau + self._absorb(call.path, k_ext.astype(self.dtype))
         return self._reduce(call.disc, tau, start)
 
     def _optical_depth(self, call, ln_kappa):

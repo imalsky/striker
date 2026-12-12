@@ -162,6 +162,10 @@ code.
   read past the padded wavelength edge. Raise ``DopplerSettings.vmax``.
 - ``top_above_zmax``: 1 if the state's top level is above ``zmax_ratio *
   r_planet``. The pair superset may miss pairs. Raise ``zmax_ratio``.
+- ``temperature_outside_range``: the cells whose temperature is outside
+  ``Emission3D``'s ``temperature_range``. It sizes the CUDA kernels'
+  table-row budget, and a call over the budget gives NaN. It is 0 without a
+  range, and always 0 in ``Transmission3D``.
 
 :func:`~striker.retrieval.state.floor_columns` counts the columns whose
 hydrostatic radius reached the cap of 20 ``r_planet`` (unbound gas). Call it
@@ -201,6 +205,18 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
 - Per wavelength batch, ``model(cloud_state, start, n, arrs)`` gives the
   clouds' extinction [1/m], single-scattering albedo and asymmetry per cell,
   each (nlat, nlon, nlev, n).
+- ``Transmission3D(..., clouds=clouds)`` takes them like ``Emission3D``: build
+  the ``RMClouds`` on the model's wavelengths (one per model, because
+  ``pad`` frees its tables), and pass the sample's ``CloudState`` to
+  ``model(state, cloud_state=...)``. ``cloud_arrs=`` replaces the padded
+  tables. The clouds' extinction adds to the gas's on the pairs, and the
+  optical depth is the product of the path weights with the sum, as the
+  forward transmission treats a cloud (extinction only, no scattering,
+  blended linearly). It is not Doppler shifted, as in the forward code. A
+  ``cloud_top_pa`` deck adds to it. The depth equals ``Transit3D``'s given
+  the same clouds (``shell='linear'``, ``kappa_blend='linear'``, no latitude
+  drift) to the last bit on the test table, and gradients through
+  ``RMClouds.state`` match central differences.
 
 Emission3D
 ----------
@@ -249,6 +265,64 @@ batch. By default it is the most that fits a quarter of
 ``lat_weights`` sets the limb rays' areas. The disc keeps the latitude cells
 of the forward code.
 
+Clouds and reflected starlight
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Pass ``clouds=`` (an ``RMClouds`` on the model's wavelengths) when you build
+the model, and a ``CloudState`` to every call as ``cloud_state=``
+(``RMClouds.state`` of that sample). ``cloud_arrs=`` replaces the padded
+cloud tables, as ``arrs=`` does for the provider. The model refuses a
+``cloud_state`` it does not expect, and a missing one, with an error. The
+clouds act in two ways.
+
+- **Disc.** Their extinction adds to the gas's, and the mixture's
+  single-scattering albedo and asymmetry go to the forward code's two-stream
+  solve (``rt.emission.scattering_solve``), one wavelength at a time. With
+  clouds the solve is in float64, whatever ``dtype``, as in the forward code.
+  The asymmetry is weighted by scattering or by extinction, as the
+  ``asymmetry_weighting`` of the ``RMClouds`` says.
+- **Limb.** Only their extinction counts, added to the gas's linearly, as in
+  ``Transit3D.limb_emission``. The clouds absorb there and do not scatter.
+
+``orbital_distance`` [m] adds the reflected starlight, as the forward
+``orbital_distance`` does. Only clouds scatter, so a model without clouds
+reflects nothing: it warns once, and ``reflected_ppm`` is 0. The starlight on
+each visible column comes from ``incident_frac`` (a number, or an array on
+the grid, in [0, 1]) and ``stellar_angle``: ``'local'`` uses each column's
+own zenith angle, ``'phase'`` the C code's single one. ``delta_eddington``
+scales the cloudy solve as the forward code does. The reflected flux is
+spread over the radius where the limb rays' chord optical depth is 2/3
+(``emitting_radius='limb'`` in the forward code), averaged around the limb
+with ``lat_weights``. It goes to ``reflected_ppm``, never to ``disc_ppm``.
+
+CUDA kernels
+^^^^^^^^^^^^
+
+A float32 model whose ``TableOpacity`` is on a GPU runs the disc and the limb
+as CUDA kernels (``striker.retrieval.emission_kernels``) in place of plain
+JAX, if NVRTC is available. A model with clouds, and a call with a gray deck
+(``cloud_top_pa``) or with abundances, take the JAX path. The model logs once
+why it cannot use the kernels, and runs the JAX path. The gradient of the
+kernel path is the JAX path's, recomputed in the backward pass, so only
+reverse mode works on it (``jax.jvp`` raises ``TypeError``), and it has the
+JAX path's memory use. ``model.uses_kernels`` says which path runs; set it to
+False to force the JAX path. Results agree with the JAX path to float32
+rounding (5e-7 relative at most on the test grid).
+
+A compiled program cannot size the kernels' shared memory from the table
+rows a call uses, so it is sized for a budget.
+``temperature_range=(t_min, t_max)`` [K] sets it to the rows of the
+temperature nodes that bracket the range, times every pressure node (the
+pressure is part of the state and has no range); without it the budget is
+every row. A call that uses more rows gives NaN, and
+``diagnostics.temperature_outside_range`` counts the cells outside the range
+(it can be nonzero without a NaN).
+
+On the HAT-P-32b clear case (48 x 96 x 60 cells, 31783 wavelengths, one
+phase, float32, RTX 6000 Ada) a call takes 83 ms with the budget of
+700-2800 K, 146 ms with every row, and 1152 ms on the JAX path. A vmap over
+samples is no faster per sample: the kernels run one after another.
+
 Agreement with the forward code
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -262,6 +336,14 @@ differences over three phases and four wavelengths.
   by one float32 rounding.
 - float32: the disc agrees to 2e-7 (the lookup is ``exp(ln kappa)`` here and
   ``10**log10 kappa`` there).
+- With RM clouds and reflected light (float64, against
+  ``spectra.emission(slant_sampling=False)`` with the forward radii's gas
+  blend set to ``'log'``, the limb kernel's): the thermal disc agrees to
+  2e-15, the reflected light to 5.5e-9, the limb to 4e-8 of the peak and
+  ``fp_fs_ppm`` to 1.9e-7. The forward default blend is ``'state'``. With
+  it, the reflected light differs by 1.7e-6 on the test table, because the
+  radius where the chord optical depth is 2/3 moves with the blend. How much
+  depends on the table.
 - An isothermal atmosphere gives ``fp_fs_ppm * B(t_star) / B(T)`` equal to
   the transit depth of ``Transit3D`` on the same crossings, to 1e-5.
 - A thin gray atmosphere with B linear in tau gives a disc flux of
@@ -291,6 +373,12 @@ about 1e7 m, so the value carries about 1e-8 of rounding noise that a small
 step turns into error in the slope. Pressure is perturbed as a ratio,
 because it spans many decades.
 
+With RM clouds the same test passes the gradients through ``RMClouds.state``:
+the condensation, the remap onto the levels and the Mie rows. It covers the
+disc, the limb and ``reflected_ppm``, with respect to temperature, ln
+pressure, an altitude scale and a scale of the native temperatures.
+``Transmission3D`` has the same test (``sector_area`` and ``level_area``).
+
 The forward code clips a layer's optical depth at ``two_stream.DTAU_MAX``.
 The result has a kink where a layer reaches it, and the gradient there is
 one-sided: 0 for the clipped layer.
@@ -302,12 +390,13 @@ The forward emission has these. Emission3D does not.
 
 - Doppler shifts. ``doppler`` accepts only a ``DopplerSettings`` with mode
   ``'off'``.
-- Slant sampling of the disc columns, reflected light, scattering clouds and
-  the emitting-radius options.
-- Opaque decks and the RM clouds. ``cloud_top_pa`` is a gray absorber:
-  kappa = 1 / m in the cells at or below the top
+- Slant sampling of the disc columns (it is always off).
+- Opaque decks. ``cloud_top_pa`` is a gray absorber: kappa = 1 / m in the
+  cells at or below the top
   (:func:`striker.retrieval.clouds.gray_deck_kappa`, the same function as in
-  ``Transmission3D``). It is not a continuous deck.
+  ``Transmission3D``). It is not a continuous deck, and it does not scatter.
+- The emitting-radius options. The reflected light uses the radius of the
+  limb rays (``'limb'``) only.
 - The disc's latitude weights follow the grid's cells, not ``lat_weights``.
 
 Moving from tran3d.py

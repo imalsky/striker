@@ -191,7 +191,7 @@ def test_construction_checks(ref, mie_dir):
               mtlx=MTLX,
               aerosol_layers=LAYERS,
               met_x_solar=MET,
-              gas_constant_j_kg_k=GAS_CONSTANT,
+              gas_constant=GAS_CONSTANT,
               wavelength_um=ref['wl'])
     with pytest.raises(ValueError, match='descending'):
         rclouds.RMClouds(**dict(kw, pressure_native_pa=ref['p_bar'] * 1e5))
