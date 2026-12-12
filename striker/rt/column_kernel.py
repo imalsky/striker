@@ -4,10 +4,11 @@ emission's 'block' path in float32 on a GPU: each program walks one column
 up its layers for a block of wavelengths, in registers. The table lookup is
 emission._block_kappa's, the layer terms and the upward recursion are
 two_stream.thermal_pure_absorption's, in the same order of operations. On an
-RTX 6000 Ada the column intensities equal the XLA path's bit for bit, and the
-disc-summed spectra to 1e-15 relative (the float64 sums run in another
-order), on the production GCM grid (31,783 wavelengths) at four temperature
-fields and two phases. The XLA path writes every layer's optical depth, Planck
+RTX 6000 Ada the column intensities equal the XLA path's bit for bit (a test
+grid with layer optical depths up to 1e13). On the production GCM grid
+(31,783 wavelengths) at four temperature fields and two phases the
+disc-summed spectra agreed to 1e-15 relative (the float64 sums run in
+another order). The XLA path writes every layer's optical depth, Planck
 function and source term to memory and loops over blocks of 64 wavelengths;
 this kernel keeps them in registers (about 5x faster there). It holds every
 column's intensity at once: about 1.5 GB with the float64 disc sum on the
@@ -59,8 +60,8 @@ def _column(m_ref, q_ref, wt_ref, wp_ref, sh_ref, dl_ref, tif_ref, tab_ref,
         return scale * jnp.exp(-x) / -jnp.expm1(-x)
 
     def dtau_at(k):
-        # emission._block_kappa times the path length, then the clip of
-        # thermal_pure_absorption.
+        # emission._block_kappa times the path length, then the two clips of
+        # thermal_pure_absorption: (for the exponentials, for the slope).
         m, q = m_ref[c, k], q_ref[c, k]
         wt, wp, sh, dl = wt_ref[c, k], wp_ref[c, k], sh_ref[c, k], dl_ref[c, k]
         row = (m * n_p + q) * nw
@@ -68,21 +69,23 @@ def _column(m_ref, q_ref, wt_ref, wp_ref, sh_ref, dl_ref, tif_ref, tab_ref,
         c1 = (tab_ref[row + n_p * nw + lam] * (1 - wp) +
               tab_ref[row + n_p * nw + nw + lam] * wp)
         kappa = jnp.power(jnp.float32(10.0), c0 * (1 - wt) + c1 * wt + sh)
-        return jnp.clip(kappa * dl, two_stream.DTAU_MIN, two_stream.DTAU_MAX)
+        d = kappa * dl
+        return (jnp.clip(d, two_stream.DTAU_MIN, two_stream.DTAU_MAX),
+                jnp.clip(d, two_stream.DTAU_MIN, two_stream.DTAU_SLOPE_MAX))
 
     # The bottom layer's seed (two_stream._bottom_seed, mu = 1).
-    d = dtau_at(ntau - 1)
+    d, d_slope = dtau_at(ntau - 1)
     b_lo = planck(tif_ref[c, ntau])
-    b1 = (b_lo - planck(tif_ref[c, ntau - 1])) / d
+    b1 = (b_lo - planck(tif_ref[c, ntau - 1])) / d_slope
     b1 = jnp.where(d <= two_stream.DTAU_MIN, 0.0, b1) * jnp.expm1(-d)**2
     up = two_pi * (b1 + b_lo * 1.0)
 
     def layer(i, carry):
         # up = up * exp(-dtau) + source, from the bottom layer to the top.
         up, b_lo = carry
-        d = dtau_at(ntau - 1 - i)
+        d, d_slope = dtau_at(ntau - 1 - i)
         b_hi = planck(tif_ref[c, ntau - 1 - i])
-        b1 = (b_lo - b_hi) / d
+        b1 = (b_lo - b_hi) / d_slope
         absorbed = -jnp.expm1(-d)
         series = d * d * (0.5 - d * (1.0 / 3.0 - d * (1.0 / 8.0 - d *
                                                        (1.0 / 30.0 - d / 144.0))))

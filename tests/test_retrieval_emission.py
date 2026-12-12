@@ -433,9 +433,10 @@ def test_gradients_with_respect_to_the_abundances():
     """Reverse-mode gradients of the disc and the limb with respect to the
     ln mixing ratios of a PCAOpacity agree with central differences.
 
-    The solve clips a layer's optical depth at two_stream.DTAU_MAX, so the
-    result has kinks where a layer reaches it. These abundances keep every
-    layer off the kinks by more than the difference step.
+    The solve clips a layer's optical depth at two_stream.DTAU_MAX in its
+    exponentials, so the result has kinks of order exp(-30) where a layer
+    reaches it. These abundances keep every layer off the kinks by more than
+    the difference step.
     """
     atm = ae.atmosphere(4, 8, 8, _hot, Z_TOP)
     rng = np.random.default_rng(4)

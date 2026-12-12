@@ -20,9 +20,11 @@ Attributes:
     MU_1_LONGWAVE: The longwave two-stream quadrature cosine (hemispheric
         mean).
     DTAU_MIN: Smallest per-layer optical depth passed to the solve.
-    DTAU_MAX: Largest per-layer optical depth passed to the solve for a
-        layer that does not scatter (w0 == 0).
+    DTAU_MAX: Largest per-layer optical depth in the solve's exponentials
+        for a layer that does not scatter (w0 == 0).
     DTAU_MAX_SCATTERING: The same for a scattering layer (w0 > 0).
+    DTAU_SLOPE_MAX: Largest per-layer optical depth in the source slope
+        Delta B / dtau, which otherwise takes the layer's own depth.
 """
 import jax
 import jax.numpy as jnp
@@ -39,12 +41,21 @@ MU_1_LONGWAVE = 0.5
 # solve gave a *different*, equally unphysical answer under JAX's compiled
 # scan than under a plain Python loop -- both wrong, just wrong
 # differently, because the underlying matrix was numerically singular).
-# Neither bound affects any physically realistic profile: DTAU_MAX=30
-# means "exp(-30) =~ 1e-13, already indistinguishable from fully opaque";
-# DTAU_MIN=1e-8 is far below the smallest per-layer optical depth any real
-# opacity calculation should produce.
+# DTAU_MAX = 30 bounds the exponentials and the thin-layer series only:
+# exp(-30) =~ 1e-13, already opaque. The source slope b1 = Delta B / dtau
+# takes the layer's own dtau (floored at DTAU_MIN, capped at
+# DTAU_SLOPE_MAX). From the clipped dtau, an opaque layer emitted
+# B_top + Delta B / 30 instead of B_top + Delta B / dtau: 4e-3 too much at
+# dtau 100 on a 800-1600 K column at 2 um, and a black deck's emitting
+# layer (dtau ~4e11) is such a layer. DTAU_MIN = 1e-8 is far below the
+# smallest per-layer optical depth any real opacity calculation should
+# produce.
 DTAU_MIN = 1e-8
 DTAU_MAX = 30.0
+# The cap of the slope's dtau, so that b1 is finite and nonzero for any
+# finite or infinite dtau, and the CUDA kernel's fast reciprocal (valid below
+# 2^126 =~ 8.5e37) gives the same value. At 1e30 the slope term is nothing.
+DTAU_SLOPE_MAX = 1e30
 # A scattering layer is not opaque at dtau = 30: diffuse light leaks through
 # a conservative scatterer as ~1 / dtau, so with the cap at 30 per layer an
 # "opaque" white deck passed the hot interior's light through ~750 optical
@@ -319,7 +330,7 @@ def _bottom_seed(b0_bottom, b1_bottom, dtau_bottom, mu):
 
     Args:
         b0_bottom: (...,) Planck function at the bottom interface.
-        b1_bottom: (...,) the bottom layer's dB/dtau.
+        b1_bottom: (...,) the bottom layer's dB/dtau, from its own dtau.
         dtau_bottom: (...,) the bottom layer's (clipped) dtau.
         mu: The emergent-intensity cosine.
 
@@ -361,11 +372,16 @@ def thermal_pure_absorption(dtau, temperature, nu, b0=None):
     Returns:
         Thermal intensity, shape dtau.shape[:-1].
     """
-    dtau = jnp.clip(jnp.asarray(dtau), DTAU_MIN, DTAU_MAX)
+    dtau = jnp.asarray(dtau)
+    # The slope Delta B / dtau takes the layer's own dtau; the exponentials
+    # and the thin-layer terms take the clipped one (see DTAU_MAX).
+    dtau_slope = jnp.clip(dtau, DTAU_MIN, DTAU_SLOPE_MAX)
+    dtau = jnp.clip(dtau, DTAU_MIN, DTAU_MAX)
     if b0 is None:
         b0 = planck_nu(nu, interface_temperatures(temperature))
-    dtau_safe = jnp.where(dtau > 0, dtau, 1.0)
-    b1 = jnp.where(dtau > 0, (b0[..., 1:] - b0[..., :-1]) / dtau_safe, 0.0)
+    dtau_safe = jnp.where(dtau_slope > 0, dtau_slope, 1.0)
+    b1 = jnp.where(dtau_slope > 0, (b0[..., 1:] - b0[..., :-1]) / dtau_safe,
+                   0.0)
     # b0 + b1 * (1 / (y1 + y2) - MU_1), and that bracket is 0.
     alpha_1 = 2.0 * jnp.pi * b0[..., :-1]
     alpha_2 = 2.0 * jnp.pi * b1
@@ -606,6 +622,10 @@ def two_stream(dtau,
                           dtau.shape)
     if delta_eddington:
         dtau, w0, g0 = delta_eddington_scale(dtau, w0, g0)
+    # The slope Delta B / dtau takes the layer's own (scaled) dtau; every
+    # exponential (the layer optics, taucs and the starlight, e_mu, the
+    # thin-layer and growing terms) the clipped one (see DTAU_MAX).
+    dtau_slope = jnp.clip(dtau, DTAU_MIN, DTAU_SLOPE_MAX)
     dtau = jnp.clip(dtau, DTAU_MIN,
                     jnp.where(w0 > 0, DTAU_MAX_SCATTERING, DTAU_MAX))
     ntau = dtau.shape[-1]
@@ -633,9 +653,10 @@ def two_stream(dtau,
                             last_valid_temp[..., None], temps_iface)
 
     b0 = planck_nu(nu, temps_iface)  # (..., ntau+1)
-    dtau_safe = jnp.where(dtau > 0, dtau, 1.0)
+    dtau_safe = jnp.where(dtau_slope > 0, dtau_slope, 1.0)
     # (..., ntau)
-    b1 = jnp.where(dtau > 0, (b0[..., 1:] - b0[..., :-1]) / dtau_safe, 0.0)
+    b1 = jnp.where(dtau_slope > 0, (b0[..., 1:] - b0[..., :-1]) / dtau_safe,
+                   0.0)
 
     # The top boundary is at index 0, with empty space above it: no
     # downward diffuse light. (The C code added (1 - exp(-dtau_0 / mu_1))
@@ -676,11 +697,16 @@ def two_stream(dtau,
     # layer thins; damped as in _bottom_seed ((1 - exp(-dtau))^2: unchanged
     # for an optically thick bottom layer), or a thin scattering bottom
     # layer brings back the blow-up _bottom_seed removes.
-    b1_cp = b1.at[..., -1].multiply(jnp.expm1(-dtau[..., -1])**2)
+    bottom_damping = jnp.expm1(-dtau[..., -1])**2
+    b1_cp = b1.at[..., -1].multiply(bottom_damping)
     cp = (b0[..., :-1] + b1_cp * temp_gamma) * 2.0 * jnp.pi * MU_1_LONGWAVE
     cm = (b0[..., :-1] - b1_cp * temp_gamma) * 2.0 * jnp.pi * MU_1_LONGWAVE
-    cpb = cp + b1_cp * dtau * 2.0 * jnp.pi * MU_1_LONGWAVE
-    cmb = cm + b1_cp * dtau * 2.0 * jnp.pi * MU_1_LONGWAVE
+    # C+- at the layer's bottom add b1_cp times the layer's dtau, i.e. its
+    # Delta B (damped the same at the bottom layer); b1_cp times the clipped
+    # dtau would fall short for an opaque layer.
+    delta_b = (b0[..., 1:] - b0[..., :-1]).at[..., -1].multiply(bottom_damping)
+    cpb = cp + delta_b * 2.0 * jnp.pi * MU_1_LONGWAVE
+    cmb = cm + delta_b * 2.0 * jnp.pi * MU_1_LONGWAVE
 
     # The top boundary is at index 0; interior rows are interleaved odd
     # (2j+1) / even (2(j+1)), see _tridiag_rows.

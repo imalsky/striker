@@ -552,9 +552,11 @@ disc, the limb and ``reflected_ppm``, with respect to temperature, ln
 pressure, an altitude scale and a scale of the native temperatures.
 ``Transmission3D`` has the same test (``sector_area`` and ``level_area``).
 
-The forward code clips a layer's optical depth at ``two_stream.DTAU_MAX``.
-The result has a kink where a layer reaches it, and the gradient there is
-one-sided: 0 for the clipped layer.
+The forward code clips a layer's optical depth at ``two_stream.DTAU_MAX``
+in its exponentials only. The layer's source slope (Delta B / dtau) takes
+its own optical depth, so the result is continuous where a layer reaches
+the clip. The kink left there is of order exp(-30), from the exponentials,
+whose gradient is 0 past the clip.
 
 The gradient with respect to ``cloud_top_pa`` is exactly 0 in both models. The
 gray deck is a step on whole cells (every cell at or below the top is opaque,

@@ -6,8 +6,9 @@
 constexpr int kWave = 16;           // wavelengths per lane
 constexpr int kStride = kWave + 1;  // shared-memory row stride in floats, odd against bank conflicts
 constexpr int kWarp = 32;
-constexpr float kDtauMin = 1.0e-8f;  // two_stream.DTAU_MIN
-constexpr float kDtauMax = 30.0f;    // two_stream.DTAU_MAX
+constexpr float kDtauMin = 1.0e-8f;       // two_stream.DTAU_MIN
+constexpr float kDtauMax = 30.0f;         // two_stream.DTAU_MAX: the exponentials' dtau
+constexpr float kDtauSlopeMax = 1.0e30f;  // two_stream.DTAU_SLOPE_MAX: the slope's dtau, inside recip()'s range
 constexpr float kTwoPi = 6.28318530717958648f;
 constexpr long long kQuietNan = 0x7ff8000000000000LL;  // float64 bits
 
@@ -106,11 +107,13 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
   const bool live = g < ncol;
   const int c = live ? g : ncol - 1;
 
-  // The layer's dtau at wavelength j: the bilinear log10 kappa (P first, then T), 10^, times the path.
+  // The layer's dtau at wavelength j: the bilinear log10 kappa (P first, then T), 10^, times the path. x: clipped
+  // for the exponentials; y: for the slope b1 = Delta B / dtau, the layer's own dtau (both floored at kDtauMin).
   auto dtau = [&](const int4& at, const float4& cl, int j) {
     const float c0 = tile[at.x + j] * (1.0f - cl.y) + tile[at.y + j] * cl.y;
     const float c1 = tile[at.z + j] * (1.0f - cl.y) + tile[at.w + j] * cl.y;
-    return fminf(fmaxf(exp10f(c0 * (1.0f - cl.x) + c1 * cl.x + cl.z) * cl.w, kDtauMin), kDtauMax);
+    const float d = fmaxf(exp10f(c0 * (1.0f - cl.x) + c1 * cl.x + cl.z) * cl.w, kDtauMin);
+    return make_float2(fminf(d, kDtauMax), fminf(d, kDtauSlopeMax));
   };
 
   float up[kWave], b_lo[kWave];
@@ -121,25 +124,28 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
     const float2 lo = ly.iface[ntau * ncol + c], hi = ly.iface[(ntau - 1) * ncol + c];
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float d = dtau(at, cl, j);
+      const float2 dd = dtau(at, cl, j);
+      const float d = dd.x;
       b_lo[j] = planck(scale[j], x0[j], lo.x, lo.y);
       const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
-      const float b1 = d <= kDtauMin ? 0.0f : (b_lo[j] - b_hi) / d;
+      const float b1 = d <= kDtauMin ? 0.0f : (b_lo[j] - b_hi) / dd.y;
       const float absorbed = d < 1.0f ? -expm1_series(-d) : 1.0f - expf(-d);
       up[j] = kTwoPi * (b1 * (absorbed * absorbed) + b_lo[j]);
     }
   }
-  // up = up e^-d + 2 pi (B_hi (1 - e^-d) + b1 (1 - (1 + d) e^-d)), b1 = (B_lo - B_hi) / d, bottom to top.
+  // up = up e^-d + 2 pi (B_hi (1 - e^-d) + b1 (1 - (1 + d) e^-d)), b1 = (B_lo - B_hi) / d_slope, bottom to top
+  // (d clipped at kDtauMax, d_slope at kDtauSlopeMax; equal below 30).
   for (int k = ntau - 1; k >= 0; --k) {
     const int4 at = ly.corner[k * ncol + c];
     const float4 cl = ly.cell[k * ncol + c];
     const float2 hi = ly.iface[k * ncol + c];
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float d = dtau(at, cl, j);
+      const float2 dd = dtau(at, cl, j);
+      const float d = dd.x;
       const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
-      // e^-d, 1 - e^-d and (1 - (1 + d) e^-d) / d; the last two from their series below d = 1, where they
-      // would cancel.
+      // e^-d, 1 - e^-d and (1 - (1 + d) e^-d) / d_slope; the last two from their series below d = 1, where they
+      // would cancel (and d_slope = d).
       float e, absorbed, linear_d;
       if (d < 1.0f) {
         absorbed = -expm1_series(-d);
@@ -148,7 +154,7 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
       } else {
         e = expf(-d);
         absorbed = 1.0f - e;
-        linear_d = (absorbed - d * e) * recip(d);
+        linear_d = (absorbed - d * e) * recip(dd.y);
       }
       up[j] = up[j] * e + (kTwoPi * b_hi * absorbed + kTwoPi * (b_lo[j] - b_hi) * linear_d);
       b_lo[j] = b_hi;
