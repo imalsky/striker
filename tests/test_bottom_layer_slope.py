@@ -5,6 +5,8 @@ layer does not blow up. The upward intensity's scattered source then uses that d
 own emission the real one: alpha_1 = 2 pi (B_top + b1_damped (1 / (y1 + y2) - mu_1)),
 alpha_2 = 2 pi (w0 b1_damped + (1 - w0) b1). Checked against three known answers: a vanishing bottom layer does not
 matter, w0 -> 0 is thermal_pure_absorption, and an independent integration of the two-stream flux equations.
+That integration builds in the same source (damped profile in the fluxes, real slope in the emission), so it checks
+the implementation of that source; the source itself follows from the flux system's particular solution.
 """
 import numpy as np
 import pytest

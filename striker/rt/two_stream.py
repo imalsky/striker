@@ -52,9 +52,10 @@ MU_1_LONGWAVE = 0.5
 # produce.
 DTAU_MIN = 1e-8
 DTAU_MAX = 30.0
-# The cap of the slope's dtau, so that b1 is finite and nonzero for any
-# finite or infinite dtau, and the CUDA kernel's fast reciprocal (valid below
-# 2^126 =~ 8.5e37) gives the same value. At 1e30 the slope term is nothing.
+# The cap of the slope's dtau, so that b1 is finite for any finite or
+# infinite dtau (in float32 it underflows to 0, the right limit), and the
+# CUDA kernel's fast reciprocal (valid below 2^126 =~ 8.5e37) gives the same
+# value. At 1e30 the slope term is nothing.
 DTAU_SLOPE_MAX = 1e30
 # A scattering layer is not opaque at dtau = 30: diffuse light leaks through
 # a conservative scatterer as ~1 / dtau, so with the cap at 30 per layer an
