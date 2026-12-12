@@ -1291,6 +1291,26 @@ def _check_radii(radii):
                          f'positive [m], not {radii.min()} ... {radii.max()}')
 
 
+# Pointwise test tolerance: the same elementwise arithmetic on reordered
+# cells can differ in the last bits (vector against scalar loops).
+_POINTWISE_RTOL = 1e-12
+
+
+def _pointwise(name, what, evaluate, T_cells, P_cells):
+    """evaluate(T_cells, P_cells), refused unless it is pointwise.
+
+    A function that fills by grid index (out[:, 12:] = ...) gives the
+    sampled cells' shape but puts its values on the wrong cells; it is
+    caught by evaluating it on the columns in reverse order.
+    """
+    out = evaluate(T_cells, P_cells)
+    back = evaluate(T_cells[:, ::-1], P_cells[:, ::-1])[:, ::-1]
+    if not np.allclose(back, out, rtol=_POINTWISE_RTOL, atol=0.0):
+        raise ValueError(f'{name}: the {what} function is not pointwise: '
+                         'reordering its cells changes its values')
+    return out
+
+
 def _clouds_on_rays(clouds, sampled, T_cells, P_cells):
     """Evaluates clouds given as functions of (T, P) on the ray's cells.
 
@@ -1332,12 +1352,16 @@ def _clouds_on_rays(clouds, sampled, T_cells, P_cells):
             continue
         try:
             if callable(c.field):
-                sampled.fields[row] = clouds_lib.check_field(
-                    c.name, c.field(T_cells, P_cells), T_cells.shape)
+                sampled.fields[row] = _pointwise(
+                    c.name, 'field', lambda T, P, c=c: clouds_lib.check_field(
+                        c.name, c.field(T, P), T.shape), T_cells, P_cells)
             for which, scale in (('albedo', sampled.albedo_scale),
                                  ('asymmetry', sampled.asymmetry_scale)):
                 if callable(getattr(c, f'{which}_field')):
-                    scale[row] = c.spatial_on(which, T_cells, P_cells)
+                    scale[row] = _pointwise(
+                        c.name, f'{which}_field',
+                        lambda T, P, c=c, w=which: c.spatial_on(w, T, P),
+                        T_cells, P_cells)
         except ValueError as err:
             raise ValueError(
                 f'{err}. With slant_sampling=True a cloud function gets the '

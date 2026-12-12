@@ -146,3 +146,24 @@ def test_cloud_function_must_be_pointwise(atm, opac):
     fixed = clouds.Cloud(lambda T, P: grid_field, name='fixed')
     with pytest.raises(ValueError, match='pointwise'):
         _setup(atm, opac, [fixed], 180.0)
+
+
+@pytest.mark.parametrize('what', ['field', 'albedo_field'])
+def test_cloud_function_filling_by_index_is_refused(atm, opac, what):
+    """A function that fills columns by grid index gives the sampled cells'
+    shape, so the shape check passed, but its values landed on the wrong
+    columns: reflected light was 0.002-0.2 times the array cloud's."""
+
+    def by_index(T, P):
+        out = np.zeros_like(T)
+        out[:, T.shape[1] // 2:, 10:] = 3e-6 if what == 'field' else 0.5
+        return out
+
+    if what == 'field':
+        patchy = clouds.Cloud(by_index, name='patchy', albedo=0.8)
+    else:
+        patchy = clouds.Cloud(np.full(np.shape(atm.temperature), 1e-6),
+                              name='patchy', albedo=0.8,
+                              albedo_field=by_index)
+    with pytest.raises(ValueError, match='not pointwise'):
+        _setup(atm, opac, [patchy], 180.0)
