@@ -273,6 +273,18 @@ def test_supported_follows_the_arrays_device(limb_case, column_case):
     assert seen == [(True, True), (False, False)]
 
 
+def test_column_kernel_is_not_used_for_a_table_of_2_31_values():
+    """Checks that column_kernel.supported refuses a table of 2**31 values or more: the Pallas kernel indexes the
+    flattened table with int32, and such a table read out of bounds (CUDA_ERROR_ILLEGAL_ADDRESS). Shapes only,
+    under jax.eval_shape: no table is allocated."""
+    seen = []
+    solve = jax.ShapeDtypeStruct((COL_NLAT, COL_NCOL, COL_NTAU), jnp.float32)
+    for n_w in (2**11 - 1, 2**11):
+        tab = jax.ShapeDtypeStruct((2**10, 2**10, n_w), jnp.float32)
+        jax.eval_shape(lambda t, x: seen.append(column_kernel.supported(t, x)) or t, solve, tab)
+    assert seen == [True, False]
+
+
 def _edge_tables(rows, rng):
     """A limb table and a column table with at least rows rows (of nT x nP)."""
     n_t = -(-rows // NP_NODES)

@@ -32,14 +32,17 @@ BLOCK_WAVELENGTHS = 256
 NUM_WARPS = 4
 # two_stream._thin_layer_terms' series cut in float32.
 _THIN_CUT = float((420.0 * np.finfo(np.float32).eps)**0.2)
+# The kernel indexes the flattened table with int32; a larger one read out of
+# bounds (CUDA_ERROR_ILLEGAL_ADDRESS).
+_MAX_TABLE_SIZE = 2**31 - 1
 
 
 def supported(temperature_solve, table):
     """Whether intensities() runs here: with the arrays on a GPU, a float32
-    solve and table."""
+    solve and table, and a table of under 2**31 values."""
     return (_cuda.on_gpu(temperature_solve, table) and
             temperature_solve.dtype == jnp.float32 and
-            table.dtype == jnp.float32)
+            table.dtype == jnp.float32 and table.size <= _MAX_TABLE_SIZE)
 
 
 def _column(m_ref, q_ref, wt_ref, wp_ref, sh_ref, dl_ref, tif_ref, tab_ref,
