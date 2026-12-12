@@ -61,7 +61,7 @@ class AtmosphereState:
     r_planet: jax.Array
 
     def astype(self, dtype):
-        """Casts the temperature, pressure and winds to dtype.
+        """Casts the temperature, pressure and winds (those given) to dtype.
 
         This is the one place a state changes precision. altitude and
         r_planet are left alone: the path weights are built from them in
@@ -78,6 +78,7 @@ class AtmosphereState:
             self, **{
                 f: jnp.asarray(getattr(self, f), dtype)
                 for f in _FIELDS[:4]
+                if getattr(self, f) is not None
             })
 
 

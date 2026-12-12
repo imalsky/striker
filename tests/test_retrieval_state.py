@@ -1,4 +1,5 @@
 """AtmosphereState, the hydrostatic level builders and the PCA providers."""
+import dataclasses
 import inspect
 
 import numpy as np
@@ -9,6 +10,7 @@ import pytest
 from striker.atmosphere import gcm
 from striker.opacity.lookup import blend_bilinear
 from striker.opacity.providers import GridOpacity, PCAOpacity
+from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import settings
 from striker.retrieval import state as state_lib
 from striker.rt.fast_transit import TableOpacity
@@ -110,6 +112,10 @@ def test_state_is_a_pytree_through_jit_and_vmap():
     assert low.temperature.dtype == np.float32
     assert low.altitude.dtype == one.altitude.dtype
     assert low.r_planet.dtype == one.r_planet.dtype
+    # Winds are optional without Doppler; astype raised on None.
+    calm = dataclasses.replace(one, vel_ew=None, vel_ns=None).astype(
+        np.float32)
+    assert calm.pressure_pa.dtype == np.float32 and calm.vel_ew is None
 
 
 def test_from_atmosphere_copies_the_fields_and_refuses_bad_altitudes():
@@ -451,3 +457,13 @@ def test_count_and_positive_checks_take_numbers_only():
     for bad in ('7.6e8', True, np.bool_(True), 0.0, np.nan):
         with pytest.raises(ValueError, match='finite and positive'):
             settings.check_positive('r_star [m]', bad)
+
+
+def test_gray_deck_with_a_nan_top_is_nan():
+    """A NaN top compared False everywhere: silently no deck."""
+    pressure = jnp.asarray([1.0, 1e3, 1e5])
+    kappa = retrieval_clouds.gray_deck_kappa(pressure, jnp.nan, np.float64)
+    assert np.isnan(np.asarray(kappa)).all()
+    kappa = retrieval_clouds.gray_deck_kappa(pressure, 1e3, np.float64)
+    np.testing.assert_array_equal(
+        np.asarray(kappa) > 0, [False, True, True])

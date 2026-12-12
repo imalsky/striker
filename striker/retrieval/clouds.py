@@ -48,9 +48,12 @@ def gray_deck_kappa(pressure_pa, cloud_top_pa, dtype):
 
     Returns:
       Array of pressure_pa's shape [1/m]: GRAY_DECK_KAPPA_PER_M in the cells
-      at or below the top, 0 above.
+      at or below the top, 0 above; NaN everywhere for a NaN top (a NaN
+      compares False, which would silently mean no deck).
     """
-    return GRAY_DECK_KAPPA_PER_M * (pressure_pa >= cloud_top_pa).astype(dtype)
+    deck = GRAY_DECK_KAPPA_PER_M * (pressure_pa >= cloud_top_pa).astype(dtype)
+    return jnp.where(jnp.isnan(cloud_top_pa), jnp.asarray(jnp.nan, dtype),
+                     deck)
 
 
 def check_clouds(clouds, dtype, n_wavelengths):
