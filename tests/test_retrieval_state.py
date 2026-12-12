@@ -467,3 +467,14 @@ def test_gray_deck_with_a_nan_top_is_nan():
     kappa = retrieval_clouds.gray_deck_kappa(pressure, 1e3, np.float64)
     np.testing.assert_array_equal(
         np.asarray(kappa) > 0, [False, True, True])
+
+
+def test_on_altitude_levels_refuses_levels_below_the_native_data():
+    """Levels below altitude 0 got the deepest native level's T and P: an
+    isothermal column's 1e7 Pa at 0 stayed 1e7 Pa at -1e6 m."""
+    p_nat = np.logspace(2, -6, 40) * PA_PER_BAR
+    t_nat = jnp.full((2, 3, p_nat.size), 1000.0)
+    with pytest.raises(ValueError, match='below 0'):
+        state_lib.on_altitude_levels(t_nat, p_nat,
+                                     np.linspace(2e6, -1e6, 10), R_P, MASS,
+                                     2.3)

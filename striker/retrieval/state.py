@@ -306,13 +306,22 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass,
       ValueError: If temperature or pressure_pa is not floating point, or
         pressure_pa is not 1-D with temperature's last length, or (when not
         traced) not finite, positive and strictly descending, or mu_amu does
-        not broadcast to temperature.
+        not broadcast to temperature, or (when not traced) a level is below
+        altitude 0, under the native data, where it would get the deepest
+        native level's T and P.
     """
     dtype = jnp.result_type(jnp.asarray(temperature),
                             jnp.asarray(pressure_pa))
     if not jnp.issubdtype(dtype, jnp.floating):
         raise ValueError('temperature and pressure_pa must be floating point'
                          f', not {dtype}')
+    if not _is_traced(altitude):
+        lowest = float(np.min(np.asarray(altitude)))
+        if lowest < -_BOTTOM_TOLERANCE_M:
+            raise ValueError(
+                f'altitude goes down to {lowest:.6g} m, below 0 (pressure_pa'
+                "[0]'s level): the native data have nothing there. Choose "
+                'levels at or above 0 (level_altitudes does)')
     t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
     z = _altitudes_top_first(t, p, mu, r_planet, mass)
     p_out, t_out = gcm.columns_on_levels(

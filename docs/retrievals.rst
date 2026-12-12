@@ -136,7 +136,8 @@ highest column top. The native pressures go deepest first: ``native_altitudes``
 and ``on_altitude_levels`` refuse (when concrete) pressures that are not
 finite, positive and strictly descending, which is what the top-first order
 would give. ``level_altitudes`` chooses the levels from it, and
-``on_altitude_levels`` puts the columns on them. Both use the same
+``on_altitude_levels`` puts the columns on them; it refuses (when concrete) a
+level below altitude 0, where the native data end. Both use the same
 hydrostatic routine as the forward code
 (:func:`striker.atmosphere.gcm.hydrostatic_columns` and
 :func:`striker.atmosphere.gcm.columns_on_levels`). Check
