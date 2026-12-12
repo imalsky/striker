@@ -101,7 +101,7 @@ def check_star_and_planet(r_star, r_planet, r_top):
     _check_radius('r_planet', r_planet, PLAUSIBLE_R_PLANET, 'R_Jup = 7.149e7 m')
     if r_top >= r_star:
         raise ValueError(
-            f'the planet (r_planet + top altitude = {r_top:.4g} m) is not '
+            f'the planet (top of the atmosphere r_top = {r_top:.4g} m) is not '
             f'smaller than the star (r_star = {r_star:.4g} m): check the '
             'units of r_star, r_planet (or meta["r_bottom"]) and the '
             'altitudes z, all in metres')

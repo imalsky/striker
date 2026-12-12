@@ -250,7 +250,7 @@ def transmission(atmosphere,
     if np.any(P <= 0):
         raise ValueError('atmosphere has P <= 0 cells')
     phases = np.atleast_1d(np.asarray(phase, float))
-    _check_spectrum_inputs(r_star, r_planet, z, phases)
+    _check_spectrum_inputs(r_star, r_planet, z, phases, shell)
     if doppler:
         doppler_lib.check_line_of_sight_speed(
             _speed_bound(u, v, r_planet + z.max(), rotation_period_days, wind,
@@ -591,7 +591,7 @@ def _check_options(phase=0.0,
             'cannot hold the opacities, path lengths or depths)')
 
 
-def _check_spectrum_inputs(r_star, r_planet, z, phases):
+def _check_spectrum_inputs(r_star, r_planet, z, phases, shell):
     """Checks the arguments of a transmission calculation.
 
     Args:
@@ -599,11 +599,18 @@ def _check_spectrum_inputs(r_star, r_planet, z, phases):
       r_planet: Radius of z = 0 [m].
       z: (ntau,) level altitudes [m].
       phases: (nphase,) orbital phases [deg].
+      shell: 'linear', 'c' or 'mid'. The disc weights of 'c' and 'mid'
+        reach the outer radius of the top shell, r_planet + sum(ds), which
+        is above the top level (limb_weights, flux.limb_angles).
 
     Raises:
       ValueError: As flux.check_star_and_planet and _check_phases.
     """
-    flux.check_star_and_planet(r_star, r_planet, r_planet + np.max(z))
+    if shell != 'linear' and np.size(z) >= 2:
+        r_top = r_planet + fast_transit.ds_from_alt(z).sum()
+    else:
+        r_top = r_planet + np.max(z)
+    flux.check_star_and_planet(r_star, r_planet, r_top)
     _check_phases(phases)
 
 
@@ -1011,7 +1018,7 @@ class TransmissionModel:
                               float), np.asarray(atmosphere.lon, float)
         geometry.check_lat_lon(lat, lon)
         _check_spectrum_inputs(r_star, r_planet, z,
-                               np.atleast_1d(np.asarray(phase, float)))
+                               np.atleast_1d(np.asarray(phase, float)), shell)
         self.lat_in, self.lon_in, self.z = lat, lon, z
         self.lon_step = lon_step
         self.lon = lon if lon_step is None else _fine_columns(lon, lon_step)

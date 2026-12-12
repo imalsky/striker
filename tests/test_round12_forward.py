@@ -5,6 +5,7 @@ import jax
 import numpy as np
 import pytest
 
+import test_prt as tp
 import test_round11_rt as r11
 from striker import opacity, results, spectra
 from striker.atmosphere import clouds
@@ -232,3 +233,62 @@ def test_latitude_dphi_has_one_weight_per_latitude():
         dphi = np.asarray(flux.latitude_dphi(np.array(lat)))
         assert dphi.shape == (len(lat),)
         np.testing.assert_allclose(dphi.sum(), np.pi, rtol=1e-12)
+
+
+@pytest.mark.parametrize('shell', ['c', 'mid'])
+def test_star_check_uses_the_outer_radius_of_the_top_shell(shell):
+    """The disc weights of shell 'c' / 'mid' reach r_planet + sum(ds), above
+    the top level: with r_planet + z.max() < r_star <= that radius the check
+    passed and the weights and the depth were NaN."""
+    r_planet, r_star = 7e7, 1.0e8
+    atm = r11._atm([0.0, 90.0], nz=2, ztop=2.5e7)
+    tab = r11._line_table(nw=5)
+    assert r_planet + atm.z.max() < r_star <= r_planet + ft.ds_from_alt(
+        atm.z).sum()
+    with pytest.raises(ValueError, match='not smaller than the star'):
+        spectra.TransmissionModel(atm, tab, r_star, r_planet=r_planet,
+                                  shell=shell)
+    with pytest.raises(ValueError, match='not smaller than the star'):
+        spectra.transmission(atm, tab, r_star, r_planet=r_planet, shell=shell,
+                             verbose=False)
+    # Shell 'linear' stops at the top level and is still accepted.
+    model = spectra.TransmissionModel(atm, tab, r_star, r_planet=r_planet,
+                                      shell='linear').model
+    assert np.isfinite(np.asarray(model.core))
+
+
+@pytest.mark.parametrize('shell', ['c', 'mid'])
+def test_rotation_speed_bound_holds_for_a_thick_top_shell(shell):
+    """The rotation term is set at the top shell's outer radius, but the
+    line-of-sight part of it is omega times the ray's impact parameter, at
+    most omega (r_planet + z.max()): the default vmax needs no larger radius
+    (a claimed crash for z = 3e7, 1.5e7, 0 and a one-day rotation)."""
+    atm = r11._atm([0.0, 90.0, 180.0, 270.0], nlat=1, nz=3, ztop=3e7)
+    z = atm.z
+    tab = r11._line_table(nw=121)
+    omega = 2 * np.pi / 86400.0
+    model = spectra.TransmissionModel(atm, tab, 7e8, r_planet=r11.R0,
+                                      shell=shell, doppler=True,
+                                      rotation_period_days=1.0,
+                                      dtype=np.float64)
+    # The scenario: vmax is below omega at the shell's outer radius.
+    assert model.vmax < omega * (r11.R0 + ft.ds_from_alt(z).sum())
+    v_los = max(abs(float(x)) for x in model.model.velocity_range(
+        atm.vel_ew, atm.vel_ns))
+    assert v_los < omega * (r11.R0 + z.max()) * (1 + 1e-6)
+    assert v_los < model.vmax
+    assert np.isfinite(model(atm).depth_ppm).all()
+
+
+@pytest.mark.parametrize('dtype', [np.float16, np.int32])
+def test_prt_to_file_refuses_a_dtype_that_cannot_hold_log10_kappa(
+        tmp_path, dtype):
+    """prt_to_file wrote float16 (~0.01 dex) and integer (truncated) tables
+    that OpacityTable.save refuses; nothing may be written."""
+    files = dict(H2O=tp._write_line(tmp_path / 'h2o.h5', tp._sigma(1)))
+    chem = tp._write_chem(tmp_path / 'chem.dat')
+    out = tmp_path / 'out.h5'
+    with pytest.raises(ValueError, match='float32 or float64'):
+        opacity.prt_to_file(out, files, (1.9, 2.2), chem, dtype=dtype,
+                            cia={}, rayleigh=False, verbose=False)
+    assert not out.exists()

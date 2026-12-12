@@ -403,10 +403,7 @@ class OpacityTable:
             FileExistsError: If path exists and overwrite is False.
         """
         _check_output_path(path, overwrite)
-        if np.dtype(dtype) not in (np.dtype(np.float32), np.dtype(np.float64)):
-            raise ValueError(
-                f'dtype must be float32 or float64, not {np.dtype(dtype)} '
-                '(float16 keeps log10 kappa to ~0.01 dex, integers truncate)')
+        _check_table_dtype(dtype)
         meta = _portable_table_meta(self.meta) if strip_paths else self.meta
         if _is_hdf5(path):
             with h5py.File(path, 'w') as f:
@@ -1219,12 +1216,14 @@ def prt_to_file(path,
         path.
 
     Raises:
-        ValueError: If path isn't .h5 / .hdf5 (and as from_prt).
+        ValueError: If path isn't .h5 / .hdf5, or dtype is not float32 /
+            float64 (and as from_prt).
         FileExistsError: If path exists and overwrite is False.
     """
     if not _is_hdf5(path):
         raise ValueError(f'{path}: prt_to_file writes HDF5 (.h5 / .hdf5)')
     _check_output_path(path, overwrite)
+    _check_table_dtype(dtype)
     build = _PRTBuild(species, wl_range_um, chem_file, verbose=verbose, **kw)
     with h5py.File(path, 'w') as f:
         dataset = _create_h5_table(f, build.temperatures,
@@ -1279,6 +1278,14 @@ def _check_output_path(path, overwrite):
     if os.path.exists(path) and not overwrite:
         raise FileExistsError(f'{path} exists; pass overwrite=True to '
                               'replace it')
+
+
+def _check_table_dtype(dtype):
+    """Raises unless dtype can store log10 kappa (float32 or float64)."""
+    if np.dtype(dtype) not in (np.dtype(np.float32), np.dtype(np.float64)):
+        raise ValueError(
+            f'dtype must be float32 or float64, not {np.dtype(dtype)} '
+            '(float16 keeps log10 kappa to ~0.01 dex, integers truncate)')
 
 
 def _is_hdf5(path):
