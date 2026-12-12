@@ -45,6 +45,12 @@ def supported(temperature_solve, table):
             table.dtype == jnp.float32 and table.size <= _MAX_TABLE_SIZE)
 
 
+def _clip(x, lo, hi):
+    """jnp.clip that keeps a NaN, as it does on the XLA path: in a Pallas
+    kernel min and max return the operand that is not NaN."""
+    return jnp.where(x < lo, lo, jnp.where(x > hi, hi, x))
+
+
 def _column(m_ref, q_ref, wt_ref, wp_ref, sh_ref, dl_ref, tif_ref, tab_ref,
             scale_ref, x0_ref, out_ref, *, ntau, n_p, nw):
     """One column's intensity at one block of wavelengths (see module)."""
@@ -59,7 +65,8 @@ def _column(m_ref, q_ref, wt_ref, wp_ref, sh_ref, dl_ref, tif_ref, tab_ref,
 
     def planck(t):
         # two_stream.planck_nu, its factors formed in float64 outside.
-        x = x0 / jnp.maximum(t, jnp.float32(1.0))
+        # (A comparison, not jnp.maximum, keeps a NaN: see _clip.)
+        x = x0 / jnp.where(t < 1.0, jnp.float32(1.0), t)
         return scale * jnp.exp(-x) / -jnp.expm1(-x)
 
     def dtau_at(k):
@@ -73,8 +80,8 @@ def _column(m_ref, q_ref, wt_ref, wp_ref, sh_ref, dl_ref, tif_ref, tab_ref,
               tab_ref[row + n_p * nw + nw + lam] * wp)
         kappa = jnp.power(jnp.float32(10.0), c0 * (1 - wt) + c1 * wt + sh)
         d = kappa * dl
-        return (jnp.clip(d, two_stream.DTAU_MIN, two_stream.DTAU_MAX),
-                jnp.clip(d, two_stream.DTAU_MIN, two_stream.DTAU_SLOPE_MAX))
+        return (_clip(d, two_stream.DTAU_MIN, two_stream.DTAU_MAX),
+                _clip(d, two_stream.DTAU_MIN, two_stream.DTAU_SLOPE_MAX))
 
     # The bottom layer's seed (two_stream._bottom_seed, mu = 1).
     d, d_slope = dtau_at(ntau - 1)

@@ -14,7 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from striker.rt import _cuda, column_cuda, column_kernel, fast_transit, limb_cuda
+from striker.rt import _cuda, column_cuda, column_kernel, emission, fast_transit, limb_cuda
 
 pytestmark = pytest.mark.skipif(jax.default_backend() != 'gpu' or not _cuda.nvrtc_available(),
                                 reason='the emission kernels run on a GPU')
@@ -284,6 +284,23 @@ def test_column_kernel_is_not_used_for_a_table_of_2_31_values():
         jax.eval_shape(lambda t, x: seen.append(column_kernel.supported(t, x)) or t, solve, tab)
     assert seen == [True, False]
 
+
+
+def test_column_kernel_gives_nan_where_the_jax_path_does(column_case):
+    """Checks that a NaN temperature, path length, bracket weight or shift in one layer of one column makes that
+    column's intensity NaN in the Pallas kernel, as on the XLA path. In a Pallas kernel min and max return the
+    operand that is not NaN, so the kernel's clips made the layer finite."""
+    c = column_case
+    n_w = c['tab'][3].shape[2]
+    for field in ('ts', 'dl', 2, 3, 4):  # 2, 3, 4: the bracket's T weight, P weight and shift
+        ts, dl = np.asarray(c['ts']).copy(), np.asarray(c['dl']).copy()
+        bracket = [np.asarray(b).copy() for b in c['bracket']]
+        {'ts': ts, 'dl': dl, 2: bracket[2], 3: bracket[3], 4: bracket[4]}[field][1, 1, COL_NTAU // 2] = np.nan
+        bracket, dl, ts = tuple(map(jnp.asarray, bracket)), jnp.asarray(dl), jnp.asarray(ts)
+        want = np.isnan(np.asarray(emission._block_intensity(0, n_w, bracket, ts, dl, c['tab'], n_w))).any(axis=0)
+        got = np.isnan(np.asarray(column_kernel.intensities(bracket, dl, ts, c['tab']))).any(axis=0)
+        assert want.sum() == 1 and want[1, 1], field
+        assert np.array_equal(got, want), field
 
 def _edge_tables(rows, rng):
     """A limb table and a column table with at least rows rows (of nT x nP)."""
