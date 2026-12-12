@@ -12,6 +12,7 @@ from striker.atmosphere import clouds
 from striker.rt import fast_transit as ft
 from striker.rt import flux
 from striker.rt import raystrike
+from striker.rt import transmission
 from striker.utils import interp, spectral
 
 # Thin gas (the default table is opaque to the top) so a deck at 1e-3 bar
@@ -259,10 +260,11 @@ def test_star_check_uses_the_outer_radius_of_the_top_shell(shell):
 
 @pytest.mark.parametrize('shell', ['c', 'mid'])
 def test_rotation_speed_bound_holds_for_a_thick_top_shell(shell):
-    """The rotation term is set at the top shell's outer radius, but the
-    line-of-sight part of it is omega times the ray's impact parameter, at
-    most omega (r_planet + z.max()): the default vmax needs no larger radius
-    (a claimed crash for z = 3e7, 1.5e7, 0 and a one-day rotation)."""
+    """The default vmax holds at least omega (r_planet + z.max()), the
+    fastest line-of-sight speed in the observer convention, for a claimed
+    crash at z = 3e7, 1.5e7, 0 and a one-day rotation. It is set at the top
+    shell's outer radius, which the C convention reaches (see
+    test_c_shell_speed_bound_holds_away_from_phase_0)."""
     atm = r11._atm([0.0, 90.0, 180.0, 270.0], nlat=1, nz=3, ztop=3e7)
     z = atm.z
     tab = r11._line_table(nw=121)
@@ -271,8 +273,7 @@ def test_rotation_speed_bound_holds_for_a_thick_top_shell(shell):
                                       shell=shell, doppler=True,
                                       rotation_period_days=1.0,
                                       dtype=np.float64)
-    # The scenario: vmax is below omega at the shell's outer radius.
-    assert model.vmax < omega * (r11.R0 + ft.ds_from_alt(z).sum())
+    assert model.vmax >= omega * (r11.R0 + ft.ds_from_alt(z).sum())
     v_los = max(abs(float(x)) for x in model.model.velocity_range(
         atm.vel_ew, atm.vel_ns))
     assert v_los < omega * (r11.R0 + z.max()) * (1 + 1e-6)
@@ -292,3 +293,115 @@ def test_prt_to_file_refuses_a_dtype_that_cannot_hold_log10_kappa(
         opacity.prt_to_file(out, files, (1.9, 2.2), chem, dtype=dtype,
                             cia={}, rayleigh=False, verbose=False)
     assert not out.exists()
+
+
+def _fine_line_table(nw=400, resolution=1e6):
+    """A table fine enough that a few hundred m/s is a pixel."""
+    lam = 2e-6 * np.exp(np.arange(nw) / resolution)
+    Tg = np.arange(300.0, 3001.0, 100.0)
+    Pg = np.logspace(-30, 8, 39)
+    lk = (np.log10(1e-32) + np.log10(Pg)[None, :, None] -
+          np.log10(r11.K_B * Tg)[:, None, None] + np.zeros(nw))
+    return opacity.OpacityTable(Tg, Pg, lam, lk)
+
+
+@pytest.mark.parametrize('shell', ['c', 'mid'])
+def test_c_shell_speed_bound_holds_away_from_phase_0(shell):
+    """In the C velocity convention the line-of-sight speed reaches omega
+    (r_planet + sum(ds)) near phase arccos(b0 / (b0 + ds[0])). The bound
+    stopped at the top level: 21.7 % short at phase 34.8 for z = 5e7, 3
+    levels, so the fast backend refused valid input with its default vmax
+    and raystrike left 6 edge pixels per side untrimmed."""
+    atm = r11._atm(np.arange(0.0, 360.0, 15.0), nlat=5, nz=3, ztop=5e7)
+    tab = _fine_line_table()
+    b0 = r11.R0 + atm.z.max()
+    r_top = r11.R0 + ft.ds_from_alt(atm.z).sum()
+    phase = np.degrees(np.arccos(b0 / r_top))
+    assert 20.0 < phase < 35.0
+    v_true = 2 * np.pi * r_top / 86400.0
+    kw = dict(shell=shell, doppler=True, wind=False, rotation_period_days=1.0,
+              verbose=False, dtype=np.float64, phase=phase)
+    fast = spectra.transmission(atm, tab, r11.R_STAR, backend='fast',
+                                convention='c', **kw)
+    assert fast.meta['vmax'] >= v_true
+    ray = spectra.transmission(atm, tab, r11.R_STAR, backend='raystrike',
+                               **kw)
+    _, (n_low, n_high) = transmission._doppler_trim(tab.wavelength_um, v_true)
+    assert ray.meta['doppler_edge_pixels_trimmed'] == [n_low, n_high]
+
+
+def test_linear_shell_speed_bound_stays_at_the_top_level():
+    """Shell 'linear' ends at the top level: its bound must not grow."""
+    z = np.array([5e7, 2.5e7, 0.0])
+    u = np.zeros(3)
+    for shell, radius in (('linear', r11.R0 + z.max()),
+                          ('c', r11.R0 + ft.ds_from_alt(z).sum()),
+                          ('mid', r11.R0 + ft.ds_from_alt(z).sum())):
+        assert transmission._top_radius(r11.R0, z, shell) == radius
+    assert transmission._top_radius(r11.R0, z[:1], 'c') == r11.R0 + z[0]
+    assert transmission._speed_bound(u, u, r11.R0 + z.max(), 1.0, False,
+                                     True) == (2 * np.pi *
+                                               (r11.R0 + z.max()) / 86400.0)
+
+
+@pytest.mark.parametrize('name', ['t.h5', 't.npz'])
+def test_failed_table_save_keeps_the_old_file(tmp_path, name):
+    """save opened the file before it encoded meta: meta that JSON cannot
+    encode destroyed an existing good table (overwrite=True)."""
+    tab = r11._line_table(nw=5)
+    path = tmp_path / name
+    tab.save(path)
+    before = path.read_bytes()
+    tab.meta = {(1, 2): 'a tuple key'}
+    with pytest.raises(TypeError):
+        tab.save(path, overwrite=True, strip_paths=False)
+    assert path.read_bytes() == before
+    np.testing.assert_allclose(opacity.OpacityTable.load(path).log10_kappa,
+                               tab.log10_kappa, atol=1e-6)
+    assert [p.name for p in tmp_path.iterdir()] == [name]
+
+
+def test_failed_table_write_leaves_no_partial_file(tmp_path, monkeypatch):
+    """An error during the write (after meta is encoded) must neither leave
+    a temporary file nor touch the existing table."""
+    tab = r11._line_table(nw=5)
+    path = tmp_path / 't.npz'
+    tab.save(path)
+    before = path.read_bytes()
+
+    def fail(*a, **k):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(np, 'savez_compressed', fail)
+    with pytest.raises(OSError, match='disk full'):
+        tab.save(path, overwrite=True)
+    assert path.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir()] == ['t.npz']
+
+
+def test_prt_to_file_failed_build_leaves_no_file(tmp_path, monkeypatch):
+    """A failed block build left a partial table at the output path."""
+    files = dict(H2O=tp._write_line(tmp_path / 'h2o.h5', tp._sigma(1)))
+    chem = tp._write_chem(tmp_path / 'chem.dat')
+    out = tmp_path / 'out.h5'
+
+    def fail(self, verbose):
+        raise RuntimeError('block failed')
+        yield  # pylint: disable=unreachable
+
+    monkeypatch.setattr(opacity.table._PRTBuild, 'blocks', fail)
+    with pytest.raises(RuntimeError, match='block failed'):
+        opacity.prt_to_file(out, files, (1.9, 2.2), chem, cia={},
+                            rayleigh=False, verbose=False)
+    assert not out.exists()
+    assert not any(p.name.endswith('.tmp') for p in tmp_path.iterdir())
+
+
+def test_opacity_table_accepts_list_grids():
+    """Lists passed the checks and then failed at first use (.wavelength_um
+    needs an array)."""
+    k = np.full((2, 2, 2), -20.0)
+    tab = opacity.OpacityTable([300.0, 600.0], [1.0, 10.0], [1e-6, 2e-6], k)
+    np.testing.assert_allclose(tab.wavelength_um, [1.0, 2.0])
+    assert isinstance(tab.temperatures, np.ndarray)
+    assert tab.subset((0.5, 3.0)).lambdas.size == 2

@@ -31,9 +31,11 @@ Units: T [K], P [Pa] (as the GCM readers), wavelength [m] ascending. A table
 also has the attribute names raystrike.py expects of its `grid_ref`
 (temperatures, pressures_log10, lambdas), so it can be passed there.
 """
+import contextlib
 import dataclasses
 import json
 import os
+import uuid
 
 import h5py
 import numpy as np
@@ -84,6 +86,7 @@ class OpacityTable:
         """
         for name in ('temperatures', 'pressures', 'lambdas'):
             g = np.asarray(getattr(self, name))
+            setattr(self, name, g)  # lists work as arrays from here on
             if g.ndim != 1 or np.any(np.diff(g) <= 0) or not np.all(
                     np.isfinite(g)):
                 raise ValueError(
@@ -393,35 +396,43 @@ class OpacityTable:
                 '/km/s' are kept.
             overwrite: Replace an existing file at path (as results.save).
 
-        meta is stored as JSON: dict keys become strings, tuples lists, sets
-        sorted lists, bytes text (UTF-8), NumPy values plain numbers or
-        lists, and anything else its str().
+        The file is written to a temporary name next to path and renamed into
+        place when complete, so a failed save leaves no partial file and an
+        existing file is replaced only by a complete one.
+
+        meta is stored as JSON: dict keys (str, int, float, bool or None)
+        become strings, tuples lists, sets sorted lists, bytes text (UTF-8),
+        NumPy values plain numbers or lists, and anything else its str().
 
         Raises:
             ValueError: If the extension (any case) is not .h5, .hdf5 or
                 .npz, or dtype is not float32 / float64.
             FileExistsError: If path exists and overwrite is False.
+            TypeError: If meta can't be written as JSON (e.g. a dict key
+                that is a tuple or a NumPy integer); nothing is written.
         """
         _check_output_path(path, overwrite)
         _check_table_dtype(dtype)
-        meta = _portable_table_meta(self.meta) if strip_paths else self.meta
-        if _is_hdf5(path):
-            with h5py.File(path, 'w') as f:
-                dataset = _create_h5_table(f, self.temperatures, self.pressures,
-                                           self.lambdas, meta, dtype)
-                dataset[...] = self.log10_kappa.astype(dtype)
-            return
-        # Through an open file: savez would append '.npz' to a name with
-        # another case ('x.NPZ' -> 'x.NPZ.npz').
-        with open(path, 'wb') as fh:
-            np.savez_compressed(fh,
-                                temperatures=self.temperatures,
-                                pressures=self.pressures,
-                                lambdas=self.lambdas,
-                                log10_kappa=self.log10_kappa.astype(dtype),
-                                meta=np.array(
-                                    json.dumps(meta,
-                                               default=_json_default)))
+        meta = _encode_meta(
+            _portable_table_meta(self.meta) if strip_paths else self.meta)
+        with _replace_atomically(path) as tmp:
+            if _is_hdf5(path):
+                with h5py.File(tmp, 'w') as f:
+                    dataset = _create_h5_table(f, self.temperatures,
+                                               self.pressures, self.lambdas,
+                                               meta, dtype)
+                    dataset[...] = self.log10_kappa.astype(dtype)
+            else:
+                # Through an open file: savez would append '.npz' to a name
+                # with another case ('x.NPZ' -> 'x.NPZ.npz').
+                with open(tmp, 'wb') as fh:
+                    np.savez_compressed(fh,
+                                        temperatures=self.temperatures,
+                                        pressures=self.pressures,
+                                        lambdas=self.lambdas,
+                                        log10_kappa=self.log10_kappa.astype(
+                                            dtype),
+                                        meta=np.array(meta))
 
     @classmethod
     def load(cls, path, wl_range_um=None, stride=1):
@@ -1001,6 +1012,31 @@ def _json_default(x):
     return str(x)
 
 
+def _encode_meta(meta):
+    """meta as a JSON string; TypeError if it can't be encoded."""
+    try:
+        return json.dumps(meta, default=_json_default)
+    except (TypeError, ValueError) as err:
+        raise TypeError(f'cannot save the metadata as JSON: {err}') from err
+
+
+@contextlib.contextmanager
+def _replace_atomically(path):
+    """Yields a temporary name beside path; renames it onto path on success.
+
+    On any error the temporary file is removed and path is left as it was.
+    """
+    path = os.fspath(path)
+    tmp = os.path.join(os.path.dirname(path), f'.{uuid.uuid4().hex}.tmp')
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
 def _portable_table_meta(x):
     """meta with source paths made portable (for save): utils.paths.
     portable_meta, which shortens paths (existing or not) and keeps unit
@@ -1201,6 +1237,9 @@ def prt_to_file(path,
     Like OpacityTable.from_prt, but each block goes to disk as it is
     made, so the table never has to fit in memory (e.g. R = 1e6 over a wide
     range). Read it, or a wavelength window of it, with OpacityTable.load.
+    The file is built under a temporary name and renamed into place when
+    complete, so a failed build leaves no partial file (and an existing
+    file is replaced only by a complete one).
 
     Args:
         path: Output file (.h5 or .hdf5).
@@ -1225,12 +1264,13 @@ def prt_to_file(path,
     _check_output_path(path, overwrite)
     _check_table_dtype(dtype)
     build = _PRTBuild(species, wl_range_um, chem_file, verbose=verbose, **kw)
-    with h5py.File(path, 'w') as f:
-        dataset = _create_h5_table(f, build.temperatures,
-                                   build.pressures, build.lambdas,
-                                   _portable_table_meta(build.meta), dtype)
-        for window, block in build.blocks(verbose):
-            dataset[:, :, window] = block.astype(dtype)
+    meta = _encode_meta(_portable_table_meta(build.meta))
+    with _replace_atomically(path) as tmp:
+        with h5py.File(tmp, 'w') as f:
+            dataset = _create_h5_table(f, build.temperatures, build.pressures,
+                                       build.lambdas, meta, dtype)
+            for window, block in build.blocks(verbose):
+                dataset[:, :, window] = block.astype(dtype)
     return path
 
 
@@ -1293,7 +1333,7 @@ def _is_hdf5(path):
     return str(path).lower().endswith(('.h5', '.hdf5'))
 
 
-def _create_h5_table(f, temperatures, pressures, lambdas, meta, dtype):
+def _create_h5_table(f, temperatures, pressures, lambdas, meta_json, dtype):
     """Writes a table's grids and meta, and creates its log10 kappa dataset.
 
     The dataset is chunked along wavelength (whole (T, P) planes, up to
@@ -1305,7 +1345,7 @@ def _create_h5_table(f, temperatures, pressures, lambdas, meta, dtype):
         temperatures: (nT,) [K].
         pressures: (nP,) [Pa].
         lambdas: (nw,) [m].
-        meta: The table's meta (JSON-serializable).
+        meta_json: The table's meta, encoded by _encode_meta.
         dtype: dtype of log10 kappa.
 
     Returns:
@@ -1313,7 +1353,7 @@ def _create_h5_table(f, temperatures, pressures, lambdas, meta, dtype):
     """
     f.attrs['format'] = 'striker.OpacityTable'
     f.attrs['format_version'] = 1
-    f.attrs['meta'] = json.dumps(meta, default=_json_default)
+    f.attrs['meta'] = meta_json
     f.create_dataset('temperatures', data=np.asarray(temperatures, float))
     f.create_dataset('pressures', data=np.asarray(pressures, float))
     f.create_dataset('lambdas', data=np.asarray(lambdas, float))
