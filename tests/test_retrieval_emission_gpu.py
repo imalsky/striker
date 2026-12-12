@@ -1,0 +1,224 @@
+"""Emission3D's CUDA kernel path against its plain-JAX path, on a GPU.
+
+The kernel path (retrieval/emission_kernels.py) runs the disc and the limb
+with the forward code's FFI kernels in float32. The JAX path is the
+reference: the same model with uses_kernels set to False. Gradients of the
+kernel path come from the JAX path (custom_vjp). Skipped without a GPU and
+NVRTC; run with JAX_PLATFORMS=cuda,cpu.
+"""
+import dataclasses
+import logging
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+import analytic_emission as ae
+from striker.opacity import table
+from striker.retrieval import state as state_lib
+from striker.retrieval.emission import Emission3D
+from striker.rt import _cuda, fast_transit
+
+pytestmark = pytest.mark.skipif(
+    jax.default_backend() != 'gpu' or not _cuda.nvrtc_available(),
+    reason='the emission kernels run on a GPU')
+
+NLAT, NLON, NLEV, Z_TOP = 8, 16, 12, 1.2e7
+NW, CHUNK = 20, 8  # 20 wavelengths in 3 chunks of 8: the table is padded to 24
+LAM = np.geomspace(1.5e-6, 8e-6, NW)
+SIGMA = np.geomspace(1e-31, 1e-28, NW)  # cross sections [m^2]
+# 30 x 30 = 900 rows of 17 x 4 bytes: over a block's 48 KiB of free shared
+# memory, as the production table's 1372 rows are.
+T_NODES = np.linspace(300.0, 3000.0, 30)
+P_NODES_PA = np.logspace(-1.0, 8.0, 30)
+T_STAR = 5000.0
+PHASES = [0.0, 70.0, 180.0]
+# The temperatures of _hot (and of its states scaled by T_FACTORS) are within
+# about 620 to 2150 K.
+T_RANGE = (600.0, 2300.0)
+N_SAMPLES = 4
+T_FACTORS = (1.0, 0.95, 1.03, 0.98)
+# float32 rounding of the two paths' lookups and sums (measured: at most 5e-7
+# in any value of the disc and the limb).
+PATH_RTOL = 2e-6
+# Single calls against vmap and lax.map (measured: bitwise equal). The kernels
+# are; a looser bound leaves room for XLA's fusion of the float32 arithmetic
+# around them.
+BATCH_RTOL = 1e-6
+# Reverse-mode gradients of a chi-square, relative to the largest gradient:
+# the cotangent comes from the kernel's value, so they agree to the values'
+# rounding (measured 3e-6 at most, for the pressure).
+GRAD_RTOL = 1e-4
+
+
+def _hot(lat, lon, z):
+    return (900.0 + 900.0 * np.exp(-z / 2e6) + 150.0 * np.cos(np.radians(lon))
+            + 100.0 * np.sin(np.radians(lat)))
+
+
+def _opacity_table(n_pressure=30):
+    pressures = np.logspace(-1.0, 8.0, n_pressure)
+    log_k = (np.log10(SIGMA)[None, None, :] + np.log10(pressures)[None, :, None]
+             - np.log10(ae.K_B * T_NODES)[:, None, None])
+    return table.OpacityTable(T_NODES, pressures, LAM, log_k)
+
+
+def _model(atm, opac, dtype=np.float32, **kwargs):
+    provider = fast_transit.TableOpacity(opac.log10_kappa, opac.temperatures,
+                                         opac.pressures_log10, dtype=dtype)
+    return Emission3D(atm.lat, atm.lon, atm.z.size, ae.R_STAR, T_STAR, PHASES,
+                      opac.wavelength_um, provider, 1.0, dtype=dtype,
+                      chunk=CHUNK, **kwargs)
+
+
+def _state(atm, factor=1.0):
+    state = state_lib.from_atmosphere(atm, ae.R0).astype(np.float32)
+    return dataclasses.replace(
+        state, temperature=state.temperature * jnp.float32(factor))
+
+
+def _stack(states):
+    return jax.tree.map(lambda *x: jnp.stack(x), *states)
+
+
+def _peak_rtol(got, want):
+    """Largest |got - want| over the largest |want|."""
+    got, want = np.asarray(got), np.asarray(want)
+    return np.abs(got - want).max() / np.abs(want).max()
+
+
+@pytest.fixture(name='atm', scope='module')
+def _atm():
+    return ae.atmosphere(NLAT, NLON, NLEV, _hot, Z_TOP)
+
+
+@pytest.fixture(name='opac', scope='module')
+def _opac():
+    return _opacity_table()
+
+
+@pytest.fixture(name='models', scope='module')
+def _models(atm, opac):
+    """The kernel model and the JAX path of an identical one."""
+    kernel = _model(atm, opac, temperature_range=T_RANGE)
+    plain = _model(atm, opac, temperature_range=T_RANGE)
+    plain.uses_kernels = False
+    return kernel, plain
+
+
+def test_the_kernel_path_is_taken_with_the_budget_of_the_range(models, atm):
+    """The model picks the kernels (so the other checks test them), with the
+    rows of the temperature nodes that bracket the range times all pressure
+    nodes."""
+    kernel, plain = models
+    assert kernel.uses_kernels and not plain.uses_kernels
+    low = np.searchsorted(T_NODES, T_RANGE[0], side='right') - 1
+    high = np.searchsorted(T_NODES, T_RANGE[1], side='right') - 1
+    assert kernel.max_table_rows == (high - low + 2) * P_NODES_PA.size
+    assert kernel.max_table_rows < T_NODES.size * P_NODES_PA.size
+    assert _model(atm, _opacity_table()).max_table_rows is None
+
+
+def test_kernel_path_equals_the_jax_path(models, atm):
+    """Disc and limb of the kernels agree with plain JAX to float32 rounding,
+    and the reflected light is exactly 0."""
+    kernel, plain = models
+    state = _state(atm)
+    got, want = jax.jit(kernel.model)(state), jax.jit(plain.model)(state)
+    assert np.all(np.isfinite(got.fp_fs_ppm))
+    for name in ('disc_ppm', 'limb_ppm', 'fp_fs_ppm'):
+        np.testing.assert_allclose(getattr(got, name), getattr(want, name),
+                                   rtol=PATH_RTOL)
+    # The test can fail: the limb is a visible part of the signal.
+    assert np.abs(want.limb_ppm / want.fp_fs_ppm).max() > 1e-2
+    assert not np.any(np.asarray(got.reflected_ppm))
+
+
+def test_jit_vmap_and_lax_map_equal_single_calls(models, atm):
+    kernel, _ = models
+    states = _stack([_state(atm, f) for f in T_FACTORS])
+    one = jax.jit(kernel.model)
+    want = np.stack([np.asarray(one(_state(atm, f)).fp_fs_ppm)
+                     for f in T_FACTORS])
+    assert len({row.tobytes() for row in want}) == N_SAMPLES
+    batched = jax.jit(jax.vmap(kernel.model))(states).fp_fs_ppm
+    grouped = jax.tree.map(lambda x: x.reshape((2, 2) + x.shape[1:]), states)
+    mapped = jax.jit(lambda s: jax.lax.map(jax.vmap(kernel.model), s))(
+        grouped).fp_fs_ppm.reshape(want.shape)
+    for got in (batched, mapped):
+        np.testing.assert_allclose(got, want, rtol=BATCH_RTOL)
+
+
+def _chi_square(model, target, sigma):
+    def loss(temperature, pressure_pa, altitude, state):
+        sample = state_lib.AtmosphereState(
+            temperature, pressure_pa, state.vel_ew, state.vel_ns, altitude,
+            state.r_planet)
+        return jnp.sum(((model.model(sample).fp_fs_ppm - target) / sigma)**2)
+
+    return loss
+
+
+def test_gradients_equal_the_jax_paths(models, atm):
+    """A chi-square against another state's spectrum, differentiated with
+    respect to temperature, pressure and altitude, as through the plain-JAX
+    path. (The cotangent depends on the kernel's value, so a sum would not
+    test it.)"""
+    kernel, plain = models
+    state = _state(atm)
+    target = jax.jit(plain.model)(_state(atm, 1.04)).fp_fs_ppm
+    sigma = 0.05 * jnp.mean(target)
+    args = (state.temperature, state.pressure_pa, state.altitude, state)
+    grads = {}
+    for name, model in (('kernel', kernel), ('jax', plain)):
+        grads[name] = jax.jit(jax.grad(_chi_square(model, target, sigma),
+                                       argnums=(0, 1, 2)))(*args)
+    for got, want in zip(grads['kernel'], grads['jax']):
+        assert np.all(np.isfinite(got)) and np.abs(want).max() > 0
+        assert _peak_rtol(got, want) < GRAD_RTOL
+    # Forward mode is not defined on the kernel path.
+    with pytest.raises(TypeError, match='(?i)jvp'):
+        jax.jvp(lambda t: _chi_square(kernel, target, sigma)(
+            t, *args[1:]), (args[0],), (args[0],))
+
+
+def test_the_flag_counts_cells_outside_the_range_and_the_budget_gives_nan(
+        models, atm, opac):
+    kernel, _ = models
+    inside, outside = _state(atm), _state(atm, 1.5)
+    assert int(kernel.temperature_outside_range(inside)) == 0
+    assert int(kernel.temperature_outside_range(outside)) > 0
+    assert np.all(np.isfinite(jax.jit(kernel.model)(inside).fp_fs_ppm))
+    # A range far narrower than the state's temperatures: its budget is a
+    # few rows, which the call exceeds.
+    narrow = _model(atm, opac, temperature_range=(1300.0, 1400.0))
+    assert narrow.uses_kernels and narrow.max_table_rows < 100
+    assert int(narrow.temperature_outside_range(inside)) > 0
+    result = jax.jit(narrow.model)(inside)
+    assert np.all(np.isnan(result.fp_fs_ppm))
+    assert int(result.diagnostics.temperature_outside_range) == int(
+        narrow.temperature_outside_range(inside))
+    assert int(_model(atm, opac).temperature_outside_range(outside)) == 0
+
+
+def test_the_jax_path_is_used_where_the_kernels_are_not(atm, opac, caplog):
+    """Expected cases (CPU arrays, float64) are silent. A table too large for
+    a block's shared memory logs why."""
+    cpu = jax.devices('cpu')[0]
+    with caplog.at_level(logging.WARNING, logger='striker'):
+        with jax.default_device(cpu):
+            assert not _model(atm, opac).uses_kernels
+        assert not _model(atm, opac, dtype=np.float64).uses_kernels
+        assert not caplog.records
+        big = _opacity_table(n_pressure=60)  # 1800 rows: over the 99 KiB
+        assert not _model(atm, big).uses_kernels
+    assert any('kernels are unavailable' in r.getMessage()
+               and 'shared memory' in r.getMessage() for r in caplog.records)
+    assert _model(atm, big, temperature_range=(1300.0, 1400.0)).uses_kernels
+
+
+def test_a_bad_temperature_range_is_refused(atm, opac):
+    for bad in ((2300.0, 700.0), (0.0, 1000.0), (700.0,), (700.0, np.nan)):
+        with pytest.raises(ValueError, match='temperature_range'):
+            _model(atm, opac, temperature_range=bad)

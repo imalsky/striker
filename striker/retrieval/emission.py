@@ -3,6 +3,8 @@
 Emission3D takes an AtmosphereState (its levels included) and returns the
 planet-to-star flux ratio at each phase node. A call is pure JAX (jit, vmap
 over samples, lax.map over vmap); host work happens when the model is built.
+A float32 table on a GPU runs the disc and the limb as CUDA kernels
+(emission_kernels), with the gradient from the plain-JAX path.
 
 It adds no physics: the disc is spectra.emission(slant_sampling=False) and
 the limb is Transit3D.limb_emission, each running the forward functions on
@@ -22,6 +24,7 @@ import numpy as np
 from jax import lax
 
 from striker.retrieval import clouds as retrieval_clouds
+from striker.retrieval import emission_kernels
 from striker.retrieval import geometry as retrieval_geometry
 from striker.retrieval.results import PPM, Diagnostics, EmissionResult
 from striker.retrieval.settings import DopplerSettings, check_opacity
@@ -52,7 +55,7 @@ _DISC_CELL_ARRAYS = 2
 _STELLAR_ANGLES = ('local', 'phase')
 
 
-class Emission3D:
+class Emission3D(emission_kernels.KernelPath):
     """3D emission with the geometry computed in every call.
 
     Fixed at construction: the latitudes, the longitude columns, the number
@@ -71,6 +74,13 @@ class Emission3D:
       cloud_arrs: The clouds' padded arrays (RMClouds.pad's result), or None.
       solve_dtype: Precision of the disc's solve: float64 with clouds, as
         the forward code, else dtype.
+      temperature_range: (t_min, t_max) [K] the kernel path's row budget was
+        computed for, or None.
+      max_table_rows: The kernel path's budget of table rows, or None (all).
+      uses_kernels: Whether model() runs the CUDA kernels (see __init__). It
+        is decided at construction. Set it to False to run the plain-JAX path
+        (to compare the two paths, or to time one); a function already
+        jitted keeps the path it was traced with.
     """
 
     def __init__(self,
@@ -92,7 +102,8 @@ class Emission3D:
                  orbital_distance=None,
                  incident_frac=1.0,
                  stellar_angle='local',
-                 delta_eddington=True):
+                 delta_eddington=True,
+                 temperature_range=None):
         """Builds the disc's weights and pads the opacity provider.
 
         Args:
@@ -142,6 +153,29 @@ class Emission3D:
             C code's single one), as emission's.
           delta_eddington: Delta-Eddington scaling in the cloudy solve, as
             emission's.
+          temperature_range: Optional (t_min, t_max) [K]: the temperatures of
+            the states the model will see. It sizes the CUDA kernels'
+            table-row budget (see below), and temperature_outside_range counts
+            the cells that leave it. Ignored without the kernel path.
+
+        The CUDA kernel path (emission_kernels) runs the disc and the limb in
+        place of plain JAX when dtype is float32, opacity is a TableOpacity,
+        its table is on a GPU, NVRTC is available, and there are no clouds.
+        A call with a gray deck (cloud_top_pa) or abundances takes the JAX
+        path. If a float32 TableOpacity on a GPU cannot use the kernels
+        (no NVRTC, no C++ compiler for the launcher, or a table-row budget
+        that does not fit a block's shared memory), the model logs why once
+        and runs the JAX path. The gradient of the kernel path is the JAX
+        path's (jax.vjp of it, recomputed in the backward pass), so only
+        reverse mode (jax.grad, jax.vjp, jax.jacrev) works on it.
+
+        A compiled kernel cannot read how many table rows a call uses before
+        it sizes its shared memory, so it is sized for max_table_rows and
+        every result is NaN if a call uses more. The budget is the rows of
+        the temperature nodes that bracket temperature_range, times all the
+        pressure nodes (the pressure is part of the state, so it is not
+        bounded here); None means all rows, about 2 times slower (production
+        table, RTX 6000 Ada: 146 against 82 ms per call).
 
         Raises:
           ValueError: If an argument is out of range: lat or lon not
@@ -150,8 +184,9 @@ class Emission3D:
             whose dtype or number of wavelengths does not match, clouds
             with another number of wavelengths, an
             orbital_distance not above r_star, an incident_frac outside
-            [0, 1], an unknown stellar_angle, or no visible column at a
-            phase.
+            [0, 1], an unknown stellar_angle, no visible column at a
+            phase, or a temperature_range that is not (t_min, t_max) with
+            0 < t_min <= t_max, finite.
           RuntimeError: If JAX's float64 support is off.
         """
         if not jax.config.jax_enable_x64:
@@ -162,7 +197,8 @@ class Emission3D:
         self.wavelength_um = np.asarray(wavelength_um, float)
         self.phases_deg = np.atleast_1d(np.asarray(phases_deg, float))
         self._check(n_levels, r_star, t_star, zmax_ratio, doppler, dtype,
-                    opacity, lat_weights, chunk, clouds, stellar_angle)
+                    opacity, lat_weights, chunk, clouds, stellar_angle,
+                    temperature_range)
         self.nlat, self.nlon = self.lat.size, self.lon.size
         self.nlev, self.nw = int(n_levels), self.wavelength_um.size
         self.r_star, self.zmax_ratio = float(r_star), float(zmax_ratio)
@@ -190,9 +226,13 @@ class Emission3D:
         self.arrs = opacity.pad(0, self.nchunk * self.chunk)
         self.cloud_arrs = (None if clouds is None else clouds.pad(
             0, self.nchunk * self.chunk))
+        self.temperature_range = (None if temperature_range is None else tuple(
+            float(t) for t in temperature_range))
+        self._choose_kernels()
 
     def _check(self, n_levels, r_star, t_star, zmax_ratio, doppler, dtype,
-               opacity, lat_weights, chunk, clouds, stellar_angle):
+               opacity, lat_weights, chunk, clouds, stellar_angle,
+               temperature_range):
         """Raises ValueError for an argument outside its range."""
         if not isinstance(doppler, DopplerSettings):
             raise TypeError(f'doppler must be a DopplerSettings, not '
@@ -233,6 +273,13 @@ class Emission3D:
         if stellar_angle not in _STELLAR_ANGLES:
             raise ValueError(f'stellar_angle must be one of '
                              f'{_STELLAR_ANGLES}, not {stellar_angle!r}')
+        if temperature_range is not None:
+            low_high = np.asarray(temperature_range, float)
+            if not (low_high.shape == (2,) and np.all(np.isfinite(low_high))
+                    and 0 < low_high[0] <= low_high[1]):
+                raise ValueError(
+                    'temperature_range must be (t_min, t_max) [K], finite, '
+                    f'with 0 < t_min <= t_max, not {temperature_range!r}')
 
     def _set_starlight(self, orbital_distance, incident_frac, stellar_angle,
                        delta_eddington):
@@ -391,35 +438,87 @@ class Emission3D:
           An EmissionResult: fp_fs_ppm = disc_ppm + limb_ppm +
           reflected_ppm, each (nphase, nw) [ppm]. reflected_ppm is the
           disc's reflected starlight, exactly 0 without orbital_distance or
-          clouds. The diagnostics count
-          the states whose top level is above zmax_ratio * r_planet
-          (top_above_zmax); the Doppler count is 0.
+          clouds, and on the kernel path. The diagnostics count the states
+          whose top level is above zmax_ratio * r_planet (top_above_zmax);
+          the Doppler count is 0.
 
         Raises:
           ValueError: If the state's shapes do not fit the model, or
             cloud_state is missing or given without clouds.
         """
         self._check_state(state, cloud_state, cloud_arrs)
-        kw = dict(arrs=self.arrs if arrs is None else arrs)
+        arrs = self.arrs if arrs is None else arrs
+        fields = tuple(
+            jnp.asarray(x) for x in (state.temperature, state.pressure_pa,
+                                     state.altitude, state.r_planet))
+        if self.uses_kernels and abundances is None and cloud_top_pa is None:
+            thermal, limb = self._kernel_flux_vjp(*fields, arrs)
+            reflected = radius = None
+        else:
+            cloud_arrs = self.cloud_arrs if cloud_arrs is None else cloud_arrs
+            thermal, reflected, limb, radius = self._jax_flux(
+                *fields, arrs, abundances, cloud_top_pa, cloud_state,
+                cloud_arrs)
+        r_planet = jnp.asarray(state.r_planet, jnp.float64)
+        disc_ppm = PPM * thermal * (r_planet / self.r_star)**2 / self._f_star
+        reflected_ppm = jnp.zeros_like(disc_ppm)
+        if reflected is not None:
+            reflected_ppm = (PPM * reflected * (radius / self.r_star)**2 /
+                             self._f_star)
+        limb_ppm = PPM * limb / self._f_star
+        top_above = (jnp.asarray(state.altitude, jnp.float64)[0] >
+                     self.zmax_ratio * r_planet).astype(jnp.int32)
+        return EmissionResult(
+            fp_fs_ppm=disc_ppm + limb_ppm + reflected_ppm,
+            disc_ppm=disc_ppm,
+            limb_ppm=limb_ppm,
+            reflected_ppm=reflected_ppm,
+            diagnostics=Diagnostics(
+                doppler_over_vmax=jnp.zeros((), jnp.int32),
+                top_above_zmax=top_above,
+                temperature_outside_range=self.temperature_outside_range(
+                    state)))
+
+    def _cast(self, temperature, pressure_pa, altitude, r_planet):
+        """Returns a call's inputs in the model's precisions: (T for the
+        lookup, T for the solve, P, altitude, r_planet).
+
+        The solve's own copy of T never passes through the lookup's
+        float32, as the forward code's T_solve does not. A column cooled far
+        below the opacity table reaches 1e-43 Pa, which underflows float32;
+        kappa is negligible there anyway. The geometry stays float64: a
+        chord is a difference of nearly equal radii.
+        """
+        temperature_solve = jnp.asarray(temperature, self.solve_dtype)
+        pressure = jnp.maximum(jnp.asarray(pressure_pa, self.dtype),
+                               fast_transit.P_FLOOR)
+        return (jnp.asarray(temperature, self.dtype), temperature_solve,
+                pressure, jnp.asarray(altitude, jnp.float64),
+                jnp.asarray(r_planet, jnp.float64))
+
+    def _jax_flux(self, temperature, pressure_pa, altitude, r_planet, arrs,
+                  abundances, cloud_top_pa, cloud_state, cloud_arrs):
+        """Computes the disc and limb fluxes in plain JAX.
+
+        Args:
+          temperature, pressure_pa, altitude, r_planet: The state's fields.
+          arrs, abundances, cloud_top_pa, cloud_state, cloud_arrs: As
+            model()'s; the arrays are already defaulted.
+
+        Returns:
+          (thermal, reflected, limb, radius): thermal and limb are (nphase,
+          nw) float64 (_disc's and _limb's); reflected and radius are _disc's
+          and _emitting_radius's, or None without reflected light.
+        """
+        kw = dict(arrs=arrs)
         if abundances is not None:
             kw['abundances'] = abundances
-        temperature = jnp.asarray(state.temperature, self.dtype)
-        # The solve's own copy: the forward code's T_solve never passes
-        # through the lookup's float32.
-        temperature_solve = jnp.asarray(state.temperature, self.solve_dtype)
-        # A column cooled far below the opacity table reaches 1e-43 Pa, which
-        # underflows float32; kappa is negligible there anyway.
-        pressure = jnp.maximum(jnp.asarray(state.pressure_pa, self.dtype),
-                               fast_transit.P_FLOOR)
-        # The geometry stays float64: a chord is a difference of nearly
-        # equal radii.
-        altitude = jnp.asarray(state.altitude, jnp.float64)
-        r_planet = jnp.asarray(state.r_planet, jnp.float64)
+        temperature, temperature_solve, pressure, altitude, r_planet = (
+            self._cast(temperature, pressure_pa, altitude, r_planet))
         deck = None
         if cloud_top_pa is not None:
             deck = retrieval_clouds.gray_deck_kappa(pressure, cloud_top_pa,
                                                     self.dtype)
-        cloud_arrs = self.cloud_arrs if cloud_arrs is None else cloud_arrs
 
         def ln_kappa(start, n):
             return self.opacity(temperature, pressure, start, n, **kw)
@@ -433,19 +532,11 @@ class Emission3D:
         layouts = self._limb_layout(altitude, r_planet)
         linear = self._linear_kappa(cloud_sums, cloud_state, deck)
         limb = self._limb(ln_kappa, linear, temperature, layouts)
-        disc_ppm = PPM * thermal * (r_planet / self.r_star)**2 / self._f_star
-        reflected_ppm = jnp.zeros_like(disc_ppm)
+        radius = None
         if reflected is not None:
             radius = self._emitting_radius(ln_kappa, linear, layouts, altitude,
                                            r_planet)
-            reflected_ppm = (PPM * reflected * (radius / self.r_star)**2 /
-                             self._f_star)
-        limb_ppm = PPM * limb / self._f_star
-        top_above = (altitude[0] > self.zmax_ratio * r_planet).astype(
-            jnp.int32)
-        return EmissionResult(disc_ppm + limb_ppm + reflected_ppm, disc_ppm,
-                              limb_ppm, reflected_ppm,
-                              Diagnostics(jnp.zeros((), jnp.int32), top_above))
+        return thermal, reflected, limb, radius
 
     def _linear_kappa(self, cloud_sums, cloud_state, deck):
         """Returns start -> (nlat * nlon * nlev, chunk) the extinction that
@@ -466,6 +557,15 @@ class Emission3D:
             return out
 
         return linear
+
+    def _disc_path(self, altitude, r_planet):
+        """Returns the (nphase, nlat, ncol, nlev) line-of-sight path length
+        [m] through each cell of the visible columns, in dtype."""
+        cells = forward.cell_widths(altitude)
+        return rt_geometry.emission_path_length(
+            cells, r_planet,
+            jnp.asarray(self.lat)[None, :, None], self._visible_lon[:, None, :],
+            jnp.asarray(self.phases_deg)[:, None, None]).astype(self.dtype)
 
     def _disc(self, ln_kappa, cloud_sums, cloud_state, temperature,
               temperature_solve, deck, altitude, r_planet):
@@ -494,12 +594,7 @@ class Emission3D:
           reflects starlight.
         """
         n, nw = self.chunk, self.nw
-        cells = forward.cell_widths(altitude)
-        # (nphase, nlat, ncol, nlev) line-of-sight path through each cell.
-        path = rt_geometry.emission_path_length(
-            cells, r_planet,
-            jnp.asarray(self.lat)[None, :, None], self._visible_lon[:, None, :],
-            jnp.asarray(self.phases_deg)[:, None, None]).astype(self.dtype)
+        path = self._disc_path(altitude, r_planet)
         per_phase = (jnp.asarray(self._visible), path, self._disc_weight,
                      self._disc_real, self._disc_solid, self._mu_0,
                      self._incident, jnp.asarray(self.phases_deg))

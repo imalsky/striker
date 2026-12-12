@@ -305,8 +305,10 @@ class Transmission3D:
                                                     (-1,))[..., :self.nw]
         top_above = (jnp.asarray(state.altitude)[0] >
                      self.zmax_ratio * state.r_planet).astype(jnp.int32)
-        return TransmissionResult(sector, level.sum(0) / self.nw, core,
-                                  Diagnostics(over_vmax, top_above))
+        return TransmissionResult(
+            sector, level.sum(0) / self.nw, core,
+            Diagnostics(doppler_over_vmax=over_vmax, top_above_zmax=top_above,
+                        temperature_outside_range=jnp.zeros((), jnp.int32)))
 
     def _call_arrays(self, state, arrs, abundances, cloud_top_pa):
         """Builds the arrays every wavelength batch of a call uses.
