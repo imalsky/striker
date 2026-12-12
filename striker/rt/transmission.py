@@ -995,9 +995,10 @@ class TransmissionModel:
                        lon_step, dtype, kappa_blend)
         _warn_c_convention('fast', convention, doppler, phase)
         meta_in = getattr(atmosphere, 'meta', {})
-        # What the atmosphere said at construction (r_planet may override
-        # it): _fields refuses a later atmosphere that says otherwise.
-        self._meta_r_bottom = meta_in.get('r_bottom')
+        # A radius taken from the atmosphere's meta: _fields refuses a later
+        # atmosphere that says otherwise. An explicit r_planet ignores meta.
+        self._meta_r_bottom = (meta_in.get('r_bottom')
+                               if r_planet is None else None)
         if r_planet is None:
             r_planet = meta_in.get('r_bottom')
             if r_planet is None:
@@ -1123,7 +1124,7 @@ class TransmissionModel:
                     '(same shape, different values); build a new '
                     'TransmissionModel for it')
         r_bottom = getattr(atmosphere, 'meta', {}).get('r_bottom')
-        if r_bottom != self._meta_r_bottom:
+        if self._meta_r_bottom is not None and r_bottom != self._meta_r_bottom:
             raise ValueError(
                 f"the atmosphere's meta['r_bottom'] = {r_bottom!r} m differs "
                 f"from the {self._meta_r_bottom!r} m the model was built "

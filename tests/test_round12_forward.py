@@ -144,6 +144,21 @@ def test_model_refuses_an_atmosphere_with_another_bottom_radius():
                                   model(atm).depth_ppm)
 
 
+def test_a_model_with_an_explicit_radius_ignores_the_meta_radius():
+    """With r_planet given, the atmosphere's meta radius is not used, so a
+    later atmosphere with another or no meta radius is accepted (the check
+    above refused it, and spectra.emission, which caches models, failed on
+    its second atmosphere)."""
+    atm = r11._atm(np.arange(8) * 45.0, nz=12)
+    r0 = atm.meta['r_bottom']
+    model = spectra.TransmissionModel(atm, r11._line_table(nw=5), r11.R_STAR,
+                                      r_planet=r0, dtype=np.float64)
+    want = model(atm).depth_ppm
+    for meta in (dict(atm.meta, r_bottom=0.9 * r0), {}):
+        other = dataclasses.replace(atm, meta=meta)
+        np.testing.assert_array_equal(model(other).depth_ppm, want)
+
+
 def test_interp_columns_gradient_is_finite_with_repeated_end_nodes():
     x = np.array([0.0, 1.0, 1.0])
     y = np.array([0.0, 1.0, 2.0])
