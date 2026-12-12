@@ -370,6 +370,8 @@ class GridOpacity:
           RuntimeError: If arrs is None and pad() has not been called.
           ValueError: If abundances does not have one row per species.
         """
+        temperature = jnp.asarray(temperature)
+        pressure_pa = jnp.asarray(pressure_pa)
         tab = self.base(self.temperature_grid,
                         self.pressure_grid_pa,
                         start,

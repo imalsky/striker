@@ -499,6 +499,10 @@ def test_pca_call_takes_python_numbers_and_lists():
     np.testing.assert_array_equal(
         np.asarray(grid(t, p, 0, nw, abundances=list(rows))),
         np.asarray(grid(t, p, 0, nw)))
+    # GridOpacity's own log10 of T and P raised TypeError on lists.
+    np.testing.assert_array_equal(
+        np.asarray(grid([1500.0, 1600.0], [1e4, 1e3], 0, nw)),
+        np.asarray(grid(t, p, 0, nw)))
 
 
 def test_float32_radius_gives_the_float64_cap_count():
