@@ -158,8 +158,8 @@ def transmission(atmosphere,
       vmax: Fast backend with doppler: largest abs(line-of-sight velocity)
         [m/s] the wavelength padding allows for. Default: from the
         atmosphere (max wind speed + equatorial rotation speed at the
-        largest ray radius: the top level for shell='linear', the outer edge
-        of the top shell for 'c' and 'mid'; +10%); checked exactly before
+        top level; with convention='c', at the outer edge of the top shell
+        for shells 'c' and 'mid'; +10%); checked exactly before
         the run, so too small a value raises instead of clipping the shifts.
         It also sets how many edge pixels are dropped
         (meta['doppler_edge_pixels_trimmed']): give several atmospheres the
@@ -255,8 +255,10 @@ def transmission(atmosphere,
     _check_spectrum_inputs(r_star, r_planet, z, phases, shell)
     if doppler:
         doppler_lib.check_line_of_sight_speed(
-            _speed_bound(u, v, _top_radius(r_planet, z, shell),
-                         rotation_period_days, wind, rotation))
+            _speed_bound(u, v,
+                         _speed_radius(r_planet, z, shell, backend,
+                                       convention), rotation_period_days,
+                         wind, rotation))
     if check_opacity_range:
         opacity.check_covers(T,
                              P,
@@ -331,8 +333,10 @@ def transmission(atmosphere,
         # atmosphere's.
         v_trim = meta.get(
             'vmax',
-            _speed_bound(u, v, _top_radius(r_planet, z, shell),
-                         rotation_period_days, wind, rotation))
+            _speed_bound(u, v,
+                         _speed_radius(r_planet, z, shell, backend,
+                                       convention), rotation_period_days,
+                         wind, rotation))
         wavelength, (depth, evening,
                      morning) = _apply_doppler_trim(wavelength,
                                                     [depth, evening, morning],
@@ -617,9 +621,7 @@ def _top_radius(r_planet, z, shell):
     """The largest radius [m] the rays reach.
 
     The top level for shell='linear'; the outer edge of the top shell,
-    r_planet + sum(ds), for 'c' and 'mid' (at least two levels). In the C
-    velocity convention the line-of-sight speed reaches omega times this
-    radius, a little above the top level's, at phases away from 0.
+    r_planet + sum(ds), for 'c' and 'mid' (at least two levels).
 
     Args:
       r_planet: Radius of z = 0 [m].
@@ -631,6 +633,18 @@ def _top_radius(r_planet, z, shell):
     """
     if shell != 'linear' and np.size(z) >= 2:
         return r_planet + fast_transit.ds_from_alt(z).sum()
+    return r_planet + np.max(z)
+
+
+def _speed_radius(r_planet, z, shell, backend, convention):
+    """The radius [m] at which the rotation speed bounds abs(v_los).
+
+    _top_radius in the C velocity convention (raystrike, or the fast
+    backend's convention='c'); the top level in the observer convention,
+    where the speed is omega times the impact parameter.
+    """
+    if backend == 'raystrike' or convention == 'c':
+        return _top_radius(r_planet, z, shell)
     return r_planet + np.max(z)
 
 
@@ -662,7 +676,8 @@ def _speed_bound(u, v, r_top, rotation_period_days, wind, rotation):
     Args:
       u: East-west wind [m/s] (any shape).
       v: North-south wind [m/s].
-      r_top: Largest radius the rays reach [m] (_top_radius).
+      r_top: Radius at which the rotation speed bounds abs(v_los) [m]
+        (_speed_radius).
       rotation_period_days: Rotation period [days] (used with rotation).
       wind: Whether the wind term is on.
       rotation: Whether the rotation term is on.
@@ -670,8 +685,9 @@ def _speed_bound(u, v, r_top, rotation_period_days, wind, rotation):
     Returns:
       The bound [m/s].
     """
-    v_rot = 2 * np.pi * r_top / (rotation_period_days *
-                                 86400.0) if rotation else 0.0
+    v_rot = (2 * np.pi * r_top /
+             (rotation_period_days *
+              doppler_lib.SECONDS_PER_DAY) if rotation else 0.0)
     v_wind = np.sqrt(u**2 + v**2).max() if wind else 0.0
     return v_wind + v_rot
 
@@ -1050,8 +1066,9 @@ class TransmissionModel:
             # rotation speed at the largest ray radius.
             u, v = (np.asarray(getattr(atmosphere, k, 0.0), float)
                     for k in ('vel_ew', 'vel_ns'))
-            bound = _speed_bound(u, v, _top_radius(r_planet, z, shell),
-                                 rotation_period_days, wind, rotation)
+            bound = _speed_bound(
+                u, v, _speed_radius(r_planet, z, shell, 'fast', convention),
+                rotation_period_days, wind, rotation)
             doppler_lib.check_line_of_sight_speed(bound)
             if vmax is None:
                 # With a margin. It sets how far beyond each wavelength

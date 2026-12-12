@@ -263,11 +263,12 @@ def test_star_check_uses_the_outer_radius_of_the_top_shell(shell):
 
 @pytest.mark.parametrize('shell', ['c', 'mid'])
 def test_rotation_speed_bound_holds_for_a_thick_top_shell(shell):
-    """The default vmax holds at least omega (r_planet + z.max()), the
-    fastest line-of-sight speed in the observer convention, for a claimed
-    crash at z = 3e7, 1.5e7, 0 and a one-day rotation. It is set at the top
-    shell's outer radius, which the C convention reaches (see
-    test_c_shell_speed_bound_holds_away_from_phase_0)."""
+    """In the observer convention (the default) the line-of-sight speed is
+    omega times the impact parameter, at most omega (r_planet + z.max()):
+    the default vmax needs no larger radius (a claimed crash for z = 3e7,
+    1.5e7, 0 and a one-day rotation). The C convention needs the top
+    shell's outer radius (test_c_shell_speed_bound_holds_away_from_phase_0).
+    """
     atm = r11._atm([0.0, 90.0, 180.0, 270.0], nlat=1, nz=3, ztop=3e7)
     z = atm.z
     tab = r11._line_table(nw=121)
@@ -276,7 +277,7 @@ def test_rotation_speed_bound_holds_for_a_thick_top_shell(shell):
                                       shell=shell, doppler=True,
                                       rotation_period_days=1.0,
                                       dtype=np.float64)
-    assert model.vmax >= omega * (r11.R0 + ft.ds_from_alt(z).sum())
+    assert model.vmax < omega * (r11.R0 + ft.ds_from_alt(z).sum())
     v_los = max(abs(float(x)) for x in model.model.velocity_range(
         atm.vel_ew, atm.vel_ns))
     assert v_los < omega * (r11.R0 + z.max()) * (1 + 1e-6)
@@ -333,8 +334,10 @@ def test_c_shell_speed_bound_holds_away_from_phase_0(shell):
     assert ray.meta['doppler_edge_pixels_trimmed'] == [n_low, n_high]
 
 
-def test_linear_shell_speed_bound_stays_at_the_top_level():
-    """Shell 'linear' ends at the top level: its bound must not grow."""
+def test_speed_bound_grows_only_where_the_speed_does():
+    """Shell 'linear' ends at the top level, and the observer convention
+    stays within it: only shells 'c' and 'mid' in the C convention (and
+    raystrike) take the top shell's outer radius."""
     z = np.array([5e7, 2.5e7, 0.0])
     u = np.zeros(3)
     for shell, radius in (('linear', r11.R0 + z.max()),
@@ -342,6 +345,12 @@ def test_linear_shell_speed_bound_stays_at_the_top_level():
                           ('mid', r11.R0 + ft.ds_from_alt(z).sum())):
         assert transmission._top_radius(r11.R0, z, shell) == radius
     assert transmission._top_radius(r11.R0, z[:1], 'c') == r11.R0 + z[0]
+    outer = r11.R0 + ft.ds_from_alt(z).sum()
+    for backend, convention, radius in (('fast', 'obs', r11.R0 + z.max()),
+                                        ('fast', 'c', outer),
+                                        ('raystrike', 'obs', outer)):
+        assert transmission._speed_radius(r11.R0, z, 'c', backend,
+                                          convention) == radius
     assert transmission._speed_bound(u, u, r11.R0 + z.max(), 1.0, False,
                                      True) == (2 * np.pi *
                                                (r11.R0 + z.max()) / 86400.0)
@@ -449,3 +458,4 @@ def test_opacity_table_accepts_list_log10_kappa(tmp_path):
     listed.save(tmp_path / 't.npz')
     np.testing.assert_array_equal(listed.subset(stride=2).log10_kappa,
                                   tab.subset(stride=2).log10_kappa)
+
