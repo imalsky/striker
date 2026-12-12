@@ -468,8 +468,8 @@ def test_table_opacity_floors_zero_opacity_and_refuses_nan_and_inf():
     """Checks TableOpacity takes log10 kappa as OpacityTable does: -inf
     (kappa = 0) is floored at LOG10_TINY in the padded table the lookups
     read (-inf x 0 in the blend gave NaN, and a wrong finite value on the
-    CUDA kernels), the caller's array is left as it is, and NaN or +inf is
-    refused."""
+    CUDA kernels), the caller's array is left as it is, a nested list is
+    taken as its array (pad() failed on it), and NaN or +inf is refused."""
     t, logp = np.linspace(800.0, 3000.0, 5), np.linspace(-3.0, 5.0, 9)
     table = np.zeros((5, 9, 4))
     table[:, 2, 1] = -np.inf
@@ -477,6 +477,8 @@ def test_table_opacity_floors_zero_opacity_and_refuses_nan_and_inf():
     want = np.where(np.isneginf(table), constants.LOG10_TINY, table)
     assert np.array_equal(padded, want)
     assert np.isneginf(table[0, 2, 1])
+    from_list = TableOpacity(want.tolist(), t, logp).pad(0, 4)['tab']
+    assert np.array_equal(np.asarray(from_list), padded)
     for bad in (np.nan, np.inf):
         table[0, 0, 0] = bad
         with pytest.raises(ValueError, match=r'NaN or \+inf'):

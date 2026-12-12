@@ -975,6 +975,9 @@ class TableOpacity:
             binary search, so another order gives wrong values, not an
             error).
         """
+        if isinstance(table, (list, tuple)):
+            # (Arrays and h5py datasets are kept as given: pad() slices them.)
+            table = np.asarray(table)
         shape = np.shape(table)
         if len(shape) != 3:
             raise ValueError(f'table must be (nT, nP, nw), not shape {shape}')
