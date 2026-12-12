@@ -5,6 +5,7 @@ NumPy implementation of rm_cloud_tau, binned_clouds and clouds.prepare on a
 small set of hot and cold columns that condense six species (each with its
 Mie tables), for three samples whose temperatures and altitudes differ.
 """
+import inspect
 import os
 import re
 
@@ -14,6 +15,7 @@ import numpy as np
 import pytest
 
 from striker.atmosphere import rm_clouds
+from striker.opacity import providers
 from striker.retrieval import clouds as rclouds
 
 REF = os.path.join(os.path.dirname(__file__), 'data', 'rm_clouds_columns.npz')
@@ -261,3 +263,14 @@ def test_cell_sums_before_pad_raise_a_runtime_error_naming_the_fix(ref,
             call(state, 0, 2)
     arrs = _clouds(ref, mie_dir).pad(0, 4)
     assert model(state, 0, 2, arrs)[0].shape[-1] == 2
+
+
+def test_default_clouds_and_provider_share_a_dtype():
+    """The models refuse clouds of another dtype than the provider, and the
+    defaults differed (float64 clouds, float32 PCAOpacity), so a model built
+    from both defaults was refused."""
+    default = {
+        cls: inspect.signature(cls).parameters['dtype'].default
+        for cls in (rclouds.RMClouds, providers.PCAOpacity)
+    }
+    assert len(set(default.values())) == 1, default

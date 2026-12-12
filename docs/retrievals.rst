@@ -337,10 +337,10 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
 (``rm_clouds.rm_cloud_tau``, ``remap_species``, ``mie_rows``,
 ``clouds.cell_optics``); the forward results are unchanged.
 
-- Build it with the model's ``dtype`` (``dtype=np.float32`` for a float32
-  provider; the default is float64). Both models look the clouds up in the
-  provider's precision, so they refuse clouds in another dtype, with an error
-  that names both. The disc of ``Emission3D`` still solves in float64 with
+- Build it with the model's ``dtype`` (the default, float32, is the
+  providers'; ``dtype=np.float64`` for a float64 provider). Both models look
+  the clouds up in the provider's precision, so they refuse clouds in another
+  dtype, with an error that names both. The disc of ``Emission3D`` still solves in float64 with
   clouds, whatever ``dtype``.
 - Build it once with the Mie table directory, the native pressures [Pa],
   ``molef`` (finite and non-negative, not all 0), the metallicity settings and

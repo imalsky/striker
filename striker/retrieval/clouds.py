@@ -166,7 +166,7 @@ class RMClouds:
                  wavelength_um,
                  qext_reference=None,
                  asymmetry_weighting='scattering',
-                 dtype=np.float64):
+                 dtype=np.float32):
         """Initializes the clouds.
 
         Args:
@@ -187,7 +187,8 @@ class RMClouds:
             cloud_qext_reference).
           asymmetry_weighting: 'scattering' or 'extinction', as emission().
           dtype: Precision of the tables and the lookup. The model refuses
-            clouds whose dtype is not its provider's.
+            clouds whose dtype is not its provider's; the default, float32,
+            is the providers' default.
 
         Raises:
           ValueError: If the pressures are not 1-D, finite, positive and
