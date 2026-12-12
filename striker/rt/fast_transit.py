@@ -3125,6 +3125,10 @@ def _limb_kernel(lnk,
         xs['lk'] = batches(lnk)
     else:
         xs['off'] = jnp.arange(nb) * sub
+        # The last batch reads n_pad - n pixels past lnk's padding; without
+        # them lax.dynamic_slice would clamp its start and move the batch's
+        # real wavelengths. They only feed the padded wavelengths.
+        lnk = jnp.pad(lnk, ((0, 0), (0, n_pad - n)), mode='edge')
         s0 = jnp.floor(shift)
         i0 = s0.astype(jnp.int32)
         fr = (shift - s0).astype(f32)[..., None]

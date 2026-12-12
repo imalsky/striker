@@ -152,6 +152,36 @@ def test_limb_emission_doppler_does_not_depend_on_the_columns(line):
     np.testing.assert_allclose(out[0], out[1], rtol=2e-5)
 
 
+def test_limb_emission_doppler_does_not_depend_on_the_sub_batches():
+    """The limb kernel's last sub-batch reads nb * sub - n pixels past the
+    chunk's Doppler padding. Those reads were clamped back into the array,
+    which moved the batch's real wavelengths (12 % here, on a table whose
+    opacity changes at every pixel)."""
+    nw = 121
+    lam = 1e-6 * np.exp(DLN * (np.arange(nw) - nw // 2))
+    sig = 1e-29 * np.exp(1.5 * np.sin(0.9 * np.arange(nw)))
+    Tg = np.arange(300.0, 3001.0, 100.0)
+    Pg = np.logspace(-30, 8, 39)
+    lk = (np.log10(sig)[None, None, :] + np.log10(Pg)[None, :, None] -
+          np.log10(K_B * Tg)[:, None, None])
+    atm = _atm(np.arange(16) * 22.5, nz=16)
+    m = spectra.TransmissionModel(atm, opacity.OpacityTable(Tg, Pg, lam, lk),
+                                  R_STAR, phase=180.0, doppler=True,
+                                  wind=False, rotation_period_days=2 * np.pi *
+                                  R0 / 3000.0 / 86400.0, vmax=4000.0,
+                                  dtype=np.float64).model
+    args = (atm.temperature, atm.pressure, atm.vel_ew, atm.vel_ns)
+    whole = np.asarray(m.limb_emission(*args, max_memory_gb=100.0))
+    n_rows, width = m.arrs['xing']['idx'][0].shape
+    per_wl = ft.limb_bytes_per_wavelength(n_rows, width, False, True)
+    # 10 sub-batches of 13: 9 padded wavelengths, as many as the padding.
+    gb = 4 * 13.5 * per_wl / 1e9
+    assert ft.limb_batches(m.chunk, n_rows, width, False, True,
+                           gb) == (10, 13)
+    got = np.asarray(m.limb_emission(*args, max_memory_gb=gb))
+    np.testing.assert_allclose(got, whole, rtol=1e-12)
+
+
 def test_velocity_range_is_per_crossing():
     """The exact speed check projects at the crossings: a one-column jet at
     lon 0 has no line-of-sight speed at its own column, but does at the
