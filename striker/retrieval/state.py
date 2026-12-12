@@ -149,13 +149,26 @@ def _check_altitude(altitude, bottom_at_zero):
             "bottom level's radius; shift the altitudes and r_planet")
 
 
+def _check_finite(name, x):
+    """Raises ValueError unless a concrete field is finite, naming the first
+    bad cell. Traced fields are not checked: their values are unknown."""
+    if _is_traced(x):
+        return
+    v = np.asarray(x)
+    bad = np.argwhere(np.logical_not(np.isfinite(v)))
+    if bad.size:
+        cell = tuple(int(i) for i in bad[0])
+        raise ValueError(f'state.{name} must be finite; cell (lat, lon, '
+                         f'level) {cell} is {v[cell]}')
+
+
 def check_state(state, shape, with_winds, bottom_at_zero=False):
     """Raises ValueError unless a state fits a model.
 
     The shapes are static, so they are checked under jit and vmap too. The
-    altitude's values are checked only when it is a concrete array: a traced
-    one cannot be read, so build the levels with level_altitudes, or check
-    them where you make them.
+    values of the altitude, temperature and pressure are checked only when
+    they are concrete arrays: a traced one cannot be read, so build the
+    levels with level_altitudes, or check them where you make them.
 
     Args:
       state: An AtmosphereState.
@@ -164,8 +177,9 @@ def check_state(state, shape, with_winds, bottom_at_zero=False):
       bottom_at_zero: Whether the last level must be altitude 0.
 
     Raises:
-      ValueError: If a field has another shape, r_planet is not a scalar, or
-        a concrete altitude is not finite and strictly descending (or, with
+      ValueError: If a field has another shape, r_planet is not a scalar, a
+        concrete temperature or pressure is not finite, or a concrete
+        altitude is not finite and strictly descending (or, with
         bottom_at_zero, does not end at 0 within 1 m).
     """
     shape = tuple(shape)
@@ -183,6 +197,8 @@ def check_state(state, shape, with_winds, bottom_at_zero=False):
         raise ValueError(f'state.r_planet has shape '
                          f'{jnp.shape(state.r_planet)}; it must be a scalar '
                          '[m]')
+    _check_finite('temperature', state.temperature)
+    _check_finite('pressure_pa', state.pressure_pa)
     _check_altitude(state.altitude, bottom_at_zero)
 
 

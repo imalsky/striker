@@ -376,6 +376,26 @@ def test_check_state_reads_a_concrete_altitude_and_skips_a_traced_one():
     jax.vmap(lambda s: state_lib.check_state(s, shape, True, True))(batch)
 
 
+def test_check_state_refuses_a_non_finite_concrete_temperature_or_pressure():
+    """Checks check_state names a concrete NaN or inf temperature or
+    pressure and its cell (the CUDA kernels' clips turned a NaN into a
+    finite spectrum), and lets traced ones through."""
+    shape = (2, 3, 4)
+    good = state_lib.AtmosphereState(
+        temperature=jnp.ones(shape), pressure_pa=jnp.ones(shape),
+        vel_ew=jnp.zeros(shape), vel_ns=jnp.zeros(shape),
+        altitude=jnp.asarray([3.0, 2.0, 1.0, 0.0]), r_planet=jnp.asarray(R_P))
+    for name, bad in (('temperature', np.nan), ('pressure_pa', np.nan),
+                      ('pressure_pa', np.inf), ('temperature', -np.inf)):
+        x = np.ones(shape)
+        x[1, 2, 3] = bad
+        state = dataclasses.replace(good, **{name: jnp.asarray(x)})
+        with pytest.raises(ValueError,
+                           match=rf'state.{name} .* \(1, 2, 3\) is {bad}'):
+            state_lib.check_state(state, shape, True)
+        jax.jit(lambda s: state_lib.check_state(s, shape, True))(state)
+
+
 def test_pca_tables_are_checked_for_order_and_shape():
     """Checks PCAOpacity refuses a logT axis that descends or has another
     length than vec, vec and tonly that do not match coefT (each gave wrong
