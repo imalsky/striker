@@ -444,6 +444,25 @@ def test_table_opacity_axes_are_checked():
         TableOpacity(table[0], t, logp)
 
 
+def test_table_opacity_floors_zero_opacity_and_refuses_nan_and_inf():
+    """Checks TableOpacity takes log10 kappa as OpacityTable does: -inf
+    (kappa = 0) is floored at LOG10_TINY in the padded table the lookups
+    read (-inf x 0 in the blend gave NaN, and a wrong finite value on the
+    CUDA kernels), the caller's array is left as it is, and NaN or +inf is
+    refused."""
+    t, logp = np.linspace(800.0, 3000.0, 5), np.linspace(-3.0, 5.0, 9)
+    table = np.zeros((5, 9, 4))
+    table[:, 2, 1] = -np.inf
+    padded = np.asarray(TableOpacity(table, t, logp).pad(0, 4)['tab'])
+    want = np.where(np.isneginf(table), constants.LOG10_TINY, table)
+    assert np.array_equal(padded, want)
+    assert np.isneginf(table[0, 2, 1])
+    for bad in (np.nan, np.inf):
+        table[0, 0, 0] = bad
+        with pytest.raises(ValueError, match=r'NaN or \+inf'):
+            TableOpacity(table, t, logp)
+
+
 def test_count_and_positive_checks_take_numbers_only():
     """A 0-d array is a count (it was refused) and 2**70 is checked without
     a TypeError; a string or a bool is not a radius (float() took them)."""

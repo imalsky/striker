@@ -948,7 +948,9 @@ class TableOpacity:
     call as arrs.
 
     Attributes:
-      table: (nT, nP, nw) log10 kappa [1/m] table, as given (not copied).
+      table: (nT, nP, nw) log10 kappa [1/m] table, as given (not copied),
+        unless it held -inf (kappa = 0): then a copy floored at
+        constants.LOG10_TINY, as an opacity.OpacityTable floors it.
       T: Linear temperature nodes [K].
       logP: log10 pressure nodes [Pa] (for an opacity.OpacityTable:
         its pressures_log10).
@@ -967,17 +969,18 @@ class TableOpacity:
           dtype: Precision of the padded tables and nodes.
 
         Raises:
-          ValueError: If the table is not 3-D, or T or logP is not finite and
-            strictly ascending with one value per row of the table's first or
-            second axis (the lookup brackets them by binary search, so
-            another order gives wrong values, not an error).
+          ValueError: If the table is not 3-D or holds NaN or +inf, or T or
+            logP is not finite and strictly ascending with one value per row
+            of the table's first or second axis (the lookup brackets them by
+            binary search, so another order gives wrong values, not an
+            error).
         """
         shape = np.shape(table)
         if len(shape) != 3:
             raise ValueError(f'table must be (nT, nP, nw), not shape {shape}')
         opacity_lookup.check_ascending('T', T, shape[0])
         opacity_lookup.check_ascending('logP', logP, shape[1])
-        self.table = table
+        self.table = opacity_lookup.floor_log10_kappa(table)
         self.dtype = dtype
         self.T, self.logP = jnp.asarray(T, dtype), jnp.asarray(logP, dtype)
         self.nw = shape[-1]

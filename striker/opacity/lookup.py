@@ -72,6 +72,8 @@ x64 op on it fails outright; it is not a silent precision downgrade. Run with
 import jax.numpy as jnp
 import numpy as np
 
+from striker.utils import constants
+
 # Slope of log10 kappa in log10 P below the table's lowest pressure (kappa
 # per volume proportional to the number density; see the module docstring).
 LOW_PRESSURE_SLOPE = 1.0
@@ -138,6 +140,37 @@ def check_ascending(name, values, size=None):
             f'{name} must be strictly ascending: value {k} ({x[k]:.6g}) is '
             f'not above value {k - 1} ({x[k - 1]:.6g}); sort it, and reorder '
             'the table along that axis')
+
+
+def floor_log10_kappa(log10_kappa):
+    """Refuses a log10 kappa table holding NaN or +inf, and floors -inf.
+
+    -inf (kappa = 0, e.g. np.log10 of a table with zeros) becomes
+    constants.LOG10_TINY: the lookups weight neighbouring nodes by 0, and
+    0 x -inf would give NaN. Checked one row of the first axis at a time, so
+    a GB-scale table (or an h5py dataset) needs no full-size temporary.
+
+    Args:
+        log10_kappa: (nT, nP, nw) log10 kappa [1/m] table.
+
+    Returns:
+        log10_kappa itself if it holds no -inf, else a floored copy.
+
+    Raises:
+        ValueError: If the table holds NaN or +inf.
+    """
+    neg_inf = False
+    for row in log10_kappa:
+        row = np.asarray(row)
+        if np.isnan(row).any() or np.isposinf(row).any():
+            raise ValueError(
+                'log10_kappa holds NaN or +inf: an opacity must be finite '
+                '(kappa = 0 is fine; it is floored at '
+                f'{constants.LOG10_TINY:g})')
+        neg_inf = neg_inf or bool(np.isneginf(row).any())
+    if neg_inf:
+        return np.maximum(np.asarray(log10_kappa), constants.LOG10_TINY)
+    return log10_kappa
 
 
 def bracket(grid, query):

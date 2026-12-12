@@ -45,6 +45,7 @@ import tqdm
 
 from striker import results
 from striker.opacity import chimera
+from striker.opacity import lookup
 from striker.opacity import prt
 from striker.utils import constants
 from striker.utils import interp
@@ -110,26 +111,13 @@ class OpacityTable:
         self._check_log10_kappa()
 
     def _check_log10_kappa(self):
-        """Rejects NaN / +inf / float16 log10_kappa; floors -inf.
-
-        Checked one temperature row at a time, so a GB-scale table needs no
-        full-size temporary.
-        """
+        """Rejects float16 log10_kappa; lookup.floor_log10_kappa rejects
+        NaN and +inf and floors -inf."""
         k = self.log10_kappa
         if np.dtype(getattr(k, 'dtype', float)) == np.float16:
             raise ValueError('log10_kappa is float16, too coarse (0.06 dex '
                              'at log10 kappa ~ -30): use float32 or float64')
-        neg_inf = False
-        for row in k:
-            row = np.asarray(row)
-            if np.isnan(row).any() or np.isposinf(row).any():
-                raise ValueError(
-                    'log10_kappa holds NaN or +inf: an opacity must be finite '
-                    '(kappa = 0 is fine; it is floored at '
-                    f'{constants.LOG10_TINY:g})')
-            neg_inf = neg_inf or bool(np.isneginf(row).any())
-        if neg_inf:
-            self.log10_kappa = np.maximum(np.asarray(k), constants.LOG10_TINY)
+        self.log10_kappa = lookup.floor_log10_kappa(k)
 
     @property
     def pressures_log10(self):
