@@ -185,3 +185,20 @@ def test_cloud_function_using_statistics_of_its_cells_is_refused(
     relative = clouds.Cloud(field, name='relative', albedo=0.8)
     with pytest.raises(ValueError, match='not pointwise'):
         _setup(atm, opac, [relative], phase)
+
+
+@pytest.mark.parametrize('kind', ['latitude mean', 'ray max', 'level index'])
+def test_cloud_function_reading_along_latitude_or_the_ray_is_refused(
+        atm, opac, kind):
+    """Evaluating each column alone catches reads across columns only: a
+    statistic over latitudes or along the ray, or a fill by level index,
+    still changed with phase and passed."""
+    field = {
+        'latitude mean': lambda T, P: 1e-7 * T / T.mean(axis=0, keepdims=True),
+        'ray max': lambda T, P: 1e-7 * T / T.max(axis=-1, keepdims=True),
+        'level index': lambda T, P: np.where(
+            np.arange(T.shape[-1]) >= 10, 1e-7, 0.0) * np.ones_like(T),
+    }[kind]
+    cloud = clouds.Cloud(field, name='nonlocal', albedo=0.8)
+    with pytest.raises(ValueError, match='another order'):
+        _setup(atm, opac, [cloud], 180.0)

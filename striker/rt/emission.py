@@ -1294,6 +1294,9 @@ def _check_radii(radii):
 # Pointwise test tolerance: the same elementwise arithmetic on reordered
 # cells can differ in the last bits (vector against scalar loops).
 _POINTWISE_RTOL = 1e-12
+# Seed of the fixed shuffle of the cells in _pointwise, so a refusal is
+# reproducible.
+_POINTWISE_SEED = 0
 
 
 def _pointwise(name, what, evaluate, T_cells, P_cells):
@@ -1303,7 +1306,8 @@ def _pointwise(name, what, evaluate, T_cells, P_cells):
     sampled cells' shape but puts its values on the wrong cells, and one
     that uses statistics of its cells (T.mean(), T.max()) changes with the
     columns a phase sees. Both are caught by evaluating it again on each
-    column alone.
+    column alone, and on all the cells in a shuffled order (for statistics
+    or indices along latitude or the ray).
     """
     out = evaluate(T_cells, P_cells)
     for j in range(T_cells.shape[1]):
@@ -1313,6 +1317,18 @@ def _pointwise(name, what, evaluate, T_cells, P_cells):
             raise ValueError(f'{name}: the {what} function is not '
                              f'pointwise: column {j} alone gives other '
                              'values')
+    order = np.random.default_rng(_POINTWISE_SEED).permutation(T_cells.size)
+    shape = np.shape(T_cells)
+    shuffled = np.asarray(
+        evaluate(
+            np.reshape(T_cells, -1)[order].reshape(shape),
+            np.reshape(P_cells, -1)[order].reshape(shape)), float)
+    unshuffled = np.empty(T_cells.size)
+    unshuffled[order] = shuffled.reshape(-1)
+    if not np.allclose(unshuffled.reshape(shape), out, rtol=_POINTWISE_RTOL,
+                       atol=0.0):
+        raise ValueError(f'{name}: the {what} function is not pointwise: '
+                         'the cells in another order give other values')
     return out
 
 
