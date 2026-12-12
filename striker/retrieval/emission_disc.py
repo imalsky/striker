@@ -70,9 +70,10 @@ def visible_columns(lat, lon, phases_deg):
     """Finds each phase's visible columns and weights, stacked.
 
     Each phase's visible set is padded to the largest one's size by
-    repeating its last column (forward.padded_visible does the same to a
-    fixed size), with weight 0 and real False on the padding, so the phases
-    stack and share one compiled program.
+    repeating its last column and that column's weights
+    (forward.padded_visible does the same to a fixed size), with real False
+    on the padding, so the phases stack and share one compiled program. The
+    disc sums drop the padding by real (forward.visible_flux).
 
     Args:
       lat: (nlat,) latitudes [deg].
