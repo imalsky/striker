@@ -37,7 +37,8 @@ class Grid:
       n_levels: Number of altitude levels of each call, an integer >= 2.
       phases_deg: (nphase,) phase nodes [deg] (0 = mid-transit, 180 =
         secondary eclipse).
-      wavelength_um: (nw,) wavelengths [um], the opacity provider's grid.
+      wavelength_um: (nw,) wavelengths [um], strictly ascending: the opacity
+        provider's grid.
       zmax_ratio: Largest z_top / r_planet a call may use. Transmission3D
         finds its (column, level) pairs for it; both models count a call
         above it in diagnostics.top_above_zmax.
@@ -72,6 +73,13 @@ class Grid:
                 np.isfinite(wl) & (wl > 0)):
             raise ValueError('wavelength_um must be 1-D, finite and positive '
                              f'[um], not shape {wl.shape}')
+        # The forward code's wavelengths are strictly ascending (OpacityTable
+        # and the band integrals refuse others); with Doppler shifts a
+        # descending grid also gives a negative pad.
+        if np.any(np.diff(wl) <= 0):
+            raise ValueError('wavelength_um must be strictly ascending [um], '
+                             "as the forward code's are: sort it, with the "
+                             "provider's wavelength axis")
         if not (np.isfinite(self.zmax_ratio) and self.zmax_ratio > 0):
             raise ValueError('zmax_ratio must be finite and positive, not '
                              f'{self.zmax_ratio!r}')

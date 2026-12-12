@@ -103,7 +103,7 @@ def _native(ref, nlat=NLAT, nlon=NLON):
     return temperature, altitude
 
 
-def _clouds(ref, mie_dir, wavelength_um, **kw):
+def _clouds(ref, mie_dir, wavelength_um, dtype=np.float64, **kw):
     return rclouds.RMClouds(mie_dir,
                             ref['p_bar'][::-1] * 1e5,
                             ref['molef'],
@@ -113,7 +113,7 @@ def _clouds(ref, mie_dir, wavelength_um, **kw):
                             GAS_CONSTANT,
                             wavelength_um,
                             qext_reference=QEXT_REFERENCE,
-                            dtype=np.float64,
+                            dtype=dtype,
                             **kw)
 
 
@@ -210,13 +210,13 @@ def test_disc_and_limb_match_forward_with_clouds_and_reflected_light(
     star_kw = dict(kw, starlight=Starlight(ae.ORBIT, **light_kw))
     state64 = _state(atm)
     state = state64.astype(dtype)
-    clouds = _clouds(ref, mie_dir, opac.wavelength_um,
+    clouds = _clouds(ref, mie_dir, opac.wavelength_um, dtype,
                      asymmetry_weighting=weighting)
     cloud_state = _cloud_state(ref, clouds, state64)
     with_star = _model(atm, opac, clouds, dtype, **star_kw)
     without = _model(
         atm, opac,
-        _clouds(ref, mie_dir, opac.wavelength_um,
+        _clouds(ref, mie_dir, opac.wavelength_um, dtype,
                 asymmetry_weighting=weighting), dtype, **kw)
     got = with_star.model(state, cloud_state=cloud_state)
     dark = without.model(state, cloud_state=cloud_state)
@@ -373,7 +373,7 @@ def test_memory_estimate_bounds_the_cloudy_program(atm, opac, ref, mie_dir):
     for dtype in (np.float32, np.float64):
         temps = []
         for chunk in (2, 4):
-            clouds = _clouds(ref, mie_dir, opac.wavelength_um)
+            clouds = _clouds(ref, mie_dir, opac.wavelength_um, dtype)
             model = _model(atm, opac, clouds, dtype=dtype, chunk=chunk,
                            starlight=STAR)
             state = _state(atm).astype(dtype)
@@ -404,6 +404,13 @@ def test_arguments_are_checked_and_a_clear_atmosphere_reflects_nothing(
     with pytest.raises(ValueError, match='clouds have'):
         _model(atm, opac,
                _clouds(ref, mie_dir, opac.wavelength_um[:2]))
+    with pytest.raises(ValueError, match='clouds are in float64 .* float32: '
+                       'build the RMClouds with dtype=np.float32'):
+        _model(atm, opac, clouds, dtype=np.float32)
+    with pytest.raises(ValueError, match='clouds are in float32 .* float64: '
+                       'build the RMClouds with dtype=np.float64'):
+        _model(atm, opac,
+               _clouds(ref, mie_dir, opac.wavelength_um, np.float32))
     with pytest.raises(ValueError, match='orbital_distance'):
         _model(atm, opac, None, starlight=Starlight(ae.R_STAR / 2))
     with pytest.raises(ValueError, match='incident_frac'):
@@ -432,3 +439,25 @@ def test_gray_deck_adds_to_the_clouds(atm, opac, ref, mie_dir):
     # No cell is at or below a top of 1e30 Pa.
     same = model.model(state, cloud_state=cloud_state, cloud_top_pa=1e30)
     np.testing.assert_allclose(same.fp_fs_ppm, plain.fp_fs_ppm, rtol=1e-7)
+
+
+def test_a_float32_model_looks_up_its_clouds_in_float32(atm, opac, ref,
+                                                        mie_dir):
+    """A float64 CloudState on a float32 model gives, bit for bit, the result
+    of the same state with its extinction rounded to float32: the lookup is
+    in the model's precision (the disc's solve stays in float64). The lookup
+    was in float64, at 1/64 of the speed on GPUs, because the state's
+    extinction is."""
+    clouds = _clouds(ref, mie_dir, opac.wavelength_um, np.float32)
+    model = _model(atm, opac, clouds, np.float32, starlight=STAR)
+    assert model.solve_dtype == np.float64
+    state = _state(atm).astype(np.float32)
+    cloud_state = _cloud_state(ref, clouds, _state(atm))
+    assert cloud_state.extinction.dtype == np.float64
+    rounded = rclouds.CloudState(cloud_state.extinction.astype(np.float32),
+                                 cloud_state.row)
+    got = model.model(state, cloud_state=cloud_state)
+    want = model.model(state, cloud_state=rounded)
+    assert np.abs(got.reflected_ppm).max() > 0
+    for name in ('disc_ppm', 'limb_ppm', 'reflected_ppm'):
+        np.testing.assert_array_equal(getattr(got, name), getattr(want, name))

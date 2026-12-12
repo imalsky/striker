@@ -30,7 +30,8 @@ from striker.retrieval import (emission_disc, emission_doppler,
 from striker.retrieval.grid import check_grid
 from striker.retrieval.results import PPM, Diagnostics, EmissionResult
 from striker.retrieval.settings import (DopplerSettings, Starlight,
-                                        check_doppler, check_opacity)
+                                        check_doppler, check_opacity,
+                                        check_x64)
 from striker.rt import _cuda, _ffi, column_cuda, fast_transit, limb_cuda
 from striker.rt import emission as forward
 from striker.utils import log
@@ -146,13 +147,13 @@ class Emission3D:
             speed at every phase, as the forward code does (the state's
             winds; the clouds are not shifted). It needs an ln-uniform
             wavelength grid. 'first' and 'second' are not implemented.
-          clouds: Optional RMClouds on the grid's wavelengths, padded here
-            (build one per model). Each call then takes the sample's
-            CloudState. Their extinction adds to the gas's, and the
-            mixture's single-scattering albedo and asymmetry go to the full
-            two-stream solve of the disc, in float64 (the forward code's
-            rule with clouds). On the limb only their extinction counts, as
-            in the forward code.
+          clouds: Optional RMClouds on the grid's wavelengths and in the
+            provider's dtype, padded here (build one per model). Each call
+            then takes the sample's CloudState. Their extinction adds to the
+            gas's, and the mixture's single-scattering albedo and asymmetry
+            go to the full two-stream solve of the disc, in float64 (the
+            forward code's rule with clouds). On the limb only their
+            extinction counts, as in the forward code.
           chunk: Wavelengths per batch. None picks the most whose
             estimated working memory (_memory_per_wavelength) fits
             CHUNK_MEMORY_FRACTION of WORKING_MEMORY_GB.
@@ -177,16 +178,14 @@ class Emission3D:
             'exact' doppler on a wavelength grid that is not ln-uniform, a
             provider whose dtype is not float32 or float64 or whose number
             of wavelengths does not match, clouds with another number of
-            wavelengths, an orbital_distance not above r_star, an
+            wavelengths or in another dtype than the provider, an
+            orbital_distance not above r_star, an
             incident_frac array that is not on the grid, no visible column
             at a phase, or a temperature_range that is not (t_min, t_max)
             with 0 < t_min <= t_max, finite.
           RuntimeError: If JAX's float64 support is off.
         """
-        if not jax.config.jax_enable_x64:
-            raise RuntimeError('Emission3D needs float64 for its geometry: '
-                               'jax_enable_x64 was turned off after '
-                               'importing striker')
+        check_x64('Emission3D')
         check_grid(grid)
         # A mode Emission3D lacks is reported before the wavelength grid.
         if (isinstance(doppler, DopplerSettings) and
@@ -204,10 +203,8 @@ class Emission3D:
             raise ValueError(f'chunk must be None or a positive integer, '
                              f'not {chunk!r}')
         check_opacity(opacity, grid.wavelength_um)
-        if clouds is not None and clouds.nw != grid.wavelength_um.size:
-            raise ValueError(f'wavelength_um has {grid.wavelength_um.size} '
-                             f'values; the clouds have {clouds.nw}: build '
-                             'the RMClouds on the same wavelengths')
+        retrieval_clouds.check_clouds(clouds, opacity.dtype,
+                                      grid.wavelength_um.size)
         if starlight is not None and not isinstance(starlight, Starlight):
             raise TypeError('starlight must be a Starlight or None, not '
                             f'{type(starlight).__name__}')

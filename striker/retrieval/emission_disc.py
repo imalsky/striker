@@ -229,8 +229,11 @@ class Disc:
 
                 def wavelength_intensity(y):
                     gas, wl, i = y
-                    sums = tuple(a[..., 0]
-                                 for a in cloud_sums(visible, start + i, 1))
+                    # The lookup is in the model's precision; the solve is in
+                    # temperature_solve's.
+                    sums = tuple(
+                        a[..., 0].astype(temperature_solve.dtype)
+                        for a in cloud_sums(visible, start + i, 1))
                     return forward.scattering_solve(
                         gas.astype(temperature_solve.dtype), sums, path_q,
                         temperature_solve[:, index], wl, phase, incident_q,

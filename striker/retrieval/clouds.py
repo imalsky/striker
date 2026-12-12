@@ -21,7 +21,10 @@ from striker.atmosphere import clouds as clouds_lib
 from striker.atmosphere import rm_clouds
 from striker.utils import constants
 
-__all__ = ['CloudState', 'RMClouds', 'check_cloud_state', 'gray_deck_kappa']
+__all__ = [
+    'CloudState', 'RMClouds', 'check_cloud_state', 'check_clouds',
+    'gray_deck_kappa'
+]
 
 _ASYMMETRY_WEIGHTINGS = ('scattering', 'extinction')
 # Opacity of the gray cloud deck in the cells at or below its top [1/m]: tau
@@ -48,6 +51,35 @@ def gray_deck_kappa(pressure_pa, cloud_top_pa, dtype):
       at or below the top, 0 above.
     """
     return GRAY_DECK_KAPPA_PER_M * (pressure_pa >= cloud_top_pa).astype(dtype)
+
+
+def check_clouds(clouds, dtype, n_wavelengths):
+    """Raises ValueError unless the clouds fit the model they are given to.
+
+    Both models look their clouds up in the opacity provider's precision, so
+    the clouds must be built in it: tables of another dtype would run the
+    lookup in that one (float64 on a float32 model is slow on GPUs).
+
+    Args:
+      clouds: The model's RMClouds, or None.
+      dtype: The opacity provider's dtype (the model's precision).
+      n_wavelengths: Number of wavelengths of the model.
+
+    Raises:
+      ValueError: If the clouds have another number of wavelengths or
+        another dtype than the model.
+    """
+    if clouds is None:
+        return
+    if clouds.nw != n_wavelengths:
+        raise ValueError(f'wavelength_um has {n_wavelengths} values; the '
+                         f'clouds have {clouds.nw}: build the RMClouds on '
+                         'the same wavelengths')
+    if np.dtype(clouds.dtype) != np.dtype(dtype):
+        raise ValueError(
+            f'the clouds are in {np.dtype(clouds.dtype).name} but the '
+            f"opacity provider's dtype is {np.dtype(dtype).name}: build the "
+            f'RMClouds with dtype=np.{np.dtype(dtype).name}')
 
 
 def check_cloud_state(clouds, cloud_state, cloud_arrs, shape):
@@ -114,7 +146,8 @@ class RMClouds:
     Attributes:
       species: Names of the modelled species (CLOUD_SPECIES order).
       asymmetry_weighting: 'scattering' or 'extinction'.
-      dtype: Precision of the tables and the optics.
+      dtype: Precision of the tables and the lookup: the model's (the
+        provider's), which the model checks.
       arrs: After pad(): dict(ext, albedo, asymmetry), each (nspecies, nrow,
         total).
     """
@@ -150,7 +183,8 @@ class RMClouds:
             multiplied by Q_ext at this table wavelength column (read_rm's
             cloud_qext_reference).
           asymmetry_weighting: 'scattering' or 'extinction', as emission().
-          dtype: Precision of the tables and the optics.
+          dtype: Precision of the tables and the lookup. The model refuses
+            clouds whose dtype is not its provider's.
 
         Raises:
           ValueError: If the pressures are not 1-D, positive and
@@ -274,14 +308,16 @@ class RMClouds:
             compiled-in constants.
 
         Returns:
-          (k_ext, k_sca, g_sum), each (nlat, nlon, nlev, n) [1/m]: the
-          summed extinction, the summed scattering, and the sum over
-          species of g weighted by scattering (default) or by extinction
-          (asymmetry_weighting). These are the arguments of
+          (k_ext, k_sca, g_sum), each (nlat, nlon, nlev, n) [1/m], in
+          dtype: the summed extinction, the summed scattering, and the sum
+          over species of g weighted by scattering (default) or by
+          extinction (asymmetry_weighting). These are the arguments of
           rt.emission.scattering_solve.
         """
         arrs = self.arrs if arrs is None else arrs
-        fields = cloud_state.extinction
+        # The state's extinction is float64 when its inputs are: cast it, so
+        # the whole lookup is in dtype.
+        fields = jnp.asarray(cloud_state.extinction, self.dtype)
         bins = jnp.broadcast_to(cloud_state.row, fields.shape)
         ones = jnp.ones(fields.shape, fields.dtype)
         tables = [

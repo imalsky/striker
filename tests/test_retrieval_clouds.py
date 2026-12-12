@@ -6,6 +6,7 @@ small set of hot and cold columns that condense six species (each with its
 Mie tables), for three samples whose temperatures and altitudes differ.
 """
 import os
+import re
 
 import jax
 import jax.numpy as jnp
@@ -199,3 +200,44 @@ def test_construction_checks(ref, mie_dir):
         rclouds.RMClouds(**dict(kw, molef=[0.0] * 13))
     with pytest.raises(ValueError, match='asymmetry_weighting'):
         rclouds.RMClouds(**dict(kw, asymmetry_weighting='mean'))
+
+
+def test_cell_sums_run_in_the_clouds_dtype_on_a_float64_state(ref, mie_dir):
+    """Float32 clouds look up in float32 although the state's extinction is
+    float64: the traced lookup has no float64 operation (the state is cast
+    first), and its result agrees with the float64 clouds' to float32
+    rounding."""
+    sums = {}
+    for dtype in (np.float32, np.float64):
+        model = _clouds(ref, mie_dir, dtype=dtype)
+        state = model.state(ref['T'][..., ::-1], ref['z_0'][..., ::-1],
+                            ref['zq_0'], ref['P_lev'],
+                            ref['g_lev'][..., ::-1])
+        assert state.extinction.dtype == np.float64
+        arrs = model.pad(2, 12)
+        jaxpr = str(jax.make_jaxpr(lambda s: model.cell_sums(s, 3, 4, arrs))(
+            state))
+        f64_ops = set(re.findall(r':f64\[[^\]]*\] = (\w+)', jaxpr))
+        sums[dtype] = model.cell_sums(state, 3, 4, arrs)
+        assert sums[dtype][0].dtype == dtype
+        # (the float64 clouds show that the pattern finds the operations)
+        assert (not f64_ops) == (dtype == np.float32)
+        assert ('mul' in f64_ops) == (dtype == np.float64)
+    assert (np.asarray(sums[np.float64][0]) > 0).any()
+    for lo, hi in zip(sums[np.float32], sums[np.float64]):
+        np.testing.assert_allclose(lo, hi, rtol=1e-5,
+                                   atol=1e-5 * np.abs(hi).max())
+
+
+def test_check_clouds_refuses_another_dtype_or_wavelength_count(ref, mie_dir):
+    """check_clouds names both dtypes and the fix, in either direction, and
+    accepts clouds in the provider's dtype (and no clouds)."""
+    clouds = _clouds(ref, mie_dir, dtype=np.float32)
+    nw = clouds.nw
+    rclouds.check_clouds(clouds, np.float32, nw)
+    rclouds.check_clouds(None, np.float64, nw)
+    with pytest.raises(ValueError, match='clouds are in float32 .* float64: '
+                       'build the RMClouds with dtype=np.float64'):
+        rclouds.check_clouds(clouds, np.float64, nw)
+    with pytest.raises(ValueError, match=f'the clouds have {nw}'):
+        rclouds.check_clouds(clouds, np.float32, nw + 1)

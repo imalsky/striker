@@ -27,7 +27,7 @@ from striker.retrieval import geometry
 from striker.retrieval.grid import check_grid
 from striker.retrieval.results import Diagnostics, TransmissionResult
 from striker.retrieval.settings import (DopplerSettings, check_doppler,
-                                        check_opacity)
+                                        check_opacity, check_x64)
 from striker.rt import fast_transit
 from striker.rt.fast_transit import los_velocity
 from striker.utils import constants
@@ -138,11 +138,12 @@ class Transmission3D:
             fast_transit.TableOpacity) on the grid's wavelengths. Its dtype
             (float32 or float64) is the model's precision.
           doppler: A DopplerSettings (default: no Doppler shifts).
-          clouds: Optional RMClouds on the grid's wavelengths, padded here
-            (build one per model). On the limb only their extinction
-            counts, added to the gas's as the forward transmission does,
-            and it is not Doppler shifted.
-          chunk: Wavelengths per batch (an integer).
+          clouds: Optional RMClouds on the grid's wavelengths and in the
+            provider's dtype, padded here (build one per model). On the
+            limb only their extinction counts, added to the gas's as the
+            forward transmission does, and it is not Doppler shifted.
+          chunk: Wavelengths per batch (a positive integer; unlike
+            Emission3D's, it has no automatic value).
           precision: Matrix-product precision ('highest', 'high' or
             'default'; jax.lax.Precision). On a GPU, float32 products at
             'default' and 'high' use reduced-precision units.
@@ -153,10 +154,13 @@ class Transmission3D:
           ValueError: If an argument is out of range: lon not a uniform
             periodic grid, fewer than 2 wavelengths, wavelengths not as many
             as the provider's or, with Doppler shifts, not ln-uniform, a
-            non-positive r_star, a non-integer chunk, an unknown precision,
-            a provider dtype other than float32 and float64, or clouds on
-            another number of wavelengths.
+            non-positive r_star, a chunk that is not a positive integer
+            (None included), an unknown precision, a provider dtype other
+            than float32 and float64, or clouds on another number of
+            wavelengths or in another dtype than the provider.
+          RuntimeError: If JAX's float64 support is off.
         """
+        check_x64('Transmission3D')
         check_grid(grid)
         wavelength_um = grid.wavelength_um
         _check_uniform_lon(grid.lon)
@@ -170,14 +174,13 @@ class Transmission3D:
         if not (np.isfinite(r_star) and r_star > 0):
             raise ValueError('r_star [m] must be finite and positive, not '
                              f'{r_star!r}')
-        if not (np.isfinite(chunk) and chunk >= 1 and int(chunk) == chunk):
+        if chunk is None or not (np.isfinite(chunk) and chunk >= 1 and
+                                 int(chunk) == chunk):
             raise ValueError(f'chunk must be a positive integer, not '
                              f'{chunk!r}')
         check_opacity(opacity, wavelength_um)
-        if clouds is not None and clouds.nw != wavelength_um.size:
-            raise ValueError(f'wavelength_um has {wavelength_um.size} values; '
-                             f'the clouds have {clouds.nw}: build the '
-                             'RMClouds on the same wavelengths')
+        retrieval_clouds.check_clouds(clouds, opacity.dtype,
+                                      wavelength_um.size)
         self.grid, self.doppler = grid, doppler
         self.lat, self.lon = grid.lat, grid.lon
         self.phases_deg = grid.phases_deg
@@ -260,9 +263,10 @@ class Transmission3D:
     def _check_state(self, state, cloud_state, cloud_arrs):
         """Raises ValueError if the state's or the clouds' shapes do not fit
         the model, or the clouds are given when the model has none (or the
-        reverse)."""
+        reverse). The winds count only with Doppler shifts."""
         shape = (self.nlat, self.nlon, self.nlev)
-        for name in ('temperature', 'pressure_pa', 'vel_ew', 'vel_ns'):
+        for name in ('temperature', 'pressure_pa') + (
+                () if self.doppler.mode == 'off' else ('vel_ew', 'vel_ns')):
             got = jnp.shape(getattr(state, name))
             if got != shape:
                 raise ValueError(f'state.{name} has shape {got}; this model '

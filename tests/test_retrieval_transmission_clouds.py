@@ -2,6 +2,8 @@
 to the gas's on the limb, against the forward Transit3D given the same clouds
 (placed by the same functions), under jit, vmap and lax.map, through
 reverse-mode gradients of RMClouds.state, and the argument checks."""
+import re
+
 import jax
 import jax.numpy as jnp
 import jax.test_util
@@ -44,7 +46,7 @@ def _native(ref, nlat, nlon):
     return temperature, altitude
 
 
-def _clouds(ref, mie_dir):
+def _clouds(ref, mie_dir, dtype=np.float64):
     return rclouds.RMClouds(mie_dir,
                             ref['p_bar'][::-1] * 1e5,
                             ref['molef'],
@@ -54,22 +56,26 @@ def _clouds(ref, mie_dir):
                             GAS_CONSTANT,
                             WAVELENGTH_UM,
                             qext_reference=QEXT_REFERENCE,
-                            dtype=np.float64)
+                            dtype=dtype)
 
 
-def _model(ref, mie_dir, lon=LON, doppler=None, with_clouds=True, chunk=NW):
+def _model(ref, mie_dir, lon=LON, doppler=None, with_clouds=True, chunk=NW,
+           dtype=np.float64, clouds_dtype=None):
+    """A model on the cloud tests' grid; the clouds are in the provider's
+    dtype unless clouds_dtype says otherwise."""
     table, t_nodes, logp = _table(nw=NW)
     opacity = fast_transit.TableOpacity(table,
                                         t_nodes,
                                         logp,
-                                        dtype=np.float64)
+                                        dtype=dtype)
     return Transmission3D(
         Grid(LAT, lon, NLEV, PHASES, WAVELENGTH_UM, 1.2 * Z_TOP / R_P),
         R_STAR,
         opacity,
         chunk=chunk,
         doppler=DopplerSettings() if doppler is None else doppler,
-        clouds=_clouds(ref, mie_dir) if with_clouds else None)
+        clouds=(_clouds(ref, mie_dir, clouds_dtype or dtype)
+                if with_clouds else None))
 
 
 def _cloud_state(ref, model, state, native_scale=1.0):
@@ -261,3 +267,44 @@ def test_clouds_are_checked_at_construction_and_at_the_call(ref, mie_dir):
     bad = rclouds.CloudState(cloud_state.extinction[:1], cloud_state.row)
     with pytest.raises(ValueError, match='cloud_state.extinction'):
         model.model(state, cloud_state=bad)
+
+
+def test_clouds_must_be_in_the_providers_dtype(ref, mie_dir):
+    """The model refuses clouds whose dtype is not its provider's, in either
+    direction, naming both dtypes and the fix (float64 clouds on a float32
+    model ran their lookup in float64, slow on GPUs)."""
+    with pytest.raises(ValueError, match='clouds are in float64 .* float32: '
+                       'build the RMClouds with dtype=np.float32'):
+        _model(ref, mie_dir, dtype=np.float32, clouds_dtype=np.float64)
+    with pytest.raises(ValueError, match='clouds are in float32 .* float64: '
+                       'build the RMClouds with dtype=np.float64'):
+        _model(ref, mie_dir, dtype=np.float64, clouds_dtype=np.float32)
+    _model(ref, mie_dir, dtype=np.float32)
+
+
+def test_a_float32_model_looks_up_its_clouds_in_float32(ref, mie_dir):
+    """The clouds add no float64 arithmetic to a float32 model: its program
+    has as many float64 products and sums with clouds as without (their
+    lookup was in float64, at 1/64 of the speed on GPUs, because the state's
+    extinction is), and a float64 CloudState gives, bit for bit, the result
+    of its extinction rounded to float32."""
+    model = _model(ref, mie_dir, dtype=np.float32)
+    clear = _model(ref, mie_dir, dtype=np.float32, with_clouds=False)
+    state = _state(NLEV, z_top=Z_TOP).astype(np.float32)
+    cloud_state = _cloud_state(ref, model, state)
+    assert cloud_state.extinction.dtype == np.float64
+    # (the extinction's indexing by pair is a float64 gather, not arithmetic)
+    pattern = re.compile(r':f64\[[^\]]*\] = (mul|reduce_sum)')
+    assert len(pattern.findall(str(jax.make_jaxpr(model.model)(
+        state, cloud_state=cloud_state)))) == len(
+            pattern.findall(str(jax.make_jaxpr(clear.model)(state))))
+    rounded = rclouds.CloudState(cloud_state.extinction.astype(np.float32),
+                                 cloud_state.row)
+    got = model.model(state, cloud_state=cloud_state)
+    want = model.model(state, cloud_state=rounded)
+    # The clouds matter, so the rounding would show if the lookup skipped it.
+    assert np.abs(got.sector_area / clear.model(state).sector_area -
+                  1).max() > 1e-3
+    for a, b in zip(jax.tree_util.tree_leaves(got),
+                    jax.tree_util.tree_leaves(want)):
+        np.testing.assert_array_equal(a, b)

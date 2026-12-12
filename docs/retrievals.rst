@@ -78,6 +78,15 @@ Both models are built the same way. A
 is built. The model takes the grid, the stellar radius (and for
 ``Emission3D`` the stellar temperature) and the opacity provider. The other
 arguments are keyword-only. The model computes in the provider's ``dtype``.
+Both models need JAX's float64 mode, whatever the provider's ``dtype``, because
+their geometry is float64. Importing striker turns it on. A model refuses to be
+built if it was turned off afterwards, with a ``RuntimeError`` that names the
+fix (``jax.config.update('jax_enable_x64', True)``). Without the check a
+float64 provider would run in float32, silently. ``chunk`` is the number of
+wavelengths per batch. ``Transmission3D`` needs a positive integer (default
+2048) and raises ``ValueError`` for anything else, ``None`` included.
+``Emission3D`` also accepts ``None``, which picks the most that fits its memory
+budget (see below).
 
 ``native_altitudes`` finds the altitudes of the native levels, and so the
 highest column top. ``level_altitudes`` chooses the levels from it, and
@@ -128,7 +137,8 @@ exact shifts on a synthetic table (0.18% of the Doppler signal).
 ``Emission3D`` takes ``'off'`` and ``'exact'``. ``'first'`` and ``'second'``
 raise ``ValueError`` there. With ``'exact'`` the winds are the state's
 ``vel_ew`` and ``vel_ns``, and the model reads the gas opacity of each cell at
-its own shift, as the forward emission does.
+its own shift, as the forward emission does. Both models read the winds only
+with Doppler shifts, so they check the winds' shapes only then.
 
 - On the disc, the cells of a visible column are projected at the column's own
   viewing angles at its base, as ``spectra.emission(slant_sampling=False)``
@@ -229,14 +239,18 @@ pressure ``_pa``, wavelength ``_um``, angles ``_deg``, rotation period
 ``_days``, mean molecular weight ``_amu``. So ``mass``, ``r_star``,
 ``r_planet`` and ``vmax`` carry none. The grid's ``lat`` and ``lon`` are in
 deg, as in the forward code. The latitudes must be strictly ascending (south
-to north). ``lat_weights``, if given, are the limb arc of each latitude [rad]:
-positive, and summing to pi (raw Gauss-Legendre weights sum to 2: multiply
-them by pi / 2). The ``Grid`` checks them when it is built.
+to north), and so must the wavelengths, as in the forward code (an
+``OpacityTable`` refuses others; a descending grid would also give a negative
+Doppler pad). The providers carry no wavelengths, so the ``Grid`` is where the
+order is checked. ``lat_weights``,
+if given, are the limb arc of each latitude [rad]: positive, and summing to pi
+(raw Gauss-Legendre weights sum to 2: multiply them by pi / 2). The ``Grid``
+checks them when it is built.
 ``Transmission3D`` also needs a uniform periodic longitude grid
 (``fine_lon``) and at least 2 wavelengths. With Doppler shifts the
 wavelength grid must be ln-uniform, to the forward code's tolerance
 (:data:`striker.rt.fast_transit.LN_UNIFORM_TOLERANCE`, 0.01 pixel). Without
-them any grid works.
+them any ascending grid works.
 
 ``Transmission3D`` casts the state's temperature and pressure to its ``dtype``
 (the provider's) for the opacity lookup, so a float64 state on a float32
@@ -257,6 +271,11 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
 (``rm_clouds.rm_cloud_tau``, ``remap_species``, ``mie_rows``,
 ``clouds.cell_optics``); the forward results are unchanged.
 
+- Build it with the model's ``dtype`` (``dtype=np.float32`` for a float32
+  provider; the default is float64). Both models look the clouds up in the
+  provider's precision, so they refuse clouds in another dtype, with an error
+  that names both. The disc of ``Emission3D`` still solves in float64 with
+  clouds, whatever ``dtype``.
 - Build it once with the Mie table directory, the native pressures [Pa],
   ``molef``, the metallicity settings and the model's wavelengths.
   ``pad(lo, total)`` moves the tables to the device, as for the opacity
@@ -590,7 +609,10 @@ Other differences:
 - Latitudes that are not ascending are refused (descending ones gave negative
   band areas and a wrong depth, silently), and so are ``lat_weights`` that
   are not positive and do not sum to pi. A non-integer ``chunk`` is refused
-  (1.5 was made 1). The wavelength grid is checked for ln-uniformity only
+  (1.5 was made 1), and so is ``chunk=None`` in ``Transmission3D`` (it was
+  a ``TypeError``). Wavelengths that are not strictly ascending are refused
+  by the ``Grid`` (no provider checks the order of its wavelength axis). The
+  wavelength grid is checked for ln-uniformity only
   with Doppler shifts, with the forward code's tolerance (the earlier test
   was stricter and ran always).
 - The opacity lookup runs in the model's precision whatever the state's.

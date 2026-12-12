@@ -9,8 +9,8 @@ import jax.numpy as jnp
 import pytest
 
 from striker.opacity.providers import PCAOpacity
-from striker.retrieval import (AtmosphereState, DopplerSettings, Grid,
-                               Transmission3D, depth_ppm, geometry)
+from striker.retrieval import (AtmosphereState, DopplerSettings, Emission3D,
+                               Grid, Transmission3D, depth_ppm, geometry)
 from striker.rt import fast_transit
 
 R_P, R_STAR = 8.6e7, 7.6e8
@@ -346,6 +346,57 @@ def test_descending_latitudes_and_bad_lat_weights_are_refused():
     _build(lat=lat, lat_weights=0.5 * np.pi * weights)
 
 
+@pytest.mark.parametrize('wavelength_um', [
+    0.5 * np.exp(-np.arange(96) * 3e-5),
+    np.r_[0.5 * np.exp(np.arange(95) * 3e-5), 0.5],
+])
+def test_descending_or_repeated_wavelengths_are_refused(wavelength_um):
+    """Checks a Grid refuses wavelengths that are not strictly ascending (a
+    descending grid with Doppler shifts gave a negative pad, and the forward
+    code's wavelengths are ascending), and still accepts a single one."""
+    with pytest.raises(ValueError, match='strictly ascending'):
+        _build(wavelength_um=wavelength_um)
+    with pytest.raises(ValueError, match='strictly ascending'):
+        _build(wavelength_um=wavelength_um, doppler=_doppler('exact'))
+    Grid(LAT, LON, 8, [0.0], [0.5], 0.1)
+
+
+def test_winds_are_checked_only_with_doppler():
+    """Checks the winds' shapes count only with Doppler shifts, as in
+    Emission3D: wrong-shaped winds change nothing without them (they are not
+    read), and are refused with them."""
+    state = _state(8)
+    bad = dataclasses.replace(state, vel_ew=state.vel_ew[:, :-1],
+                              vel_ns=state.vel_ns[:1])
+    off = _build()
+    np.testing.assert_array_equal(off.model(bad).sector_area,
+                                  off.model(state).sector_area)
+    with pytest.raises(ValueError, match='state.vel_ew'):
+        _build(doppler=_doppler('exact')).model(bad)
+
+
+def test_models_refuse_to_be_built_with_float64_mode_off():
+    """Checks both models refuse to be built with jax_enable_x64 off, naming
+    the fix (a float64 provider ran in float32, silently), and work again
+    once it is on."""
+    table, t_nodes, logp = _table()
+    provider = fast_transit.TableOpacity(table, t_nodes, logp,
+                                         dtype=np.float64)
+    grid = Grid(LAT, LON, 8, [0.0], 0.5 * np.exp(
+        np.arange(table.shape[-1]) * 3e-5), 0.1)
+    jax.config.update('jax_enable_x64', False)
+    try:
+        with pytest.raises(RuntimeError, match=r'Transmission3D needs float64'
+                           r'.*jax_enable_x64.*True'):
+            Transmission3D(grid, R_STAR, provider)
+        with pytest.raises(RuntimeError, match=r'Emission3D needs float64'
+                           r'.*jax_enable_x64.*True'):
+            Emission3D(grid, R_STAR, 5000.0, provider)
+    finally:
+        jax.config.update('jax_enable_x64', True)
+    Transmission3D(grid, R_STAR, provider)
+
+
 def test_wavelength_grid_must_be_ln_uniform_only_with_doppler():
     """Checks the Doppler modes accept a grid the forward code accepts
     (rounded to 8 decimals: 0.0018 pixel off ln-uniform, which the old
@@ -362,10 +413,11 @@ def test_wavelength_grid_must_be_ln_uniform_only_with_doppler():
     _build(wavelength_um=crooked)
 
 
-@pytest.mark.parametrize('chunk', [1.5, 0, -2, np.nan, np.inf])
+@pytest.mark.parametrize('chunk', [None, 1.5, 0, -2, np.nan, np.inf])
 def test_chunk_must_be_a_positive_integer(chunk):
     """Checks a non-integer chunk is refused (1.5 was silently made 1), as
-    are zero, negative and non-finite ones; an integral float is accepted."""
+    are zero, negative and non-finite ones, and None (a TypeError from
+    np.isfinite); an integral float is accepted."""
     with pytest.raises(ValueError, match='positive integer'):
         _build(chunk=chunk)
     _build(chunk=8.0)

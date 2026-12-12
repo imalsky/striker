@@ -3,10 +3,12 @@
 DopplerSettings groups the Doppler options of Transmission3D and Emission3D,
 and Starlight the reflected starlight of Emission3D; each checks its values
 when it is built. check_doppler checks Doppler settings against a model's
-wavelengths, and check_opacity an opacity provider. See docs/retrievals.rst.
+wavelengths, check_opacity an opacity provider and check_x64 JAX's float64
+mode. See docs/retrievals.rst.
 """
 import dataclasses
 
+import jax
 import numpy as np
 
 from striker.rt import doppler as doppler_lib
@@ -14,7 +16,7 @@ from striker.rt import fast_transit
 
 __all__ = [
     'DopplerSettings', 'DOPPLER_MODES', 'STELLAR_ANGLES', 'Starlight',
-    'check_doppler', 'check_opacity'
+    'check_doppler', 'check_opacity', 'check_x64'
 ]
 
 DOPPLER_MODES = ('off', 'exact', 'first', 'second')
@@ -173,3 +175,24 @@ def check_opacity(opacity, wavelength_um):
             f'wavelength_um has {np.size(wavelength_um)} values but the '
             f'opacity provider has {opacity.nw} wavelengths: pass the '
             "provider's own wavelength grid")
+
+
+def check_x64(model):
+    """Raises RuntimeError if JAX's float64 mode is off.
+
+    Both models need it whatever the provider's dtype: their geometry is
+    float64 (a chord is a difference of nearly equal radii), and with the
+    mode off JAX would silently run it, and a float64 provider, in float32.
+
+    Args:
+      model: The model's name, for the message.
+
+    Raises:
+      RuntimeError: If jax_enable_x64 is off (importing striker turns it on).
+    """
+    if not jax.config.jax_enable_x64:
+        raise RuntimeError(
+            f'{model} needs float64 for its geometry: jax_enable_x64 was '
+            'turned off after importing striker; turn it back on with '
+            "jax.config.update('jax_enable_x64', True) before building the "
+            'model')
