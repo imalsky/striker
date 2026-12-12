@@ -361,9 +361,10 @@ def thermal_pure_absorption(dtau, temperature, nu, b0=None):
     Args:
         dtau: (..., ntau) layer optical depths, top of the atmosphere at
             index 0.
-        temperature: (..., ntau) layer temperatures [K]. The solve runs in
-            float32 when dtau and temperature both are float32, else in
-            float64.
+        temperature: (..., ntau) layer temperatures [K]. The Planck
+            functions are in its precision (float32 for a float32 array,
+            float64 otherwise), and the rest of the solve in that of dtau
+            and the Planck functions together: float32 only when both are.
         nu: Frequency [Hz].
         b0: The interface Planck functions, (..., ntau + 1), if already
             computed (they depend on temperature and nu only, so a phase
@@ -770,8 +771,16 @@ def two_stream(dtau,
     source_h = (source_y1 - source_y2) * gamma_lw * (1.0 / MU_1_LONGWAVE +
                                                      lambdas_lw)
     source_temp = temp_gamma - MU_1_LONGWAVE
-    alpha_1 = 2.0 * jnp.pi * (b0[..., :-1] + b1 * source_temp)
-    alpha_2 = 2.0 * jnp.pi * b1
+    # The bottom layer's sources: the scattered light (alpha_1's slope term,
+    # and the w0 part of alpha_2) comes from the fluxes, which were solved
+    # with the damped slope b1_cp; the layer's own emission (the 1 - w0
+    # part) has its real slope b1. With b1 in both, a thin scattering bottom
+    # layer added light that should vanish with it (4.6e-2 at dtau 1e-8,
+    # w0 0.9, g 0.9); with b1_cp in both, w0 -> 0 missed
+    # thermal_pure_absorption by up to 3.7e-3. b1 + w0 (b1_cp - b1) is
+    # w0 b1_cp + (1 - w0) b1, and exactly b1 where b1_cp = b1.
+    alpha_1 = 2.0 * jnp.pi * (b0[..., :-1] + b1_cp * source_temp)
+    alpha_2 = 2.0 * jnp.pi * (b1 + w0 * (b1_cp - b1))
 
     # Seed the recursion at the bottom boundary (gathered at n_valid - 1,
     # which with every layer taking part is the last layer).
