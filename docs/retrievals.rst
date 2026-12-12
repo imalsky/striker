@@ -1,29 +1,35 @@
-Retrievals: per-call 3D transmission
-====================================
+Retrievals: per-call 3D transmission and emission
+==================================================
 
-:mod:`striker.retrieval` computes 3D transmission inside a retrieval, where
-every sample brings a new atmosphere. It is pure JAX. You can jit it and
-vmap it over samples. It differs from
-:class:`striker.rt.fast_transit.Transit3D` in three ways.
+:mod:`striker.retrieval` computes 3D transmission
+(:class:`~striker.retrieval.transmission.Transmission3D`) and 3D thermal
+emission with reflected starlight
+(:class:`~striker.retrieval.emission.Emission3D`) inside a retrieval, where
+every sample brings a new atmosphere. Both are pure JAX. You can jit them and
+vmap them over samples. (On a GPU, ``Emission3D`` can run CUDA kernels, with
+JAX gradients: see the CUDA kernels section.) They differ from the forward
+code (:class:`striker.rt.fast_transit.Transit3D` and
+:func:`striker.spectra.emission`) in the first way below, and
+``Transmission3D`` in the other two.
 
-- **The geometry is an input of each call.** :meth:`Transmission3D.model
-  <striker.retrieval.transmission.Transmission3D.model>` takes an
+- **The geometry is an input of each call.** ``model`` takes an
   :class:`~striker.retrieval.state.AtmosphereState`. It holds the level
   altitudes and the planet radius, so the levels can follow each sample's
   hydrostatics (:func:`~striker.retrieval.state.on_altitude_levels`). The
-  (column, level) pairs are fixed when the model is built. They are every
-  pair a ray reaches for any atmosphere up to ``z_top / r_planet =
-  zmax_ratio``.
-- **The optical depth is a dense product.** ``tau[lat, limb, phase, ray] =
-  sum_pairs W[...] kappa[lat, pair]``, one batched matrix product per
-  wavelength batch. ``W`` is rebuilt in every call.
-- **The output is per limb sector.** The model returns the absorbing area of
-  each sector (east = evening, west = morning, per latitude band) at each
-  phase node, in units of the stellar disc. It also returns the
-  wavelength-mean absorbing area per tangent level. A retrieval combines them
-  into per-exposure spectra through ingress and egress. The transit depth is
-  the opaque core plus the sum over sectors
-  (:func:`~striker.retrieval.results.depth_ppm`).
+  rest is fixed when the model is built. In ``Transmission3D`` it is the
+  (column, level) pairs: every pair a ray reaches for any atmosphere up to
+  ``z_top / r_planet = zmax_ratio``.
+- **The optical depth is a dense product** (``Transmission3D``).
+  ``tau[lat, limb, phase, ray] = sum_pairs W[...] kappa[lat, pair]``, one
+  batched matrix product per wavelength batch. ``W`` is rebuilt in every call.
+- **The output is per limb sector** (``Transmission3D``). The model returns
+  the absorbing area of each sector (east = evening, west = morning, per
+  latitude band) at each phase node, in units of the stellar disc. It also
+  returns the wavelength-mean absorbing area per tangent level. A retrieval
+  combines them into per-exposure spectra through ingress and egress. The
+  transit depth is the opaque core plus the sum over sectors
+  (:func:`~striker.retrieval.results.depth_ppm`). ``Emission3D`` returns the
+  planet-to-star flux ratio at each phase (see its section).
 
 Quick start
 -----------
@@ -111,6 +117,37 @@ tran3d.py study, with references at +-7.5 deg, second order was within 0.31%
 of the line signal at every node. The test suite checks second order against
 exact shifts on a synthetic table (0.18% of the Doppler signal).
 
+``Emission3D`` takes ``'off'`` and ``'exact'``. ``'first'`` and ``'second'``
+raise ``ValueError`` there. With ``'exact'`` the winds are the state's
+``vel_ew`` and ``vel_ns``, and the model reads the gas opacity of each cell at
+its own shift, as the forward emission does.
+
+- On the disc, the cells of a visible column are projected at the column's own
+  viewing angles at its base, as ``spectra.emission(slant_sampling=False)``
+  does (:func:`striker.rt.doppler.line_of_sight_velocity`). The forward disc
+  interpolates between table pixels linearly in wavelength, and the model does
+  the same. Interpolating linearly in pixels, as the limb does, moves the disc
+  by 5e-8 to 1e-7 on the test table (a step of 3e-5 in ln wavelength).
+- On the limb, each crossing cell is projected at the longitude of the
+  crossing (:func:`striker.rt.fast_transit.los_velocity`), and the limb
+  kernel interpolates linearly in pixels, as ``Transit3D.limb_emission`` does.
+  With clouds and ``orbital_distance`` the chords that give the emitting
+  radius are shifted the same way.
+- The Planck function and the clouds stay at the observed wavelength. The
+  clouds' extinction is not shifted.
+- The wavelength grid must be ln-uniform. The opacity table is padded by
+  :func:`striker.rt.fast_transit.doppler_pad` pixels on each side, with the
+  table's edge values, so the outermost wavelengths of each end are not
+  reliable. The forward emission drops them.
+- Speeds above ``vmax`` are counted in ``diagnostics.doppler_over_vmax``: the
+  real disc cells and the limb's crossing cells that carry weight, at every
+  phase.
+- A model with Doppler shifts runs the plain-JAX path, never the CUDA kernels.
+  Reverse-mode gradients with respect to the winds are exact derivatives of
+  the pixel interpolation. A finite difference of the limb is noisy below a
+  step of a few percent in the winds, because the limb kernel keeps the
+  fractions of its shifts in float32.
+
 Opacity providers
 -----------------
 
@@ -126,7 +163,11 @@ Pa. Each has ``dtype``, ``nw`` and ``pad(lo, total)``, and the model refuses
 a provider without them, or one whose ``nw`` is not the length of
 ``wavelength_um``.
 
-- ``PCAOpacity`` evaluates the full expansion at every cell.
+- ``PCAOpacity`` evaluates the full expansion at every cell. The sum of the
+  species' cross sections is floored at the smallest normal number of the
+  dtype before its log (1.2e-38 in float32, where such sums flush to 0 and
+  ln kappa would be -inf, with NaN gradients). Kappa is negligible there.
+  Sums above the floor are not changed.
 - ``GridOpacity`` evaluates it on a (T, P) node grid in each call and
   interpolates bilinearly in (log T, log P) per cell, with the forward code's
   own bracket and blend (:mod:`striker.opacity.lookup`). This is much cheaper,
@@ -179,7 +220,18 @@ A name carries its unit only when the unit is not SI or is commonly confused:
 pressure ``_pa``, wavelength ``_um``, angles ``_deg``, rotation period
 ``_days``, mean molecular weight ``_amu``. So ``mass``, ``r_star``,
 ``r_planet`` and ``vmax`` carry none. The grid's ``lat`` and ``lon`` are in
-deg, as in the forward code. The wavelength grid must be ln-uniform.
+deg, as in the forward code. The latitudes must be strictly ascending (south
+to north). ``lat_weights``, if given, are the limb arc of each latitude [rad]:
+positive, and summing to pi (raw Gauss-Legendre weights sum to 2: multiply
+them by pi / 2). Both models check them when built. With
+Doppler shifts the wavelength grid must be ln-uniform, to the forward code's
+tolerance (:data:`striker.rt.fast_transit.LN_UNIFORM_TOLERANCE`, 0.01
+pixel). Without them any grid works.
+
+``Transmission3D`` casts the state's temperature and pressure to its ``dtype``
+for the opacity lookup, so a float64 state on a float32 model does not run the
+lookup in float64 (slow on GPUs). The altitudes and the planet radius keep
+their precision: a chord is a difference of nearly equal radii.
 
 The PCA tables' layers are often in bar. Multiply them by
 ``striker.constants.PA_PER_BAR`` when you build the provider. The provider
@@ -202,9 +254,11 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
   pressure_pa, gravity)`` gives a ``CloudState``. The native
   temperature sets where each species condenses. The remap onto the
   sample's altitude levels keeps each column's optical depth.
-- Per wavelength batch, ``model(cloud_state, start, n, arrs)`` gives the
-  clouds' extinction [1/m], single-scattering albedo and asymmetry per cell,
-  each (nlat, nlon, nlev, n).
+- Per wavelength batch, ``clouds(cloud_state, start, n, arrs)`` (the
+  ``RMClouds`` itself) gives the clouds' extinction [1/m], single-scattering
+  albedo and asymmetry per cell, each (nlat, nlon, nlev, n). The models call
+  ``clouds.cell_sums`` with the same arguments, which gives the summed
+  extinction, scattering and scattering-weighted asymmetry.
 - ``Transmission3D(..., clouds=clouds)`` takes them like ``Emission3D``: build
   the ``RMClouds`` on the model's wavelengths (one per model, because
   ``pad`` frees its tables), and pass the sample's ``CloudState`` to
@@ -261,7 +315,8 @@ geometry computed in the call:
 Every (column, level) cell is a pair, so one opacity lookup on all cells
 serves the disc and the limb. ``chunk`` is the number of wavelengths per
 batch. By default it is the most that fits a quarter of
-``WORKING_MEMORY_GB``, by an estimate that was measured to be an upper bound.
+``WORKING_MEMORY_GB``, by an estimate that was measured to be an upper bound
+(with Doppler shifts, less the 2 pad padding pixels of a batch).
 ``lat_weights`` sets the limb rays' areas. The disc keeps the latitude cells
 of the forward code.
 
@@ -355,8 +410,11 @@ Gradients
 
 ``model`` is differentiable with ``jax.grad`` and ``jax.jacrev`` with respect
 to ``temperature``, ``pressure_pa`` and ``altitude`` of the state, and to
-``abundances``. It runs on plain JAX; there is no custom derivative.
-Gradients are finite wherever the value is. The ray geometry has square
+``abundances``. On the plain-JAX path (CPU, float64, with clouds, a gray deck
+or abundances) there is no custom derivative. The CUDA kernel path has one:
+its gradient is the JAX path's (``jax.vjp`` of it, recomputed in the backward
+pass), so only reverse mode works there. Gradients are finite wherever the
+value is. The ray geometry has square
 roots, arccos and arcsin that are singular at a ray's tangent point and at
 the clipped edges of the crossing layout. They use the double-where forms in
 ``striker.rt.geometry`` (``sqrt_pos``, ``arccos_le1``, ``arcsin_le1``). Their
@@ -383,13 +441,21 @@ The forward code clips a layer's optical depth at ``two_stream.DTAU_MAX``.
 The result has a kink where a layer reaches it, and the gradient there is
 one-sided: 0 for the clipped layer.
 
+The gradient with respect to ``cloud_top_pa`` is exactly 0 in both models. The
+gray deck is a step on whole cells (every cell at or below the top is opaque,
+:func:`striker.retrieval.clouds.gray_deck_kappa`), so a small change of the
+top changes nothing until a cell crosses it. Do not fit ``cloud_top_pa`` with
+a gradient method. The gradients with respect to the other inputs are not
+affected. A smooth deck, as the forward code's ``deck_top_altitude`` and
+``deck_weights``, is on the todo list.
+
 Not in Emission3D yet
 ^^^^^^^^^^^^^^^^^^^^^
 
 The forward emission has these. Emission3D does not.
 
-- Doppler shifts. ``doppler`` accepts only a ``DopplerSettings`` with mode
-  ``'off'``.
+- The Doppler modes ``'first'`` and ``'second'``. ``doppler`` accepts a
+  ``DopplerSettings`` with mode ``'off'`` or ``'exact'``.
 - Slant sampling of the disc columns (it is always off).
 - Opaque decks. ``cloud_top_pa`` is a gray absorber: kappa = 1 / m in the
   cells at or below the top
@@ -492,6 +558,13 @@ Other differences:
   ``AssertionError``, or failed inside the first call. Abundances without
   one row per species also raise an error: an extra row was ignored, and a
   short one failed inside the scan.
+- Latitudes that are not ascending are refused (descending ones gave negative
+  band areas and a wrong depth, silently), and so are ``lat_weights`` that
+  are not positive and do not sum to pi. A non-integer ``chunk`` is refused
+  (1.5 was made 1). The wavelength grid is checked for ln-uniformity only
+  with Doppler shifts, with the forward code's tolerance (the earlier test
+  was stricter and ran always).
+- The opacity lookup runs in the model's precision whatever the state's.
 - The matrix-product precision is still the ``precision`` argument. On a
   GPU, float32 sector areas at ``'highest'`` differ from those at
   ``'default'``.

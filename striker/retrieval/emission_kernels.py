@@ -4,9 +4,9 @@ KernelPath is the part of Emission3D that picks and runs them; it is mixed
 into the model, whose methods it calls (_cast, _disc_path, _limb_layout,
 _jax_flux) and whose arrays it reads.
 
-For a float32 TableOpacity on a GPU, the disc's column solve
-(rt.column_cuda.flux_ffi) and the limb's ray sums (rt.limb_cuda.sums_ffi) run
-as XLA custom calls on the call's own geometry, in place of plain JAX. The
+For a float32 TableOpacity on a GPU, without Doppler shifts, the disc's column
+solve (rt.column_cuda.flux_ffi) and the limb's ray sums (rt.limb_cuda.sums_ffi)
+run as XLA custom calls on the call's own geometry, in place of plain JAX. The
 kernels are not differentiable: Emission3D takes the gradient from its
 plain-JAX path. A jit program cannot size the kernels' shared memory from the
 table rows a call uses, so it is sized for a budget computed here from the
@@ -148,6 +148,20 @@ class KernelPath:
     documents.
     """
 
+    @property
+    def uses_kernels(self):
+        """Whether model() runs the CUDA kernels."""
+        return self._uses_kernels
+
+    @uses_kernels.setter
+    def uses_kernels(self, value):
+        if value and self._kernels_unavailable is not None:
+            raise ValueError(
+                'uses_kernels cannot be set to True: the CUDA kernels are '
+                f'unavailable for this model ({self._kernels_unavailable}); '
+                'only False (the plain-JAX path) is possible')
+        self._uses_kernels = bool(value)
+
     def temperature_outside_range(self, state):
         """Counts the cells of a state whose temperature is outside
         temperature_range.
@@ -190,9 +204,8 @@ class KernelPath:
         thermal = disc_flux(prep, temperature, tab, per_phase, self.nw,
                             self.max_table_rows)
         layouts = self._limb_layout(altitude, r_planet)
-        crossings = (jnp.stack([idx for idx, _, _ in layouts]),
-                     jnp.stack([wts for _, wts, _ in layouts]),
-                     layouts[0][2])
+        crossings = (jnp.stack([c.idx for c in layouts]),
+                     jnp.stack([c.wts for c in layouts]), layouts[0].area2)
         limb = limb_sums(prep, temperature, arrs['tab'], self._planck,
                          crossings, self._first, self.nw, self.max_table_rows)
         return thermal, limb
@@ -206,8 +219,8 @@ class KernelPath:
         *fields, arrs = args
 
         def plain(*state):
-            thermal, _, limb, _ = self._jax_flux(*state, arrs, None, None,
-                                                 None, None)
+            thermal, _, limb, _, _ = self._jax_flux(*state, arrs, None, None,
+                                                    None, None)
             return thermal, limb
 
         _, pullback = jax.vjp(plain, *fields)
@@ -217,14 +230,19 @@ class KernelPath:
         """Sets uses_kernels, max_table_rows and the kernel path's
         custom-gradient function, and logs once if a float32 table on a GPU
         cannot use the kernels."""
-        self.uses_kernels, self.max_table_rows = False, None
+        self._uses_kernels, self.max_table_rows = False, None
+        self._kernels_unavailable = (
+            'they need a float32 TableOpacity on a GPU, without clouds and '
+            'without Doppler shifts')
         if not (self.dtype == np.float32 and self.clouds is None and
+                self.doppler.mode == 'off' and
                 isinstance(self.opacity, fast_transit.TableOpacity) and
                 _cuda.on_gpu(self.arrs['tab'])):
             return
         if not _cuda.nvrtc_available():
-            _warn_no_kernels('the NVRTC wheel (nvidia-cuda-nvrtc) is not '
-                             'importable')
+            self._kernels_unavailable = ('the NVRTC wheel (nvidia-cuda-nvrtc) '
+                                         'is not importable')
+            _warn_no_kernels(self._kernels_unavailable)
             return
         if self.temperature_range is not None:
             self.max_table_rows = row_budget(
@@ -251,6 +269,8 @@ class KernelPath:
             jax.eval_shape(self._kernel_flux, *abstract)
         except (limb_cuda.Unsupported, column_cuda.Unsupported,
                 _ffi.FFIError) as err:
+            self._kernels_unavailable = str(err)
             _warn_no_kernels(err)
             return
-        self.uses_kernels = True
+        self._kernels_unavailable = None
+        self._uses_kernels = True

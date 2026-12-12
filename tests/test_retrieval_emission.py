@@ -327,6 +327,9 @@ def test_memory_estimate_bounds_the_compiled_program(hot_atm, opac):
 def test_construction_refuses_bad_input(hot_atm, opac):
     with pytest.raises(ValueError, match='not implemented in Emission3D yet'):
         _model(hot_atm, opac,
+               doppler=DopplerSettings('first', rotation_period_days=2.0))
+    with pytest.raises(ValueError, match='ln-uniform'):
+        _model(hot_atm, opac,
                doppler=DopplerSettings('exact', rotation_period_days=2.0))
     with pytest.raises(ValueError, match='dtype'):
         Emission3D(hot_atm.lat, hot_atm.lon, NLEV, ae.R_STAR, T_STAR, PHASES,
