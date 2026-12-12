@@ -163,8 +163,10 @@ def _reference_optics(ref, weighting, lo, hi):
 @pytest.mark.parametrize('weighting', ['scattering', 'extinction'])
 def test_cloud_optics_equal_binned_clouds_and_prepare(ref, mie_dir, weighting):
     """Checks the provider's extinction, albedo and asymmetry against what
-    binned_clouds and clouds.prepare gave, on a padded wavelength batch."""
-    model = _clouds(ref, mie_dir, asymmetry_weighting=weighting)
+    binned_clouds and clouds.prepare gave, on a padded wavelength batch
+    (in float64, the precision of those references)."""
+    model = _clouds(ref, mie_dir, asymmetry_weighting=weighting,
+                    dtype=np.float64)
     state = model.state(ref['T'][..., ::-1], ref['z_0'][..., ::-1],
                         ref['zq_0'], ref['P_lev'], ref['g_lev'][..., ::-1])
     lo, total = 2, 12
