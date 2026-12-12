@@ -1301,15 +1301,18 @@ def _pointwise(name, what, evaluate, T_cells, P_cells):
 
     A function that fills by grid index (out[:, 12:] = ...) gives the
     sampled cells' shape but puts its values on the wrong cells, and one
-    that uses statistics of its cells (T.mean()) changes with the columns
-    a phase sees. Both are caught by evaluating it again on every other
-    column, in reverse order.
+    that uses statistics of its cells (T.mean(), T.max()) changes with the
+    columns a phase sees. Both are caught by evaluating it again on each
+    column alone.
     """
     out = evaluate(T_cells, P_cells)
-    part = evaluate(T_cells[:, ::-2], P_cells[:, ::-2])
-    if not np.allclose(part, out[:, ::-2], rtol=_POINTWISE_RTOL, atol=0.0):
-        raise ValueError(f'{name}: the {what} function is not pointwise: '
-                         'reordering its cells changes its values')
+    for j in range(T_cells.shape[1]):
+        one = evaluate(T_cells[:, j:j + 1], P_cells[:, j:j + 1])
+        if not np.allclose(one, out[:, j:j + 1], rtol=_POINTWISE_RTOL,
+                           atol=0.0):
+            raise ValueError(f'{name}: the {what} function is not '
+                             f'pointwise: column {j} alone gives other '
+                             'values')
     return out
 
 
