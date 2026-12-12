@@ -248,3 +248,57 @@ def test_providers_share_one_call_signature_and_refuse_use_before_pad():
     for provider in (pca, grid):
         with pytest.raises(RuntimeError, match='already padded'):
             provider.pad(0, nw)
+
+
+def test_providers_floor_an_underflowing_cross_section_sum():
+    """Checks that where the summed cross sections underflow in float32
+    (1e-38 x 1e-4 is below the smallest normal number, and GPUs flush it to
+    0) ln kappa stays finite at ln(tiny) + ln n and its gradient with respect
+    to the abundances is finite (log(0) is -inf, whose gradient is NaN), for
+    PCAOpacity and for GridOpacity on it. A sum above the floor is not
+    touched."""
+    n_wl, n_layer = 4, 3
+    tiny = float(np.finfo(np.float32).tiny)
+    temperature = jnp.full((2,), 1500.0, jnp.float32)
+    pressure = jnp.asarray([1e-2, 1e4], jnp.float32)
+    ln_n = np.log(np.asarray(pressure, np.float64) /
+                  (float(constants.K_B) * 1500.0))
+    ln_abundance = np.array([np.log(1e-4)])
+    for log10_sigma, floored in ((-30.0, False), (-38.0, True)):
+        coef = np.full((1, 1, n_layer, n_wl), log10_sigma)
+        op = dict(coefT=coef,
+                  vec=np.ones((1, 2, 1)),
+                  logT=np.log10([500.0, 3000.0]))
+        pca = PCAOpacity(op,
+                         np.array([1.0, 1e2, 1e4]),
+                         ln_abundance,
+                         dtype=np.float32)
+        grid = GridOpacity(PCAOpacity(op,
+                                      np.array([1.0, 1e2, 1e4]),
+                                      ln_abundance,
+                                      dtype=np.float32),
+                           np.array([800.0, 2000.0]),
+                           np.array([1e-2, 1e4]))
+        for provider in (pca, grid):
+            arrs = provider.pad(0, n_wl)
+
+            def total(a):
+                return jnp.sum(
+                    jnp.exp(
+                        provider(temperature,
+                                 pressure,
+                                 0,
+                                 n_wl,
+                                 abundances=a,
+                                 arrs=arrs)))
+
+            ln_kappa = np.asarray(
+                provider(temperature, pressure, 0, n_wl, arrs=arrs))
+            grad = jax.grad(total)(jnp.asarray(ln_abundance, jnp.float32))
+            assert np.all(np.isfinite(ln_kappa)) and np.all(np.isfinite(grad))
+            if floored:
+                np.testing.assert_allclose(ln_kappa[:, 0],
+                                           np.log(tiny) + ln_n,
+                                           rtol=1e-5)
+            else:
+                assert np.all(ln_kappa[:, 0] > np.log(tiny) + ln_n + 5.0)

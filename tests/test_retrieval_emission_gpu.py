@@ -202,6 +202,49 @@ def test_the_flag_counts_cells_outside_the_range_and_the_budget_gives_nan(
     assert int(_model(atm, opac).temperature_outside_range(outside)) == 0
 
 
+def _edge_state(atm, beyond=False):
+    """A state whose cells touch every row the range's budget has: the
+    temperatures sit in every bracket of the table from the one of t_min
+    (exactly t_min there) to the one of t_max (exactly t_max there), and the
+    pressures on every table pressure node, in every combination. With
+    beyond, one more bracket of temperature is added above the range."""
+    low = np.searchsorted(T_NODES, T_RANGE[0], side='right') - 1
+    high = np.searchsorted(T_NODES, T_RANGE[1], side='right') - 1
+    temperatures = [T_RANGE[0]]
+    temperatures += [T_NODES[i] + 1.0 for i in range(low + 1, high)]
+    temperatures += [T_RANGE[1]]
+    if beyond:
+        temperatures.append(T_NODES[high + 1] + 1.0)
+    cell = np.arange(NLAT * NLON * NLEV)
+    n_t = len(temperatures)
+    shape = (NLAT, NLON, NLEV)
+    return dataclasses.replace(
+        _state(atm),
+        temperature=jnp.asarray(
+            np.asarray(temperatures)[cell % n_t].reshape(shape), jnp.float32),
+        pressure_pa=jnp.asarray(
+            P_NODES_PA[(cell // n_t) % P_NODES_PA.size].reshape(shape),
+            jnp.float32))
+
+
+def test_a_call_that_touches_exactly_the_budget_is_finite(models, atm):
+    """A state with the temperatures exactly at t_min and t_max and cells on
+    every pressure node touches exactly the rows of the budget, and the
+    result is finite; one more temperature node above the range exceeds the
+    budget by a node's rows, and every result is NaN. (The budget's formula
+    is not recomputed here, so a budget that is too small fails this.)"""
+    kernel, plain = models
+    assert kernel.uses_kernels
+    edge = _edge_state(atm)
+    assert int(kernel.temperature_outside_range(edge)) == 0
+    result = jax.jit(kernel.model)(edge)
+    assert np.all(np.isfinite(result.fp_fs_ppm))
+    assert _peak_rtol(result.fp_fs_ppm, plain.model(edge).fp_fs_ppm) < PATH_RTOL
+    over = _edge_state(atm, beyond=True)
+    assert int(kernel.temperature_outside_range(over)) > 0
+    assert np.all(np.isnan(jax.jit(kernel.model)(over).fp_fs_ppm))
+
+
 def test_the_jax_path_is_used_where_the_kernels_are_not(atm, opac, caplog):
     """Expected cases (CPU arrays, float64) are silent. A table too large for
     a block's shared memory logs why."""

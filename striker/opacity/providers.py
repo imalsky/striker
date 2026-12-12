@@ -122,6 +122,10 @@ class PCAOpacity:
                               0 if tonly is None else np.shape(tonly)[0])
         self.nw = self.coef.shape[-1]
         self.dtype = dtype
+        # The sum of the species' cross sections is floored here before its
+        # log: where it underflows (float32 flushes below ~1e-38 to 0) kappa
+        # is negligible, and log(0) = -inf has a NaN gradient.
+        self._sum_floor = np.finfo(dtype).tiny
         self.arrs = None
 
     def pad(self, lo, total):
@@ -230,7 +234,7 @@ class PCAOpacity:
 
             acc, _ = lax.scan(add_t, acc, (arrs['tonly'], abund[n_species:]))
         lnn = _ln_number_density(pressure_pa, temperature).astype(self.dtype)
-        return jnp.log(acc) + lnn[..., None]
+        return jnp.log(jnp.maximum(acc, self._sum_floor)) + lnn[..., None]
 
 
 class GridOpacity:

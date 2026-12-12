@@ -34,7 +34,9 @@ def gray_deck_kappa(pressure_pa, cloud_top_pa, dtype):
 
     The deck is a step on whole cells: every cell at or below its top
     (pressure_pa >= cloud_top_pa) is opaque. Both retrieval models add it to
-    the gas opacity.
+    the gas opacity. Its gradient with respect to cloud_top_pa is exactly 0
+    (a step), so the top cannot be fitted by gradient methods; a smooth deck
+    is not implemented.
 
     Args:
       pressure_pa: Cell pressures [Pa], any shape.

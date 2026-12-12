@@ -20,8 +20,13 @@ from striker.rt.fast_transit import (
     lon_bracket)
 
 __all__ = [
-    'Pairs', 'band_widths', 'pair_superset', 'column_weight', 'path_weights'
+    'Pairs', 'band_widths', 'check_lat_weights', 'pair_superset',
+    'column_weight', 'path_weights'
 ]
+
+# Relative tolerance of the limb-arc weights' sum against pi [rad]: the
+# weights are arcs of a half limb, whatever the quadrature.
+LAT_WEIGHTS_SUM_RTOL = 1e-6
 
 
 class Pairs(NamedTuple):
@@ -58,6 +63,33 @@ def band_widths(lat, lat_weights=None):
     if lat_weights is not None:
         return np.asarray(lat_weights, float)
     return latitude_band_widths(lat)
+
+
+def check_lat_weights(lat_weights, lat):
+    """Raises ValueError unless the limb-arc weights fit the latitudes.
+
+    Args:
+      lat_weights: Limb-arc weights [rad], one per latitude (e.g.
+        Gauss-Legendre, scaled to sum to pi).
+      lat: (nlat,) latitudes [deg].
+
+    Raises:
+      ValueError: If lat_weights does not have lat's shape, is not finite and
+        positive, or does not sum to pi within LAT_WEIGHTS_SUM_RTOL. Raw
+        Gauss-Legendre weights (on [-1, 1]) sum to 2: multiply them by pi / 2.
+    """
+    weights = np.asarray(lat_weights, float)
+    if weights.shape != np.shape(lat):
+        raise ValueError(f'lat_weights {weights.shape} must match lat '
+                         f'{np.shape(lat)}')
+    if not np.all(np.isfinite(weights) & (weights > 0)):
+        raise ValueError('lat_weights must be finite and positive [rad], '
+                         f'not {weights}')
+    if not np.isclose(weights.sum(), np.pi, rtol=LAT_WEIGHTS_SUM_RTOL, atol=0):
+        raise ValueError(
+            f'lat_weights sum to {weights.sum():.6g}, not pi [rad]: they are '
+            'the limb arc of each latitude. Raw Gauss-Legendre weights sum '
+            'to 2: multiply them by pi / 2')
 
 
 def pair_superset(lat, lon, dlon, n_levels, zmax_ratio, phases_deg):

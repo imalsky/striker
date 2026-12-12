@@ -1,6 +1,7 @@
 """Transmission3D: the dense path-weight model against the fixed-geometry
 model, the Doppler modes, batching and the argument checks."""
 import dataclasses
+import re
 
 import numpy as np
 import jax
@@ -273,7 +274,8 @@ def test_construction_and_call_checks_name_the_value_and_the_fix():
     with pytest.raises(ValueError, match='uniform periodic'):
         _build(lon=LON + 0.1 * np.arange(LON.size))
     with pytest.raises(ValueError, match='ln-uniform'):
-        _build(wavelength_um=np.linspace(0.5, 0.6, 96))
+        _build(wavelength_um=np.linspace(0.5, 0.6, 96),
+               doppler=_doppler('exact'))
     with pytest.raises(ValueError, match='precision'):
         _build(precision='fast')
     with pytest.raises(ValueError, match='state.temperature'):
@@ -316,3 +318,92 @@ def test_doppler_settings_refuse_bad_values(kw, match):
     with pytest.raises(ValueError, match=match):
         DopplerSettings(**kw)
     DopplerSettings('exact', rotation=False)  # no period needed
+
+
+def test_descending_latitudes_and_bad_lat_weights_are_refused():
+    """Checks latitudes that are not ascending are refused (descending ones
+    gave negative band areas and a depth 19 % off, silently), and that
+    lat_weights must be positive, finite, and sum to pi, with the fix for raw
+    Gauss-Legendre weights (sum 2) in the message."""
+    with pytest.raises(ValueError, match='strictly ascending'):
+        _build(lat=LAT[::-1])
+    nodes, weights = np.polynomial.legendre.leggauss(LAT.size)
+    lat = np.degrees(np.arcsin(nodes))
+    with pytest.raises(ValueError, match=r'multiply them by pi / 2'):
+        _build(lat=lat, lat_weights=weights)
+    with pytest.raises(ValueError, match='finite and positive'):
+        _build(lat=lat, lat_weights=-0.5 * np.pi * weights)
+    with pytest.raises(ValueError, match='finite and positive'):
+        _build(lat=lat, lat_weights=np.where(weights > 0.5, np.nan, weights))
+    with pytest.raises(ValueError, match='must match lat'):
+        _build(lat=lat, lat_weights=0.5 * np.pi * weights[:-1])
+    _build(lat=lat, lat_weights=0.5 * np.pi * weights)
+
+
+def test_wavelength_grid_must_be_ln_uniform_only_with_doppler():
+    """Checks the Doppler modes accept a grid the forward code accepts
+    (rounded to 8 decimals: 0.0018 pixel off ln-uniform, which the old
+    relative test of 1e-5 on the steps refused), refuse one that is not (with
+    the deviation and the fix in the message), and that no Doppler accepts
+    any grid."""
+    nw = _table()[0].shape[-1]
+    rounded = np.round(0.5 * np.exp(np.arange(nw) * 1e-5), 8)
+    assert 0 < fast_transit.ln_uniform_deviation(rounded) < 0.01
+    _build(wavelength_um=rounded, doppler=_doppler('exact'))
+    crooked = np.linspace(0.5, 0.6, nw)
+    with pytest.raises(ValueError, match=r'deviates by .* pixels.*Resample'):
+        _build(wavelength_um=crooked, doppler=_doppler('exact'))
+    _build(wavelength_um=crooked)
+
+
+@pytest.mark.parametrize('chunk', [1.5, 0, -2, np.nan, np.inf])
+def test_chunk_must_be_a_positive_integer(chunk):
+    """Checks a non-integer chunk is refused (1.5 was silently made 1), as
+    are zero, negative and non-finite ones; an integral float is accepted."""
+    with pytest.raises(ValueError, match='positive integer'):
+        _build(chunk=chunk)
+    _build(chunk=8.0)
+
+
+def test_float64_state_on_a_float32_model_runs_the_lookup_in_float32():
+    """Checks a float64 state gives, bit for bit, the result of the same
+    state with its temperature and pressure rounded to float32 (the lookup
+    is in the model's precision, as Emission3D's), and the same number of
+    float64 operations: the lookup used to run in float64, at 1/64 of the
+    speed on GPUs with slow float64."""
+    model, _ = _pca_model(np.float32, 'off')
+    state = _state(12)
+    rounded = dataclasses.replace(
+        state,
+        temperature=state.temperature.astype(np.float32),
+        pressure_pa=state.pressure_pa.astype(np.float32))
+    np.testing.assert_array_equal(model.model(state).sector_area,
+                                  model.model(rounded).sector_area)
+    # (the conversions of the inputs themselves are not counted)
+    heavy = re.compile(r':f64\[[^\]]*\] = (exp|log|dot_general|pow)')
+    assert len(heavy.findall(str(jax.make_jaxpr(model.model)(state)))) == len(
+        heavy.findall(str(jax.make_jaxpr(model.model)(rounded))))
+
+
+@pytest.mark.parametrize('mode', ['exact', 'first', 'second'])
+def test_vmax_just_above_the_largest_speed_changes_nothing(mode):
+    """Checks a model whose vmax is 1e-9 above the largest line-of-sight
+    speed gives, bit for bit, the sector areas of the default vmax, and
+    counts no speed over it: the padding that vmax sets (with the margin of
+    the expansion's central differences) holds up to the last speed."""
+    table = _table(nw=160, seed=1)
+    state = _state(12)
+    phases = np.linspace(-15.0, 15.0, 5)
+    kw = dict(dlnl=1e-5, zmax_ratio=0.1, ref_phases_deg=(-7.5, 7.5))
+    big = _model(table, 12, phases, mode, 32, **kw)
+    speeds = np.concatenate([
+        np.asarray(big.velocities(state)).ravel(),
+        np.asarray(big.velocities(state, big.ref_phases_deg)).ravel()
+    ])
+    vmax = np.abs(speeds).max() * (1 + 1e-9)
+    tight = _model(table, 12, phases, mode, 32, vmax=vmax, **kw)
+    assert tight.pad < big.pad
+    result = tight.model(state)
+    assert int(result.diagnostics.doppler_over_vmax) == 0
+    np.testing.assert_array_equal(result.sector_area,
+                                  big.model(state).sector_area)

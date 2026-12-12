@@ -11,7 +11,7 @@ through ingress and egress.
 
 The vertical scheme is fast_transit's shell='linear'. RM clouds (RMClouds)
 add their extinction to the gas's. Units: SI (K, Pa, m, m/s); wavelengths in
-um (ln-uniform), phases in deg, rotation period in days. See
+um, phases in deg, rotation period in days. See
 docs/retrievals.rst.
 """
 import functools
@@ -27,6 +27,7 @@ from striker.retrieval import geometry
 from striker.retrieval.results import Diagnostics, TransmissionResult
 from striker.retrieval.settings import DopplerSettings, check_opacity
 from striker.rt import fast_transit
+from striker.rt import geometry as rt_geometry
 from striker.rt.fast_transit import los_velocity
 from striker.utils import constants
 
@@ -82,29 +83,37 @@ class _Call(NamedTuple):
 
 
 def _check_grid(lat, lon, lat_weights):
-    """Raises ValueError unless lat is 1-D, lon a uniform periodic grid and
-    lat_weights (if given) matches lat."""
+    """Raises ValueError unless lat is 1-D and ascending, lon a uniform
+    periodic ascending grid, and lat_weights (if given) valid."""
+    if lat.ndim != 1 or lon.ndim != 1:
+        raise ValueError('lat and lon must be 1-D, not shapes '
+                         f'{lat.shape} and {lon.shape}')
+    rt_geometry.check_lat_lon(lat, lon)
     dlon = np.diff(lon)
-    if (lat.ndim != 1 or lon.ndim != 1 or lon.size < 2 or
-            not (np.allclose(dlon, dlon[0]) and
-                 np.isclose(dlon[0] * lon.size, 360.0))):
-        raise ValueError('lat must be 1-D and lon a uniform periodic '
-                         'grid [deg] (striker.rt.fast_transit.fine_lon)')
-    if lat_weights is not None and lat_weights.shape != lat.shape:
-        raise ValueError(f'lat_weights {lat_weights.shape} must match lat '
-                         f'{lat.shape}')
+    if lon.size < 2 or not (np.allclose(dlon, dlon[0]) and
+                            np.isclose(dlon[0] * lon.size, 360.0)):
+        raise ValueError('lon must be a uniform periodic grid [deg] '
+                         '(striker.rt.fast_transit.fine_lon)')
+    if lat_weights is not None:
+        geometry.check_lat_weights(lat_weights, lat)
 
 
-def _check_wavelengths(wavelength_um):
-    """Raises ValueError unless the wavelengths are 1-D, positive and
-    ln-uniform."""
+def _check_wavelengths(wavelength_um, doppler):
+    """Raises ValueError unless the wavelengths are 1-D and positive, and,
+    with Doppler shifts, ln-uniform as the forward code accepts."""
     if wavelength_um.ndim != 1 or wavelength_um.size < 2 or not np.all(
             wavelength_um > 0.0):
         raise ValueError('wavelength_um must be 1-D, positive, with at '
                          f'least 2 values, not shape {wavelength_um.shape}')
-    dln = np.diff(np.log(wavelength_um))
-    if not np.allclose(dln, dln.mean(), rtol=1e-5):
-        raise ValueError('the wavelength grid must be ln-uniform')
+    if doppler.mode == 'off':
+        return
+    deviation = fast_transit.ln_uniform_deviation(wavelength_um)
+    if deviation > fast_transit.LN_UNIFORM_TOLERANCE:
+        raise ValueError(
+            'Doppler shifts need an ln-uniform wavelength grid: this one '
+            f'deviates by {deviation:.2g} pixels, more than '
+            f'{fast_transit.LN_UNIFORM_TOLERANCE}. Resample it (see '
+            "opacity.OpacityTable.to_ln_uniform) or use mode 'off'")
 
 
 class Transmission3D:
@@ -155,13 +164,13 @@ class Transmission3D:
           n_levels: Number of altitude levels of each call.
           r_star: Stellar radius [m].
           phases_deg: Phase nodes [deg] (0 = mid-transit).
-          wavelength_um: (nw,) ln-uniform wavelengths [um], the provider's
-            grid.
+          wavelength_um: (nw,) wavelengths [um], the provider's grid;
+            ln-uniform if there are Doppler shifts.
           opacity: A provider (PCAOpacity, GridOpacity or
             fast_transit.TableOpacity) in the model's dtype, with the same
             number of wavelengths.
           zmax_ratio: Largest z_top / r_planet a call may use.
-          chunk: Wavelengths per batch.
+          chunk: Wavelengths per batch (an integer).
           doppler: A DopplerSettings (default: no Doppler shifts).
           dtype: Precision of the path weights and opacities.
           precision: Matrix-product precision ('highest', 'high' or
@@ -177,9 +186,11 @@ class Transmission3D:
         Raises:
           TypeError: If doppler is not a DopplerSettings, or the provider
             lacks dtype, nw or pad.
-          ValueError: If an argument is out of range: lon not uniform and
-            periodic, wavelength_um not ln-uniform or not as long as the
-            provider's grid, an unknown precision, a provider whose dtype
+          ValueError: If an argument is out of range: lat not ascending,
+            lon not uniform, ascending and periodic, lat_weights not
+            positive and summing to pi, wavelength_um not as long as the
+            provider's grid or, with Doppler shifts, not ln-uniform, a
+            non-integer chunk, an unknown precision, a provider whose dtype
             is not dtype, or clouds on another number of wavelengths.
         """
         if not isinstance(doppler, DopplerSettings):
@@ -191,17 +202,19 @@ class Transmission3D:
             lat_weights, float))
         _check_grid(self.lat, self.lon, lat_weights)
         wavelength_um = np.asarray(wavelength_um, float)
-        _check_wavelengths(wavelength_um)
+        _check_wavelengths(wavelength_um, doppler)
         if precision not in PRECISIONS:
             raise ValueError(f'precision must be one of {PRECISIONS}, not '
                              f'{precision!r}')
         if int(n_levels) != n_levels or n_levels < 2:
             raise ValueError('n_levels must be an integer >= 2, not '
                              f'{n_levels!r}')
-        for name, value in (('r_star [m]', r_star), ('zmax_ratio', zmax_ratio),
-                            ('chunk', chunk)):
+        for name, value in (('r_star [m]', r_star), ('zmax_ratio', zmax_ratio)):
             if not value > 0:
                 raise ValueError(f'{name} must be positive, not {value!r}')
+        if not (np.isfinite(chunk) and chunk >= 1 and int(chunk) == chunk):
+            raise ValueError(f'chunk must be a positive integer, not '
+                             f'{chunk!r}')
         check_opacity(opacity, dtype, wavelength_um)
         if clouds is not None and clouds.nw != wavelength_um.size:
             raise ValueError(f'wavelength_um has {wavelength_um.size} values; '
@@ -368,8 +381,13 @@ class Transmission3D:
             state.altitude, state.r_planet, self.r_star, self.lat,
             self.band_width)
         column, level = self.pairs.column, self.pairs.level
-        temperature = state.temperature[:, column, level]
-        pressure_pa = state.pressure_pa[:, column, level]
+        # The lookup runs in the model's precision whatever the state's (a
+        # float64 state on a float32 model would run it in float64). The
+        # geometry (altitude, radius) and the winds keep the state's.
+        temperature = jnp.asarray(state.temperature,
+                                  self.dtype)[:, column, level]
+        pressure_pa = jnp.asarray(state.pressure_pa,
+                                  self.dtype)[:, column, level]
         deck_depth = (None if cloud_top_pa is None else self._deck_depth(
             path, pressure_pa, cloud_top_pa))
         if self.clouds is not None:
