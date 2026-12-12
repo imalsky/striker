@@ -188,8 +188,8 @@ class RMClouds:
 
         Raises:
           ValueError: If the pressures are not 1-D, positive and
-            descending, a mole fraction is negative or all are 0, or the
-            weighting is unknown.
+            descending, a mole fraction is negative or not finite or all are
+            0, or the weighting is unknown.
           FileNotFoundError: If a species' Mie table is missing.
         """
         pressure = np.asarray(pressure_native_pa, float)
@@ -198,12 +198,15 @@ class RMClouds:
             raise ValueError('pressure_native_pa must be 1-D, positive and '
                              f'descending [Pa] (deepest first), not {pressure}')
         molef = [float(m) for m in molef]
-        if len(molef) > len(rm_clouds.CLOUD_SPECIES) or min(molef) < 0:
+        if len(molef) > len(rm_clouds.CLOUD_SPECIES) or not all(
+                np.isfinite(m) and m >= 0 for m in molef):
             raise ValueError(
                 f'molef must have at most {len(rm_clouds.CLOUD_SPECIES)} '
-                f'non-negative values, not {molef}')
+                f'finite, non-negative values, not {molef}')
         if not any(m > 0 for m in molef):
-            raise ValueError('molef is 0 for every species: no clouds')
+            raise ValueError(f'molef is {molef}: 0 for every species, so '
+                             'there are no clouds; build the model with '
+                             'clouds=None instead')
         if asymmetry_weighting not in _ASYMMETRY_WEIGHTINGS:
             raise ValueError(f'asymmetry_weighting must be one of '
                              f'{_ASYMMETRY_WEIGHTINGS}, not '
@@ -313,8 +316,15 @@ class RMClouds:
           over species of g weighted by scattering (default) or by
           extinction (asymmetry_weighting). These are the arguments of
           rt.emission.scattering_solve.
+
+        Raises:
+          RuntimeError: If arrs is None and pad() has not been called.
         """
         arrs = self.arrs if arrs is None else arrs
+        if arrs is None:
+            raise RuntimeError('RMClouds was called before pad(lo, total): '
+                               'pad it (the retrieval models do), or pass '
+                               'arrs=')
         # The state's extinction is float64 when its inputs are: cast it, so
         # the whole lookup is in dtype.
         fields = jnp.asarray(cloud_state.extinction, self.dtype)

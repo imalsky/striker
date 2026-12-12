@@ -21,7 +21,7 @@ from striker.rt.fast_transit import (
 
 __all__ = [
     'Pairs', 'band_widths', 'check_lat_weights', 'pair_superset',
-    'column_weight', 'path_weights'
+    'column_weight', 'path_weights', 'phase_distance_deg'
 ]
 
 # Relative tolerance of the limb-arc weights' sum against pi [rad]: the
@@ -47,6 +47,21 @@ class Pairs(NamedTuple):
     column: np.ndarray
     level: np.ndarray
     valid: np.ndarray
+
+
+def phase_distance_deg(phase_a_deg, phase_b_deg):
+    """Returns the angular distance between phases, periodic in 360 deg.
+
+    For phases at most 180 deg apart it is |a - b| to the last bit.
+
+    Args:
+      phase_a_deg, phase_b_deg: Phases [deg], broadcastable.
+
+    Returns:
+      Distance [deg] in [0, 180], the shape of the broadcast.
+    """
+    gap = np.abs(np.asarray(phase_a_deg) - np.asarray(phase_b_deg)) % 360.0
+    return np.minimum(gap, 360.0 - gap)
 
 
 def band_widths(lat, lat_weights=None):

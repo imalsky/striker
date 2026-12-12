@@ -329,6 +329,17 @@ def test_chunks_and_limb_batches_do_not_change_the_result(atm, monkeypatch):
     assert np.abs(off.limb_ppm - ref.limb_ppm).max() > 1e-3 * peak
 
 
+def test_doppler_with_fewer_than_two_wavelengths_has_its_own_error(atm):
+    """Checks one wavelength with Doppler shifts is refused for its count
+    (a shift is a fraction of the pixel step), not with the message about a
+    grid that is not ln-uniform."""
+    one = _table(nw=1)
+    with pytest.raises(ValueError, match='at least 2 wavelengths') as err:
+        _model(atm, one, doppler=_doppler())
+    assert 'ln-uniform' not in str(err.value)
+    _model(atm, one)
+
+
 def test_construction_refuses_what_it_cannot_shift(atm, opac):
     for mode in ('first', 'second'):
         with pytest.raises(ValueError, match='not implemented in Emission3D'):

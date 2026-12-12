@@ -57,19 +57,23 @@ the rotation period in days.
     model = Transmission3D(grid, r_star, opacity, doppler=doppler)
 
     def sample(temperature, wind_ew, wind_ns, ln_abundances):
-        # temperature, wind_*: (nlat, nlon, nP) on the native pressure levels
+        # temperature: (nlat, nlon, nP) on the native pressure levels,
+        # deepest first. wind_*: (nlat, nlon, 30) on the model's levels (put
+        # real winds on them the way you put the temperature).
         z = native_altitudes(temperature[:, model.cols], pressure_pa,
                              r_planet, mass, mu_amu)
         altitude = level_altitudes(z, r_planet, 0.6, 30)
         t, p = on_altitude_levels(temperature, pressure_pa, altitude,
                                   r_planet, mass, mu_amu)
-        # winds are given on the levels here; interpolate them for real use
         state = AtmosphereState(t, p, wind_ew, wind_ns, altitude, r_planet)
         return model.model(state, arrs=opacity.arrs,
                            abundances=ln_abundances, cloud_top_pa=1e4)
 
     result = jax.jit(jax.vmap(sample))(...)
     depth = depth_ppm(result)  # (sample, nphase, nw) [ppm]
+
+``model.cols`` are the longitude columns some ray reaches. The highest column
+top only has to be found on them.
 
 Both models are built the same way. A
 :class:`~striker.retrieval.grid.Grid` holds what they fix when they are built:
@@ -84,12 +88,46 @@ built if it was turned off afterwards, with a ``RuntimeError`` that names the
 fix (``jax.config.update('jax_enable_x64', True)``). Without the check a
 float64 provider would run in float32, silently. ``chunk`` is the number of
 wavelengths per batch. ``Transmission3D`` needs a positive integer (default
-2048) and raises ``ValueError`` for anything else, ``None`` included.
-``Emission3D`` also accepts ``None``, which picks the most that fits its memory
-budget (see below).
+2048) and raises ``ValueError`` for anything else, ``None`` and a ``bool``
+included. ``Emission3D`` also accepts ``None``, which picks the most that fits
+its memory budget (see below). ``Transmission3D`` also takes ``precision``
+(``'highest'``, the default, ``'high'`` or ``'default'``), the precision of
+its matrix products. On a GPU, float32 products at ``'high'`` and
+``'default'`` use reduced-precision units.
+
+Both models are called as ``model.model(state, arrs=None, abundances=None,
+cloud_top_pa=None, cloud_state=None, cloud_arrs=None)``. ``arrs`` is the
+provider's padded arrays and ``abundances`` its ln mixing ratios (not for a
+``TableOpacity``, which has none). Inside ``jit`` pass them as arguments, so
+they are not compiled in as constants. ``cloud_top_pa`` [Pa] adds a gray cloud
+deck. ``cloud_state`` and ``cloud_arrs`` belong to the RM clouds (see below).
+
+The state
+---------
+
+An :class:`~striker.retrieval.state.AtmosphereState` holds ``temperature``,
+``pressure_pa``, ``vel_ew`` and ``vel_ns`` (each ``(nlat, nlon, n_levels)``),
+``altitude`` ``(n_levels,)`` and the scalar ``r_planet``, the radius of
+altitude 0. It is a JAX pytree: a batch of samples is a state whose fields
+have a leading axis. ``from_atmosphere(atm, r_planet)`` builds one from a
+``gcm.Atmosphere`` (float64), and ``state.astype(dtype)`` casts the
+temperature, pressure and winds, and leaves ``altitude`` and ``r_planet``.
+
+Each call checks the state's shapes. The winds count only with Doppler
+shifts. It also checks the altitude's values when the altitude is a concrete
+array: finite and strictly descending, top level first. It cannot read a
+traced altitude (under ``jit`` or ``vmap`` over samples), so it skips it.
+Levels from ``level_altitudes`` always pass. ``Emission3D`` also needs the
+last level at 0 (to 1 m), because it scales the disc by ``r_planet ** 2``
+while its geometry uses ``r_planet + altitude``. ``Transmission3D`` takes the
+last level as the bottom of the opaque core, wherever it is: its result
+depends on ``r_planet + altitude`` only.
 
 ``native_altitudes`` finds the altitudes of the native levels, and so the
-highest column top. ``level_altitudes`` chooses the levels from it, and
+highest column top. The native pressures go deepest first: ``native_altitudes``
+and ``on_altitude_levels`` refuse (when concrete) pressures that are not
+finite, positive and strictly descending, which is what the top-first order
+would give. ``level_altitudes`` chooses the levels from it, and
 ``on_altitude_levels`` puts the columns on them. Both use the same
 hydrostatic routine as the forward code
 (:func:`striker.atmosphere.gcm.hydrostatic_columns` and
@@ -129,6 +167,7 @@ finite, positive and below ``doppler.MAX_SPEED_FRACTION`` of c.
   reference phase. They then expand the phase-dependent part of the shift to
   first or second order, which avoids a gather per phase.
 
+Phases are periodic: a node at 350 deg is 2.5 deg from a reference at -7.5.
 Choose reference phases that are nodes themselves, about 15 deg apart. In the
 tran3d.py study, with references at +-7.5 deg, second order was within 0.31%
 of the line signal at every node. The test suite checks second order against
@@ -153,7 +192,8 @@ with Doppler shifts, so they check the winds' shapes only then.
   radius are shifted the same way.
 - The Planck function and the clouds stay at the observed wavelength. The
   clouds' extinction is not shifted.
-- The wavelength grid must be ln-uniform. The opacity table is padded by
+- The wavelength grid must be ln-uniform, with at least 2 wavelengths (a
+  shift is a fraction of the pixel step). The opacity table is padded by
   :func:`striker.rt.fast_transit.doppler_pad` pixels on each side, with the
   table's edge values, so the outermost wavelengths of each end are not
   reliable. The forward emission drops them.
@@ -181,7 +221,11 @@ Pa. Each has ``dtype``, ``nw`` and ``pad(lo, total)``, and the model refuses
 a provider without them, or one whose ``nw`` is not the length of
 ``wavelength_um``.
 
-- ``PCAOpacity`` evaluates the full expansion at every cell. The sum of the
+- ``PCAOpacity`` evaluates the full expansion at every cell. It checks its
+  tables when built: ``logT`` finite and strictly ascending with one value
+  per row of ``vec``, ``vec`` and ``coefT`` with the same species and
+  components, ``tonly`` on the same ``logT`` and wavelengths, and the layer
+  pressures positive and ascending. The sum of the
   species' cross sections is floored at the smallest normal number of the
   dtype before its log (1.2e-38 in float32, where such sums flush to 0 and
   ln kappa would be -inf, with NaN gradients). Kappa is negligible there.
@@ -194,9 +238,11 @@ a provider without them, or one whose ``nw`` is not the length of
   On the PCA's own temperature nodes, the only approximation is interpolating
   the species' sum in log.
 
-:class:`striker.rt.fast_transit.TableOpacity` also works with
-``Transmission3D``. It has no abundances, so the model does not pass them,
-and it refuses ``abundances=``. The provider's ``dtype`` is the model's
+:class:`striker.rt.fast_transit.TableOpacity` works with both models. It has
+no abundances, so the model does not pass them, and it refuses
+``abundances=``. It checks its axes when built: a 3-D table, and ``T`` and
+``logP`` finite and strictly ascending, one value per row of the table's first
+and second axes. The provider's ``dtype`` is the model's
 precision. It must be float32 or float64; the model refuses any other.
 
 ``pad(lo, total)`` pads the tables along wavelength and moves them to the
@@ -212,10 +258,15 @@ also inside ``jit``, where shapes are static.
 Results and diagnostics
 -----------------------
 
-``model`` returns a :class:`~striker.retrieval.results.TransmissionResult`, a
-named tuple of arrays. It passes through ``jit``, ``vmap`` and ``lax.map``.
-Its ``diagnostics`` count the clamps that cannot raise an error inside jitted
-code.
+``Transmission3D.model`` returns a
+:class:`~striker.retrieval.results.TransmissionResult`, a named tuple of
+arrays: ``sector_area`` ``(nphase, 2, nlat, nw)``, ``level_area`` ``(2, nlat,
+nlev)``, ``core_area`` (the opaque core, ``(r_bottom / r_star)^2``) and
+``diagnostics``. ``Emission3D.model`` returns an
+:class:`~striker.retrieval.results.EmissionResult`: ``fp_fs_ppm``,
+``disc_ppm``, ``limb_ppm``, ``reflected_ppm`` and ``diagnostics``. Both pass
+through ``jit``, ``vmap`` and ``lax.map``. Their ``diagnostics`` count the
+clamps that cannot raise an error inside jitted code.
 
 - ``doppler_over_vmax``: line-of-sight speeds above ``vmax``. Their shifts
   read past the padded wavelength edge. Raise ``DopplerSettings.vmax``.
@@ -252,11 +303,13 @@ wavelength grid must be ln-uniform, to the forward code's tolerance
 (:data:`striker.rt.fast_transit.LN_UNIFORM_TOLERANCE`, 0.01 pixel). Without
 them any ascending grid works.
 
-``Transmission3D`` casts the state's temperature and pressure to its ``dtype``
-(the provider's) for the opacity lookup, so a float64 state on a float32
-model does not run the lookup in float64 (slow on GPUs). The altitudes and
-the planet radius keep their precision: a chord is a difference of nearly
-equal radii.
+Both models cast the state's temperature and pressure to their ``dtype`` (the
+provider's) for the opacity lookup, so a float64 state on a float32 model does
+not run the lookup in float64 (slow on GPUs). The pressure is floored at
+``fast_transit.P_FLOOR`` first: a column cooled far below the table reaches
+1e-43 Pa, which is 0 in float32, and log(0) has no gradient. Both models
+compute the geometry (``altitude`` and ``r_planet``) in float64 whatever the
+state's precision: a chord is a difference of nearly equal radii.
 
 The PCA tables' layers are often in bar. Multiply them by
 ``striker.constants.PA_PER_BAR`` when you build the provider. The provider
@@ -277,9 +330,10 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
   that names both. The disc of ``Emission3D`` still solves in float64 with
   clouds, whatever ``dtype``.
 - Build it once with the Mie table directory, the native pressures [Pa],
-  ``molef``, the metallicity settings and the model's wavelengths.
-  ``pad(lo, total)`` moves the tables to the device, as for the opacity
-  providers.
+  ``molef`` (finite and non-negative, not all 0), the metallicity settings and
+  the model's wavelengths. ``pad(lo, total)`` moves the tables to the device,
+  as for the opacity providers. The model pads it. A call of your own before
+  ``pad`` raises ``RuntimeError``.
 - Per sample, ``state(temperature_native, altitude_native, altitude,
   pressure_pa, gravity)`` gives a ``CloudState``. The native
   temperature sets where each species condenses. The remap onto the

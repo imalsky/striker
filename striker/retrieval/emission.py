@@ -27,10 +27,12 @@ import numpy as np
 from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import (emission_disc, emission_doppler,
                                emission_kernels, emission_limb)
+from striker.retrieval import state as state_lib
 from striker.retrieval.grid import check_grid
 from striker.retrieval.results import PPM, Diagnostics, EmissionResult
 from striker.retrieval.settings import (DopplerSettings, Starlight,
-                                        check_doppler, check_opacity,
+                                        check_count, check_doppler,
+                                        check_opacity, check_positive,
                                         check_x64)
 from striker.rt import _cuda, _ffi, column_cuda, fast_transit, limb_cuda
 from striker.rt import emission as forward
@@ -44,6 +46,10 @@ _logger = log.get_logger(__name__)
 # fraction of it one wavelength chunk may use (as Transit3D.limb_emission).
 WORKING_MEMORY_GB = 2.0
 CHUNK_MEMORY_FRACTION = 0.25
+_BYTES_PER_GB = 1e9
+# The limb kernel's memory estimates and budget (fast_transit.limb_bytes_per_
+# wavelength, limb_batches) count 4-byte values.
+_LIMB_VALUE_BYTES = 4
 # Arrays of nlat x nlon x nlev values alive per wavelength of a chunk in the
 # disc part (the opacity lookup and the visible columns' solve), in the
 # model's precision: the slope of the compiled program's temporary memory
@@ -195,13 +201,10 @@ class Emission3D:
                 "Emission3D yet: use 'exact' (each phase shifted at its own "
                 "velocities) or 'off'")
         check_doppler(doppler, grid.wavelength_um)
-        for name, value in (('r_star [m]', r_star), ('t_star [K]', t_star)):
-            if not (np.isfinite(value) and value > 0):
-                raise ValueError(f'{name} must be finite and positive, not '
-                                 f'{value!r}')
-        if chunk is not None and not (int(chunk) == chunk and chunk > 0):
-            raise ValueError(f'chunk must be None or a positive integer, '
-                             f'not {chunk!r}')
+        check_positive('r_star [m]', r_star)
+        check_positive('t_star [K]', t_star)
+        if chunk is not None:
+            check_count('chunk', chunk)
         check_opacity(opacity, grid.wavelength_um)
         retrieval_clouds.check_clouds(clouds, opacity.dtype,
                                       grid.wavelength_um.size)
@@ -317,7 +320,8 @@ class Emission3D:
         cells = self.nlat * self.nlon * self.nlev
         limb = fast_transit.limb_bytes_per_wavelength(
             *self._rows_shape, self.clouds is not None, self.pad > 0)
-        return self.dtype.itemsize * (_DISC_CELL_ARRAYS * cells + limb // 4)
+        return self.dtype.itemsize * (_DISC_CELL_ARRAYS * cells +
+                                  limb // _LIMB_VALUE_BYTES)
 
     def _pick_chunk(self, chunk):
         """Returns chunk, or the most wavelengths that fit the budget.
@@ -328,8 +332,8 @@ class Emission3D:
         cell, which count as wavelengths of the budget.
         """
         if chunk is None:
-            chunk = (WORKING_MEMORY_GB * 1e9 * CHUNK_MEMORY_FRACTION //
-                     self._memory_per_wavelength() - 2 * self.pad)
+            budget = WORKING_MEMORY_GB * _BYTES_PER_GB * CHUNK_MEMORY_FRACTION
+            chunk = (budget // self._memory_per_wavelength() - 2 * self.pad)
         chunk = int(min(max(chunk, 1), self.nw))
         return -(-self.nw // -(-self.nw // chunk))
 
@@ -417,19 +421,14 @@ class Emission3D:
 
     def _check_state(self, state, cloud_state, cloud_arrs):
         """Raises ValueError if the state's or the clouds' shapes do not fit
-        the model, or the clouds are given when the model has none (or the
-        reverse). The winds count only with Doppler shifts."""
+        the model, a concrete altitude is not strictly descending to 0, or
+        the clouds are given when the model has none (or the reverse). The
+        winds count only with Doppler shifts."""
         shape = (self.nlat, self.nlon, self.nlev)
-        for name in ('temperature', 'pressure_pa') + (
-                () if self._shifts is None else ('vel_ew', 'vel_ns')):
-            got = jnp.shape(getattr(state, name))
-            if got != shape:
-                raise ValueError(f'state.{name} has shape {got}; this model '
-                                 f'needs (nlat, nlon, n_levels) = {shape}')
-        if jnp.shape(state.altitude) != (self.nlev,):
-            raise ValueError(
-                f'state.altitude has shape {jnp.shape(state.altitude)}; '
-                f'this model needs ({self.nlev},)')
+        state_lib.check_state(state,
+                              shape,
+                              self._shifts is not None,
+                              bottom_at_zero=True)
         retrieval_clouds.check_cloud_state(self.clouds, cloud_state,
                                            cloud_arrs, shape)
 
@@ -468,8 +467,10 @@ class Emission3D:
           cells at every phase; 0 without Doppler).
 
         Raises:
-          ValueError: If the state's shapes do not fit the model, or
-            cloud_state is missing or given without clouds.
+          ValueError: If the state's shapes do not fit the model, its
+            altitude (when not traced) is not finite, strictly descending
+            and ending at 0, or cloud_state is missing or given without
+            clouds.
         """
         self._check_state(state, cloud_state, cloud_arrs)
         arrs = self.arrs if arrs is None else arrs
@@ -518,8 +519,7 @@ class Emission3D:
         chord is a difference of nearly equal radii.
         """
         temperature_solve = jnp.asarray(temperature, self.solve_dtype)
-        pressure = jnp.maximum(jnp.asarray(pressure_pa, self.dtype),
-                               fast_transit.P_FLOOR)
+        pressure = state_lib.lookup_pressure(pressure_pa, self.dtype)
         return (jnp.asarray(temperature, self.dtype), temperature_solve,
                 pressure, jnp.asarray(altitude, jnp.float64),
                 jnp.asarray(r_planet, jnp.float64))
@@ -619,9 +619,9 @@ class Emission3D:
                                              altitude, r_planet, disc_shift)
         linear = self._linear_kappa(cloud_sums, cloud_state, deck)
         # The limb kernel's budget is in 4-byte values.
-        limb = self._limb.sums(ln_kappa, linear, temperature, layouts,
-                               limb_shift,
-                               WORKING_MEMORY_GB * 4 / self.dtype.itemsize)
+        limb = self._limb.sums(
+            ln_kappa, linear, temperature, layouts, limb_shift,
+            WORKING_MEMORY_GB * _LIMB_VALUE_BYTES / self.dtype.itemsize)
         radius = None
         if reflected is not None:
             radius = self._limb.emitting_radius(ln_kappa, linear, layouts,

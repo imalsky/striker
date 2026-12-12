@@ -6,6 +6,8 @@ geometry computed in every call, so the forward spectra.emission
 (an isothermal atmosphere, a gray atmosphere with B linear in tau) check the
 physics those functions implement.
 """
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import jax.test_util
@@ -345,6 +347,37 @@ def test_construction_refuses_bad_input(hot_atm, opac):
                                     bad.r_planet)
     with pytest.raises(ValueError, match='state.temperature'):
         model.model(bad)
+
+
+@pytest.mark.parametrize('bad', ['ascending', 'duplicate', 'nan',
+                                  'bottom'])
+def test_a_concrete_altitude_must_descend_finite_to_zero(f64, bad):
+    """Checks a state whose altitudes ascend, repeat a level or hold a NaN
+    is refused, and so is one whose last level is above 0: the disc's area
+    scales with r_planet ** 2 while its geometry uses r_planet + altitude, so
+    a bottom 1e5 m up made the flux 2e-3 off, silently. jit and vmap (a
+    traced altitude) are not checked and still run."""
+    model, state, clear = f64
+    z = np.asarray(state.altitude).copy()
+    z = dict(ascending=z[::-1],
+             duplicate=np.where(np.arange(z.size) == 5, z[4], z),
+             nan=np.where(np.arange(z.size) == 5, np.nan, z),
+             bottom=z + 1e5)[bad]
+    with pytest.raises(ValueError, match='state.altitude'):
+        model.model(dataclasses.replace(state, altitude=jnp.asarray(z)))
+    batch = jax.tree_util.tree_map(lambda x: jnp.stack([x, x]), state)
+    np.testing.assert_allclose(jax.jit(jax.vmap(model.model))(batch).disc_ppm[1],
+                               clear.disc_ppm, rtol=1e-12)
+
+
+@pytest.mark.parametrize('chunk', [True, float('inf'), '64', 0, 1.5, -3])
+def test_chunk_must_be_none_or_a_positive_integer(hot_atm, opac, chunk):
+    """Checks the chunk is refused with a ValueError that names it: inf
+    was an OverflowError and True was taken as 1."""
+    with pytest.raises(ValueError, match='chunk must be a positive integer'):
+        _model(hot_atm, opac, chunk=chunk)
+    _model(hot_atm, opac, chunk=None)
+    _model(hot_atm, opac, chunk=8.0)
 
 
 @pytest.mark.parametrize('part', ['disc_ppm', 'limb_ppm'])

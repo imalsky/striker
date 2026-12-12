@@ -10,6 +10,7 @@ import dataclasses
 import numpy as np
 
 from striker.retrieval import geometry
+from striker.retrieval.settings import check_count
 from striker.rt import geometry as rt_geometry
 
 __all__ = ['Grid', 'check_grid']
@@ -60,19 +61,22 @@ class Grid:
             raise ValueError('lat and lon must be 1-D, not shapes '
                              f'{lat.shape} and {lon.shape}')
         rt_geometry.check_lat_lon(lat, lon)
-        if int(self.n_levels) != self.n_levels or self.n_levels < 2:
-            raise ValueError('n_levels must be an integer >= 2, not '
-                             f'{self.n_levels!r}')
+        check_count('n_levels', self.n_levels, 2)
         phases = _frozen(np.atleast_1d(self.phases_deg))
         if phases.ndim != 1 or not phases.size or not np.all(
                 np.isfinite(phases)):
             raise ValueError('phases_deg must be a non-empty 1-D list of '
                              f'finite phases [deg], not {self.phases_deg!r}')
         wl = _frozen(self.wavelength_um)
-        if wl.ndim != 1 or not wl.size or not np.all(
-                np.isfinite(wl) & (wl > 0)):
-            raise ValueError('wavelength_um must be 1-D, finite and positive '
+        if wl.ndim != 1 or not wl.size:
+            raise ValueError('wavelength_um must be a non-empty 1-D array '
                              f'[um], not shape {wl.shape}')
+        bad = np.flatnonzero(~(np.isfinite(wl) & (wl > 0)))
+        if bad.size:
+            raise ValueError(
+                'wavelength_um must be finite and positive [um]: '
+                f'{bad.size} values are not, the first is {wl[bad[0]]!r} at '
+                f'index {bad[0]}')
         # The forward code's wavelengths are strictly ascending (OpacityTable
         # and the band integrals refuse others); with Doppler shifts a
         # descending grid also gives a negative pad.

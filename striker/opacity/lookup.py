@@ -68,6 +68,7 @@ x64 op on it fails outright; it is not a silent precision downgrade. Run with
 `JAX_PLATFORMS=cpu` (environment variable) if you hit it.
 """
 import jax.numpy as jnp
+import numpy as np
 
 # Slope of log10 kappa in log10 P below the table's lowest pressure (kappa
 # per volume proportional to the number density; see the module docstring).
@@ -97,6 +98,38 @@ def low_pressure_log10_shift(pressures_log10, log_pressure):
     return LOW_PRESSURE_SLOPE * jnp.minimum(
         log_pressure - jnp.asarray(pressures_log10)[0] + _LOW_P_TOLERANCE_DEX,
         0.0)
+
+
+def check_ascending(name, values, size=None):
+    """Raises ValueError unless values is a finite, strictly ascending 1-D axis.
+
+    The lookups bracket a query by binary search, so an axis that is not
+    ascending gives wrong values, not an error.
+
+    Args:
+        name: The axis's name, for the message.
+        values: The axis values (host array or sequence).
+        size: Required length, or None for any.
+
+    Raises:
+        ValueError: If the axis is not 1-D, has another length than size, has
+            a non-finite value, or does not strictly ascend.
+    """
+    x = np.asarray(values, float)
+    if x.ndim != 1 or (size is not None and x.size != size):
+        want = '' if size is None else f' with {size} values'
+        raise ValueError(f'{name} must be 1-D{want}, not shape {x.shape}')
+    bad = np.flatnonzero(~np.isfinite(x))
+    if bad.size:
+        raise ValueError(f'{name} must be finite: value {bad[0]} is '
+                         f'{x[bad[0]]}')
+    down = np.flatnonzero(np.diff(x) <= 0.0)
+    if down.size:
+        k = down[0] + 1
+        raise ValueError(
+            f'{name} must be strictly ascending: value {k} ({x[k]:.6g}) is '
+            f'not above value {k - 1} ({x[k - 1]:.6g}); sort it, and reorder '
+            'the table along that axis')
 
 
 def bracket(grid, query):
@@ -150,7 +183,8 @@ def blend_bilinear(table, i, wi, j, wj):
     Returns:
         (i.shape + trailing axes of table): the bilinear blend.
     """
-    wi, wj = wi[..., None], wj[..., None]
+    trailing = (None,) * (table.ndim - 2)
+    wi, wj = wi[(...,) + trailing], wj[(...,) + trailing]
     lower = table[i, j] * (1 - wj) + table[i, j + 1] * wj
     upper = table[i + 1, j] * (1 - wj) + table[i + 1, j + 1] * wj
     return lower * (1 - wi) + upper * wi

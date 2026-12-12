@@ -23,10 +23,10 @@ class Diagnostics(NamedTuple):
       top_above_zmax: int32, 1 if the state's top level is above
         zmax_ratio * r_planet (the pair superset may miss pairs), else 0.
       temperature_outside_range: int32, the cells whose temperature is
-        outside Emission3D's temperature_range, or NaN. Its kernel path sizes the
-        table-row budget for that range, and a call over the budget gives
-        NaN; the count can be nonzero without a NaN. 0 without a range and
-        in Transmission3D.
+        outside Emission3D's temperature_range, or NaN. Its kernel path
+        sizes the table-row budget for that range, and a call over the
+        budget gives NaN; the count can be nonzero without a NaN. 0 without
+        a range and in Transmission3D.
     """
     doppler_over_vmax: jnp.ndarray
     top_above_zmax: jnp.ndarray
@@ -44,8 +44,9 @@ class TransmissionResult(NamedTuple):
       level_area: (2, nlat, nlev) wavelength-mean absorbing area per tangent
         level at the phase nearest 0, to weight the sectors' on-star
         fractions over radius in ingress and egress.
-      core_area: Scalar, (r_planet / r_star)^2: the opaque core below the
-        lowest level.
+      core_area: Scalar, (r_bottom / r_star)^2 with r_bottom = r_planet +
+        the lowest level's altitude (r_planet for a last level at 0): the
+        opaque core below the lowest level.
       diagnostics: Clamp counts.
     """
     sector_area: jnp.ndarray

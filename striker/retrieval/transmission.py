@@ -24,10 +24,12 @@ from jax import lax
 
 from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import geometry
+from striker.retrieval import state as state_lib
 from striker.retrieval.grid import check_grid
 from striker.retrieval.results import Diagnostics, TransmissionResult
-from striker.retrieval.settings import (DopplerSettings, check_doppler,
-                                        check_opacity, check_x64)
+from striker.retrieval.settings import (DopplerSettings, check_count,
+                                        check_doppler, check_opacity,
+                                        check_positive, check_x64)
 from striker.rt import fast_transit
 from striker.rt.fast_transit import los_velocity
 from striker.utils import constants
@@ -40,6 +42,9 @@ DEFAULT_CHUNK = 2048  # wavelengths per batch
 # plus one, because the central differences of 'first' and 'second' read one
 # pixel further on each side of the shifted window.
 _PAD_MARGIN = fast_transit.DOPPLER_PAD_MARGIN + 1
+# A node is its reference phase if closer than this [deg]: float rounding of
+# a phase given twice.
+_REF_PHASE_ATOL_DEG = 1e-9
 
 
 class _Shifts(NamedTuple):
@@ -86,11 +91,18 @@ class _Call(NamedTuple):
 def _check_uniform_lon(lon):
     """Raises ValueError unless lon is a uniform periodic grid: the pair
     superset and the path weights take one longitude step."""
-    dlon = np.diff(lon)
-    if lon.size < 2 or not (np.allclose(dlon, dlon[0]) and
-                            np.isclose(dlon[0] * lon.size, 360.0)):
+    if lon.size < 2:
         raise ValueError('lon must be a uniform periodic grid [deg] '
-                         '(striker.rt.fast_transit.fine_lon)')
+                         f'(striker.rt.fast_transit.fine_lon), not {lon.size} '
+                         'column')
+    dlon = np.diff(lon)
+    if not (np.allclose(dlon, dlon[0]) and
+            np.isclose(dlon[0] * lon.size, 360.0)):
+        raise ValueError(
+            'lon must be a uniform periodic grid [deg] '
+            f'(striker.rt.fast_transit.fine_lon): its steps run from '
+            f'{dlon.min():.6g} to {dlon.max():.6g} deg, and {lon.size} steps '
+            f'of the first one span {dlon[0] * lon.size:.6g} deg, not 360')
 
 
 class Transmission3D:
@@ -171,13 +183,8 @@ class Transmission3D:
         if precision not in PRECISIONS:
             raise ValueError(f'precision must be one of {PRECISIONS}, not '
                              f'{precision!r}')
-        if not (np.isfinite(r_star) and r_star > 0):
-            raise ValueError('r_star [m] must be finite and positive, not '
-                             f'{r_star!r}')
-        if chunk is None or not (np.isfinite(chunk) and chunk >= 1 and
-                                 int(chunk) == chunk):
-            raise ValueError(f'chunk must be a positive integer, not '
-                             f'{chunk!r}')
+        check_positive('r_star [m]', r_star)
+        check_count('chunk', chunk)
         check_opacity(opacity, wavelength_um)
         retrieval_clouds.check_clouds(clouds, opacity.dtype,
                                       wavelength_um.size)
@@ -190,14 +197,16 @@ class Transmission3D:
         self.ref_phases_deg = np.atleast_1d(
             np.asarray(doppler.ref_phases_deg, float))
         # Each node's reference phase, and the nodes that are references.
-        self.node_ref = np.argmin(np.abs(self.phases_deg[:, None] -
-                                         self.ref_phases_deg[None, :]),
-                                  axis=1)
-        self.at_ref = np.isclose(self.phases_deg,
-                                 self.ref_phases_deg[self.node_ref],
-                                 atol=1e-9,
-                                 rtol=0)
-        self.q_ref = int(np.argmin(np.abs(self.phases_deg)))  # phase of level
+        # Phases are periodic: 355 is 5 deg from a reference at 0.
+        distance = geometry.phase_distance_deg(self.phases_deg[:, None],
+                                               self.ref_phases_deg[None, :])
+        self.node_ref = np.argmin(distance, axis=1)
+        self.at_ref = np.take_along_axis(
+            distance, self.node_ref[:, None], axis=1)[:, 0] <= (
+                _REF_PHASE_ATOL_DEG)
+        # The node nearest mid-transit: level_area's phase.
+        self.q_ref = int(np.argmin(geometry.phase_distance_deg(
+            self.phases_deg, 0.0)))
         self.dlnlam = float(np.diff(np.log(wavelength_um)).mean())
         self.nw = wavelength_um.size
         self.dtype, self.precision = np.dtype(opacity.dtype), precision
@@ -262,19 +271,11 @@ class Transmission3D:
 
     def _check_state(self, state, cloud_state, cloud_arrs):
         """Raises ValueError if the state's or the clouds' shapes do not fit
-        the model, or the clouds are given when the model has none (or the
-        reverse). The winds count only with Doppler shifts."""
+        the model, a concrete altitude is not strictly descending, or the
+        clouds are given when the model has none (or the reverse). The winds
+        count only with Doppler shifts."""
         shape = (self.nlat, self.nlon, self.nlev)
-        for name in ('temperature', 'pressure_pa') + (
-                () if self.doppler.mode == 'off' else ('vel_ew', 'vel_ns')):
-            got = jnp.shape(getattr(state, name))
-            if got != shape:
-                raise ValueError(f'state.{name} has shape {got}; this model '
-                                 f'needs (nlat, nlon, n_levels) = {shape}')
-        if jnp.shape(state.altitude) != (self.nlev,):
-            raise ValueError(
-                f'state.altitude has shape {jnp.shape(state.altitude)}; '
-                f'this model needs ({self.nlev},)')
+        state_lib.check_state(state, shape, self.doppler.mode != 'off')
         retrieval_clouds.check_cloud_state(self.clouds, cloud_state,
                                            cloud_arrs, shape)
 
@@ -310,8 +311,9 @@ class Transmission3D:
           at the phase nearest 0.
 
         Raises:
-          ValueError: If the state's shapes do not fit the model, or
-            cloud_state is missing or given without clouds.
+          ValueError: If the state's shapes do not fit the model, its
+            altitude (when not traced) is not finite and strictly
+            descending, or cloud_state is missing or given without clouds.
         """
         self._check_state(state, cloud_state, cloud_arrs)
         call, core, over_vmax = self._call_arrays(state, arrs, abundances,
@@ -321,8 +323,9 @@ class Transmission3D:
         sector, level = lax.map(functools.partial(self._batch, call), starts)
         sector = jnp.moveaxis(sector, 0, 3).reshape(sector.shape[1:4] +
                                                     (-1,))[..., :self.nw]
-        top_above = (jnp.asarray(state.altitude)[0] >
-                     self.zmax_ratio * state.r_planet).astype(jnp.int32)
+        top_above = (jnp.asarray(state.altitude, jnp.float64)[0] >
+                     self.zmax_ratio * jnp.asarray(
+                         state.r_planet, jnp.float64)).astype(jnp.int32)
         return TransmissionResult(
             sector, level.sum(0) / self.nw, core,
             Diagnostics(doppler_over_vmax=over_vmax, top_above_zmax=top_above,
@@ -339,22 +342,21 @@ class Transmission3D:
         opacity_kw = dict(arrs=self.arrs if arrs is None else arrs)
         if abundances is not None:
             opacity_kw['abundances'] = abundances
-        path = self.weights(state.altitude, state.r_planet)
+        # The geometry is float64 whatever the state's precision (a chord is
+        # a difference of nearly equal radii), as in Emission3D.
+        altitude = jnp.asarray(state.altitude, jnp.float64)
+        r_planet = jnp.asarray(state.r_planet, jnp.float64)
+        path = self.weights(altitude, r_planet)
         disc, core = fast_transit.limb_weights_levels(
-            state.altitude, state.r_planet, self.r_star, self.lat,
-            self.band_width)
+            altitude, r_planet, self.r_star, self.lat, self.band_width)
         column, level = self.pairs.column, self.pairs.level
         # The lookup runs in the model's precision whatever the state's (a
         # float64 state on a float32 model would run it in float64). The
-        # geometry (altitude, radius) and the winds keep the state's. A
-        # column cooled far below the table reaches 1e-43 Pa, which is 0 in
-        # float32, and log(0) has no gradient: the pressure is floored, as
-        # in Emission3D (kappa is negligible there anyway).
+        # winds keep the state's.
         temperature = jnp.asarray(state.temperature,
                                   self.dtype)[:, column, level]
-        pressure_pa = jnp.maximum(
-            jnp.asarray(state.pressure_pa, self.dtype),
-            fast_transit.P_FLOOR)[:, column, level]
+        pressure_pa = state_lib.lookup_pressure(state.pressure_pa,
+                                                self.dtype)[:, column, level]
         deck_depth = (None if cloud_top_pa is None else self._deck_depth(
             path, pressure_pa, cloud_top_pa))
         if self.clouds is not None:

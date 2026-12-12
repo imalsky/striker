@@ -279,6 +279,8 @@ def test_construction_and_call_checks_name_the_value_and_the_fix():
         _build(doppler='exact')
     with pytest.raises(ValueError, match='uniform periodic'):
         _build(lon=LON + 0.1 * np.arange(LON.size))
+    with pytest.raises(ValueError, match=r'span .* deg, not 360'):
+        _build(lon=LON + 0.1 * np.arange(LON.size))
     with pytest.raises(ValueError, match='ln-uniform'):
         _build(wavelength_um=np.linspace(0.5, 0.6, 96),
                doppler=_doppler('exact'))
@@ -413,11 +415,13 @@ def test_wavelength_grid_must_be_ln_uniform_only_with_doppler():
     _build(wavelength_um=crooked)
 
 
-@pytest.mark.parametrize('chunk', [None, 1.5, 0, -2, np.nan, np.inf])
+@pytest.mark.parametrize(
+    'chunk', [None, 1.5, 0, -2, np.nan, np.inf, True, '64'])
 def test_chunk_must_be_a_positive_integer(chunk):
     """Checks a non-integer chunk is refused (1.5 was silently made 1), as
-    are zero, negative and non-finite ones, and None (a TypeError from
-    np.isfinite); an integral float is accepted."""
+    are zero, negative and non-finite ones, None and a string (TypeErrors
+    from np.isfinite) and a bool (True was taken as 1); an integral float is
+    accepted."""
     with pytest.raises(ValueError, match='positive integer'):
         _build(chunk=chunk)
     _build(chunk=8.0)
@@ -486,3 +490,76 @@ def test_a_float32_model_keeps_gradients_where_the_pressure_underflows(
     assert np.isfinite(total(ln_p))
     assert np.all(np.isfinite(jax.grad(total)(ln_p)))
 
+
+def test_reference_phases_are_periodic():
+    """Checks a node at 350 deg takes the reference phase at -7.5 deg (2.5 deg
+    away) and not the one at 7.5 (it took that one, 342.5 deg the long way),
+    so nodes given as 350 and 355 deg give, to rounding, the sector areas of
+    the same nodes given as -10 and -5 deg in mode 'second' (it was 40 times
+    off); level_area's node nearest 0 is periodic too; and the distance is
+    |a - b| to the last bit within 180 deg."""
+    table = _table(nw=160, seed=1)
+    state = _state(14)
+    kw = dict(dlnl=1e-5, zmax_ratio=0.1, ref_phases_deg=(-7.5, 7.5))
+    signed = _model(table, 14, [-10.0, -5.0, 0.0, 5.0, 10.0], 'second', 64,
+                    **kw)
+    wrapped = _model(table, 14, [350.0, 355.0, 0.0, 5.0, 10.0], 'second', 64,
+                     **kw)
+    np.testing.assert_array_equal(wrapped.node_ref, signed.node_ref)
+    np.testing.assert_array_equal(wrapped.at_ref, signed.at_ref)
+    assert list(wrapped.node_ref) == [0, 0, 0, 1, 1]
+    a, b = signed.model(state), wrapped.model(state)
+    peak = np.abs(np.asarray(a.sector_area)).max()
+    np.testing.assert_allclose(b.sector_area, a.sector_area, rtol=1e-9,
+                               atol=1e-9 * peak)
+    nearest = _model(table, 14, [355.0, 10.0], 'off', 64, **kw)
+    assert nearest.q_ref == 0  # 5 deg from 0, where 10 is 10 deg
+    rng = np.random.default_rng(0)
+    a, b = rng.uniform(-90.0, 90.0, (2, 50))
+    np.testing.assert_array_equal(geometry.phase_distance_deg(a, b),
+                                  np.abs(a - b))
+    assert geometry.phase_distance_deg(350.0, -7.5) == 2.5
+
+
+@pytest.mark.parametrize('bad', ['ascending', 'duplicate', 'nan'])
+def test_a_concrete_altitude_must_be_finite_and_strictly_descending(bad):
+    """Checks a state whose altitudes ascend (a flat wrong depth), repeat a
+    level (NaN) or hold a NaN is refused with the level named."""
+    model = _model(_table(), 12, [0.0], 'off', 32)
+    state = _state(12)
+    z = np.asarray(state.altitude).copy()
+    z = dict(ascending=z[::-1],
+             duplicate=np.where(np.arange(12) == 5, z[4], z),
+             nan=np.where(np.arange(12) == 5, np.nan, z))[bad]
+    with pytest.raises(ValueError, match=r'state.altitude .* level \d'):
+        model.model(dataclasses.replace(state, altitude=jnp.asarray(z)))
+
+
+def test_the_altitude_check_leaves_jit_vmap_and_the_zero_point_alone():
+    """Checks jit and vmap over samples (the altitude is a tracer, so it is
+    not checked) give the eager numbers; that a last level above 0 is
+    accepted, because the depth depends on the radii r_planet + altitude only
+    (the same atmosphere with its zero moved gives the same depth); and that
+    a float32 altitude and radius give the result of the same values in
+    float64 (the geometry was computed in float32)."""
+    model = _model(_table(), 12, [0.0], 'off', 32)
+    state = _state(12)
+    eager = depth_ppm(model.model(state))
+    np.testing.assert_allclose(depth_ppm(jax.jit(model.model)(state)), eager,
+                               rtol=1e-12)
+    batch = jax.tree_util.tree_map(lambda x: jnp.stack([x, x]), state)
+    np.testing.assert_allclose(depth_ppm(jax.vmap(model.model)(batch))[1],
+                               eager, rtol=1e-12)
+    shifted = dataclasses.replace(state,
+                                  altitude=state.altitude + 1e5,
+                                  r_planet=state.r_planet - 1e5)
+    np.testing.assert_allclose(depth_ppm(model.model(shifted)), eager,
+                               rtol=1e-12)
+    low = dataclasses.replace(state,
+                              altitude=state.altitude.astype(jnp.float32),
+                              r_planet=state.r_planet.astype(jnp.float32))
+    same = dataclasses.replace(low,
+                               altitude=low.altitude.astype(jnp.float64),
+                               r_planet=low.r_planet.astype(jnp.float64))
+    np.testing.assert_array_equal(model.model(low).sector_area,
+                                  model.model(same).sector_area)

@@ -1,9 +1,9 @@
 """One sample's atmosphere on common altitude levels, and its construction.
 
-AtmosphereState is what the retrieval models take. on_altitude_levels puts
-columns given on pressure levels onto common altitude levels by hydrostatic
-balance. Units: SI (K, Pa, m, m/s, kg); mean molecular weight in amu.
-See docs/retrievals.rst.
+AtmosphereState is what the retrieval models take, and check_state is how they
+check one. on_altitude_levels puts columns given on pressure levels onto
+common altitude levels by hydrostatic balance. Units: SI (K, Pa, m, m/s, kg);
+mean molecular weight in amu. See docs/retrievals.rst.
 """
 import dataclasses
 
@@ -12,11 +12,13 @@ import jax.numpy as jnp
 import numpy as np
 
 from striker.atmosphere import gcm
+from striker.rt import fast_transit
 from striker.utils import constants
 
 __all__ = [
     'AtmosphereState', 'from_atmosphere', 'native_altitudes',
-    'on_altitude_levels', 'level_altitudes', 'floor_columns'
+    'on_altitude_levels', 'level_altitudes', 'floor_columns', 'check_state',
+    'lookup_pressure'
 ]
 
 # A column whose hydrostatic radius would pass 20 r_planet (1 / r <= 0.05 /
@@ -27,6 +29,10 @@ _INV_R_FLOOR = 0.05
 _FLOOR_RTOL = 1e-9
 _FIELDS = ('temperature', 'pressure_pa', 'vel_ew', 'vel_ns', 'altitude',
            'r_planet')
+# How far above altitude 0 [m] the bottom level may be and still count as 0:
+# about 1e-8 of a planet radius, whose effect on a disc area (2 b / r_planet)
+# is below float32 rounding.
+_BOTTOM_TOLERANCE_M = 1.0
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -35,14 +41,16 @@ class AtmosphereState:
 
     A JAX pytree: it passes through jit, vmap and lax.map, and a batch of
     samples is a state whose fields have a leading sample axis. Nothing is
-    checked here (the fields may be tracers); the models check shapes.
+    checked here (the fields may be tracers); the models call check_state.
 
     Attributes:
       temperature: (nlat, nlon, nlev) temperature [K].
       pressure_pa: (nlat, nlon, nlev) pressure [Pa].
       vel_ew: (nlat, nlon, nlev) eastward wind [m/s].
       vel_ns: (nlat, nlon, nlev) northward wind [m/s].
-      altitude: (nlev,) level altitudes [m], descending, last 0.
+      altitude: (nlev,) level altitudes [m], strictly descending, last 0
+        (Emission3D needs the 0; Transmission3D takes the last level as the
+        bottom of the opaque core).
       r_planet: Scalar, the radius of altitude 0 [m].
     """
     temperature: jax.Array
@@ -91,12 +99,14 @@ def from_atmosphere(atm, r_planet):
       The AtmosphereState, in float64.
 
     Raises:
-      ValueError: If atm.z does not descend to 0, or a field's shape is not
-        (nlat, nlon, len(atm.z)).
+      ValueError: If atm.z is not finite and strictly descending to 0, or a
+        field's shape is not (nlat, nlon, len(atm.z)).
     """
     z = np.asarray(atm.z, float)
-    if z.ndim != 1 or z[-1] != 0.0 or np.any(np.diff(z) >= 0.0):
-        raise ValueError('atm.z must descend to 0 [m] (last value 0), not '
+    if (z.ndim != 1 or z.size < 2 or not np.all(np.isfinite(z)) or
+            z[-1] != 0.0 or np.any(np.diff(z) >= 0.0)):
+        raise ValueError('atm.z must descend to 0 [m]: finite, strictly '
+                         'descending, at least 2 levels, last value 0; not '
                          f'{z}')
     shape = np.shape(atm.pressure)
     for name in ('temperature', 'vel_ew', 'vel_ns'):
@@ -109,6 +119,100 @@ def from_atmosphere(atm, r_planet):
         atm.temperature, atm.pressure, atm.vel_ew, atm.vel_ns, z, r_planet)))
 
 
+def _is_traced(x):
+    return isinstance(x, jax.core.Tracer)
+
+
+def _check_altitude(altitude, bottom_at_zero):
+    """Raises ValueError unless a concrete altitude is finite and strictly
+    descending (and, with bottom_at_zero, ends at 0). Traced altitudes are
+    not checked: their values are unknown."""
+    if _is_traced(altitude):
+        return
+    z = np.asarray(altitude, float)
+    bad = np.nonzero(~np.isfinite(z))[0]
+    if bad.size:
+        raise ValueError(f'state.altitude [m] must be finite; level {bad[0]} '
+                         f'is {z[bad[0]]}')
+    up = np.nonzero(np.diff(z) >= 0.0)[0]
+    if up.size:
+        k = up[0] + 1
+        raise ValueError(
+            'state.altitude [m] must be strictly descending (top level '
+            f'first, as level_altitudes gives it): level {k} ({z[k]:.6g}) is '
+            f'not below level {k - 1} ({z[k - 1]:.6g})')
+    if bottom_at_zero and abs(z[-1]) > _BOTTOM_TOLERANCE_M:
+        raise ValueError(
+            f'state.altitude [m] must end at 0, not {z[-1]:.6g}: Emission3D '
+            'scales the disc by r_planet ** 2, so r_planet must be the '
+            "bottom level's radius; shift the altitudes and r_planet")
+
+
+def check_state(state, shape, with_winds, bottom_at_zero=False):
+    """Raises ValueError unless a state fits a model.
+
+    The shapes are static, so they are checked under jit and vmap too. The
+    altitude's values are checked only when it is a concrete array: a traced
+    one cannot be read, so build the levels with level_altitudes, or check
+    them where you make them.
+
+    Args:
+      state: An AtmosphereState.
+      shape: (nlat, nlon, n_levels) of the model.
+      with_winds: Whether vel_ew and vel_ns are read (with Doppler shifts).
+      bottom_at_zero: Whether the last level must be altitude 0.
+
+    Raises:
+      ValueError: If a field has another shape, or a concrete altitude is not
+        finite and strictly descending (or, with bottom_at_zero, does not end
+        at 0 within 1 m).
+    """
+    shape = tuple(shape)
+    for name in ('temperature', 'pressure_pa') + (('vel_ew', 'vel_ns')
+                                                  if with_winds else ()):
+        got = jnp.shape(getattr(state, name))
+        if got != shape:
+            raise ValueError(f'state.{name} has shape {got}; this model '
+                             f'needs (nlat, nlon, n_levels) = {shape}')
+    if jnp.shape(state.altitude) != (shape[2],):
+        raise ValueError(f'state.altitude has shape '
+                         f'{jnp.shape(state.altitude)}; this model needs '
+                         f'({shape[2]},)')
+    _check_altitude(state.altitude, bottom_at_zero)
+
+
+def lookup_pressure(pressure_pa, dtype):
+    """Casts pressures to the lookup's dtype and floors them.
+
+    A column cooled far below an opacity table reaches 1e-43 Pa, which is 0
+    in float32, and log(0) has no gradient: the floor (fast_transit.P_FLOOR)
+    keeps it finite, where kappa is negligible anyway.
+
+    Args:
+      pressure_pa: Pressures [Pa].
+      dtype: The model's precision (the provider's dtype).
+
+    Returns:
+      The pressures [Pa] in dtype, at least P_FLOOR.
+    """
+    return jnp.maximum(jnp.asarray(pressure_pa, dtype), fast_transit.P_FLOOR)
+
+
+def _check_native_pressures(pressure_pa):
+    """Raises ValueError unless the native pressures are finite, positive and
+    strictly descending (deepest level first). Traced pressures are not
+    checked: their values are unknown."""
+    if _is_traced(pressure_pa):
+        return
+    p = np.asarray(pressure_pa, float)
+    if p.ndim == 1 and not (np.all(np.isfinite(p)) and np.all(p > 0.0) and
+                            np.all(np.diff(p) < 0.0)):
+        raise ValueError(
+            'pressure_pa must be finite, positive and strictly descending '
+            '[Pa] (deepest level first, pressure_pa[0] at r_planet): pass '
+            f'the deepest level first, e.g. pressure_pa[::-1]; got {p}')
+
+
 def _top_first(temperature, pressure_pa, mu_amu):
     """Checks native columns and orders them top first, in float64.
 
@@ -116,8 +220,10 @@ def _top_first(temperature, pressure_pa, mu_amu):
       (T (..., nP), P (nP,), mu (..., nP)), top level first.
 
     Raises:
-      ValueError: If pressure_pa is not 1-D with temperature's last length.
+      ValueError: If pressure_pa is not 1-D with temperature's last length,
+        or (when not traced) not strictly descending.
     """
+    _check_native_pressures(pressure_pa)
     temperature = jnp.asarray(temperature, jnp.float64)
     pressure_pa = jnp.asarray(pressure_pa, jnp.float64)
     if pressure_pa.ndim != 1 or pressure_pa.shape[-1] != temperature.shape[-1]:
@@ -164,7 +270,8 @@ def native_altitudes(temperature, pressure_pa, r_planet, mass, mu_amu):
 
     Raises:
       ValueError: If pressure_pa is not 1-D with temperature's last length,
-        or mu_amu does not broadcast to temperature.
+        or (when not traced) not finite, positive and strictly descending, or
+        mu_amu does not broadcast to temperature.
     """
     t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
     return _altitudes_top_first(t, p, mu, r_planet, mass)[..., ::-1]
@@ -196,10 +303,12 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass,
 
     Raises:
       ValueError: If temperature or pressure_pa is not floating point, or
-        pressure_pa is not 1-D with temperature's last length, or mu_amu
-        does not broadcast to temperature.
+        pressure_pa is not 1-D with temperature's last length, or (when not
+        traced) not finite, positive and strictly descending, or mu_amu does
+        not broadcast to temperature.
     """
-    dtype = jnp.result_type(temperature, pressure_pa)
+    dtype = jnp.result_type(jnp.asarray(temperature),
+                            jnp.asarray(pressure_pa))
     if not jnp.issubdtype(dtype, jnp.floating):
         raise ValueError('temperature and pressure_pa must be floating point'
                          f', not {dtype}')

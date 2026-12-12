@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import pytest
 
 from striker.atmosphere import gcm
+from striker.opacity.lookup import blend_bilinear
 from striker.opacity.providers import GridOpacity, PCAOpacity
 from striker.retrieval import state as state_lib
 from striker.rt.fast_transit import TableOpacity
@@ -129,6 +130,12 @@ def test_from_atmosphere_copies_the_fields_and_refuses_bad_altitudes():
     atm.z = np.linspace(3e6, 1e5, 4)
     with pytest.raises(ValueError, match='descend to 0'):
         state_lib.from_atmosphere(atm, R_P)
+    # NaN passes "diff >= 0", and an empty z has no last level.
+    for z in (np.array([np.nan, 0.0]), np.array([3e6, np.nan, 0.0]),
+              np.array([])):
+        atm.z = z
+        with pytest.raises(ValueError, match='descend to 0'):
+            state_lib.from_atmosphere(atm, R_P)
 
 
 def _pca(dtype=np.float64, n_sp=2, n_c=3, nw=40, seed=2):
@@ -302,3 +309,129 @@ def test_providers_floor_an_underflowing_cross_section_sum():
                                            rtol=1e-5)
             else:
                 assert np.all(ln_kappa[:, 0] > np.log(tiny) + ln_n + 5.0)
+
+
+def test_native_pressures_must_descend_when_concrete_and_may_be_traced():
+    """Checks native_altitudes and on_altitude_levels refuse pressures given
+    top first (the altitudes came out negative, silently), or not finite or
+    positive, and accept list inputs; and that a traced pressure (under jit)
+    is not checked and gives the eager numbers."""
+    p_nat = np.logspace(1, -6, 60) * PA_PER_BAR
+    t_nat = 1200.0 * np.ones((2, 3, 60))
+    alt = 2e6 * np.linspace(1.0, 0.0, 20)
+    for bad in (p_nat[::-1].copy(), np.where(np.arange(60) == 7, np.nan,
+                                             p_nat), -p_nat,
+                np.where(np.arange(60) == 7, p_nat[6], p_nat)):
+        with pytest.raises(ValueError, match='strictly descending'):
+            state_lib.native_altitudes(t_nat, bad, R_P, MASS, 2.3)
+        with pytest.raises(ValueError, match='strictly descending'):
+            state_lib.on_altitude_levels(t_nat, bad, alt, R_P, MASS, 2.3)
+    want = state_lib.on_altitude_levels(t_nat, p_nat, alt, R_P, MASS, 2.3)
+    as_lists = state_lib.on_altitude_levels(t_nat.tolist(), list(p_nat), alt,
+                                            R_P, MASS, 2.3)
+    traced = jax.jit(lambda t, p: state_lib.on_altitude_levels(
+        t, p, alt, R_P, MASS, 2.3))(t_nat, p_nat)
+    for got in (as_lists, traced):
+        for a, b in zip(got, want):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b),
+                                       rtol=1e-12)
+
+
+def test_check_state_reads_a_concrete_altitude_and_skips_a_traced_one():
+    """Checks check_state refuses a concrete altitude that is not strictly
+    descending or not finite, names the level, ends at 0 only when asked,
+    and lets a traced altitude (jit, vmap over samples) through."""
+    shape = (2, 3, 4)
+    fields = dict(temperature=jnp.ones(shape), pressure_pa=jnp.ones(shape),
+                  vel_ew=jnp.zeros(shape), vel_ns=jnp.zeros(shape),
+                  r_planet=jnp.asarray(R_P))
+
+    def state(altitude):
+        return state_lib.AtmosphereState(altitude=jnp.asarray(altitude),
+                                         **fields)
+
+    state_lib.check_state(state([3.0, 2.0, 1.0, 0.0]), shape, True, True)
+    state_lib.check_state(state([4.0, 3.0, 2.0, 1.0]), shape, True)
+    for bad in ([0.0, 1.0, 2.0, 3.0], [3.0, 2.0, 2.0, 0.0],
+                [3.0, np.nan, 1.0, 0.0]):
+        with pytest.raises(ValueError, match='state.altitude'):
+            state_lib.check_state(state(bad), shape, True)
+    with pytest.raises(ValueError, match='must end at 0, not 5'):
+        state_lib.check_state(state([8.0, 7.0, 6.0, 5.0]), shape, True, True)
+    state_lib.check_state(state([8.0, 7.0, 6.0, 0.5]), shape, True, True)
+    with pytest.raises(ValueError, match='level 2 .* not below level 1'):
+        state_lib.check_state(state([3.0, 2.0, 2.0, 0.0]), shape, True)
+    with pytest.raises(ValueError, match=r'state.altitude has shape \(3,\)'):
+        state_lib.check_state(state([2.0, 1.0, 0.0]), shape, True)
+    ascending = state([0.0, 1.0, 2.0, 3.0])
+    jax.jit(lambda s: state_lib.check_state(s, shape, True, True))(ascending)
+    batch = jax.tree_util.tree_map(lambda x: jnp.stack([x, x]), ascending)
+    jax.vmap(lambda s: state_lib.check_state(s, shape, True, True))(batch)
+
+
+def test_pca_tables_are_checked_for_order_and_shape():
+    """Checks PCAOpacity refuses a logT axis that descends or has another
+    length than vec, vec and tonly that do not match coefT (each gave wrong
+    values or an error inside the scan), and a non-finite logT."""
+    op, p_lay_bar, log_t, _, _, rows = _pca()
+    nw = op['coefT'].shape[-1]
+    p_lay_pa = p_lay_bar * PA_PER_BAR
+
+    def build(**changes):
+        return PCAOpacity(dict(op, **changes), p_lay_pa, rows,
+                          dtype=np.float64)
+
+    build()
+    with pytest.raises(ValueError, match='logT.*strictly ascending'):
+        build(logT=log_t[::-1].copy())
+    with pytest.raises(ValueError, match='logT.*finite'):
+        build(logT=np.where(np.arange(log_t.size) == 2, np.nan, log_t))
+    with pytest.raises(ValueError, match=r'logT.* with 7 values'):
+        build(logT=log_t[:-1])
+    with pytest.raises(ValueError, match=r'op\["vec"\] must be \(S, nT, c\)'):
+        build(vec=op['vec'][:, :, :2])
+    with pytest.raises(ValueError, match=r'op\["coefT"\] must be'):
+        build(coefT=op['coefT'][0])
+    tonly = np.full((1, log_t.size, nw), -25.0)
+    with pytest.raises(ValueError, match='tonly must be'):
+        PCAOpacity(op, p_lay_pa, np.log(np.full(3, 1e-4)),
+                   tonly=tonly[:, :-1])
+    with pytest.raises(ValueError, match='tonly must be'):
+        PCAOpacity(op, p_lay_pa, np.log(np.full(3, 1e-4)),
+                   tonly=tonly[..., :-1])
+    PCAOpacity(op, p_lay_pa, np.log(np.full(3, 1e-4)), tonly=tonly)
+
+
+def test_blend_bilinear_follows_the_table_rank():
+    """Checks blend_bilinear on a 2-D table (the result was a wrong (3, 3)
+    array) and a 4-D one (a broadcast error), against the blend written out,
+    and that a 3-D table is unchanged."""
+    rng = np.random.default_rng(0)
+    i, j = np.array([0, 1, 2]), np.array([3, 0, 2])
+    wi, wj = np.array([0.2, 0.5, 0.9]), np.array([0.7, 0.1, 0.4])
+    for shape in ((4, 5), (4, 5, 6), (4, 5, 6, 7)):
+        table = rng.normal(size=shape)
+        w = lambda x: x.reshape((3,) + (1,) * (len(shape) - 2))
+        want = ((1 - w(wi)) * ((1 - w(wj)) * table[i, j] +
+                               w(wj) * table[i, j + 1]) + w(wi) *
+                ((1 - w(wj)) * table[i + 1, j] + w(wj) * table[i + 1, j + 1]))
+        got = blend_bilinear(table, i, wi, j, wj)
+        assert got.shape == want.shape == (3,) + shape[2:]
+        np.testing.assert_allclose(np.asarray(got), want, rtol=1e-14)
+
+
+def test_table_opacity_axes_are_checked():
+    """Checks TableOpacity refuses a T or logP axis that descends or has
+    another length than the table's, and a table that is not 3-D (each gave
+    wrong values, silently)."""
+    table = np.zeros((5, 9, 4))
+    t, logp = np.linspace(800.0, 3000.0, 5), np.linspace(-3.0, 5.0, 9)
+    TableOpacity(table, t, logp)
+    with pytest.raises(ValueError, match='T must be strictly ascending'):
+        TableOpacity(table, t[::-1].copy(), logp)
+    with pytest.raises(ValueError, match='logP must be strictly ascending'):
+        TableOpacity(table, t, logp[::-1].copy())
+    with pytest.raises(ValueError, match='logP must be 1-D with 9 values'):
+        TableOpacity(table, t, logp[:-1])
+    with pytest.raises(ValueError, match=r'table must be \(nT, nP, nw\)'):
+        TableOpacity(table[0], t, logp)

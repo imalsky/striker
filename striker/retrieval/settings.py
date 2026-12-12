@@ -4,7 +4,8 @@ DopplerSettings groups the Doppler options of Transmission3D and Emission3D,
 and Starlight the reflected starlight of Emission3D; each checks its values
 when it is built. check_doppler checks Doppler settings against a model's
 wavelengths, check_opacity an opacity provider and check_x64 JAX's float64
-mode. See docs/retrievals.rst.
+mode. check_count and check_positive check the scalar arguments the models
+share. See docs/retrievals.rst.
 """
 import dataclasses
 
@@ -16,7 +17,8 @@ from striker.rt import fast_transit
 
 __all__ = [
     'DopplerSettings', 'DOPPLER_MODES', 'STELLAR_ANGLES', 'Starlight',
-    'check_doppler', 'check_opacity', 'check_x64'
+    'check_doppler', 'check_opacity', 'check_x64', 'check_count',
+    'check_positive'
 ]
 
 DOPPLER_MODES = ('off', 'exact', 'first', 'second')
@@ -123,9 +125,9 @@ def check_doppler(doppler, wavelength_um):
     Raises:
       TypeError: If doppler is not a DopplerSettings.
       ValueError: If, with a mode other than 'off', the grid has fewer than
-        2 wavelengths or is not ln-uniform to the forward code's tolerance
-        (fast_transit.LN_UNIFORM_TOLERANCE): a shift is a whole number of
-        pixels plus a fraction only on such a grid.
+        2 wavelengths (a separate message) or is not ln-uniform to the
+        forward code's tolerance (fast_transit.LN_UNIFORM_TOLERANCE): a shift
+        is a whole number of pixels plus a fraction only on such a grid.
     """
     if not isinstance(doppler, DopplerSettings):
         raise TypeError('doppler must be a DopplerSettings, e.g. '
@@ -133,13 +135,16 @@ def check_doppler(doppler, wavelength_um):
                         f'rotation_period_days=2.0), not {doppler!r}')
     if doppler.mode == 'off':
         return
-    deviation = fast_transit.ln_uniform_deviation(wavelength_um)
-    if (np.size(wavelength_um) < 2 or
-            deviation > fast_transit.LN_UNIFORM_TOLERANCE):
+    if np.size(wavelength_um) < 2:
         raise ValueError(
-            'Doppler shifts need an ln-uniform wavelength grid with at least '
-            f'2 values: this one has {np.size(wavelength_um)} and deviates by '
-            f'{deviation:.2g} pixels, more than '
+            'Doppler shifts need at least 2 wavelengths (a shift is a '
+            f'fraction of the pixel step), not {np.size(wavelength_um)}: use '
+            "mode 'off' or a longer wavelength grid")
+    deviation = fast_transit.ln_uniform_deviation(wavelength_um)
+    if deviation > fast_transit.LN_UNIFORM_TOLERANCE:
+        raise ValueError(
+            'Doppler shifts need an ln-uniform wavelength grid: this one '
+            f'deviates by {deviation:.2g} pixels, more than '
             f'{fast_transit.LN_UNIFORM_TOLERANCE}. Resample it '
             "(opacity.OpacityTable.to_ln_uniform) or use mode 'off'")
 
@@ -196,3 +201,44 @@ def check_x64(model):
             'turned off after importing striker; turn it back on with '
             "jax.config.update('jax_enable_x64', True) before building the "
             'model')
+
+
+def check_count(name, value, minimum=1):
+    """Raises ValueError unless value is an integer of at least minimum.
+
+    An integral float (8.0) passes; a bool, NaN, infinity, a string or a
+    fraction does not.
+
+    Args:
+      name: The argument's name, for the message.
+      value: The value to check.
+      minimum: The smallest allowed value.
+
+    Raises:
+      ValueError: If value is not an integer >= minimum.
+    """
+    ok = (isinstance(value, (int, np.integer, float, np.floating)) and
+          not isinstance(value, bool) and np.isfinite(value) and
+          int(value) == value and value >= minimum)
+    if not ok:
+        want = ('a positive integer' if minimum == 1 else
+                f'an integer >= {minimum}')
+        raise ValueError(f'{name} must be {want}, not {value!r}')
+
+
+def check_positive(name, value):
+    """Raises ValueError unless value is a finite, positive number.
+
+    Args:
+      name: The argument's name with its unit, for the message.
+      value: The value to check.
+
+    Raises:
+      ValueError: If value is not a finite number above 0.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = np.nan
+    if not (np.isfinite(number) and number > 0):
+        raise ValueError(f'{name} must be finite and positive, not {value!r}')

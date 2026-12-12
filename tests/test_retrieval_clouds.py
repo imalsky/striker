@@ -198,6 +198,11 @@ def test_construction_checks(ref, mie_dir):
         rclouds.RMClouds(**dict(kw, pressure_native_pa=ref['p_bar'] * 1e5))
     with pytest.raises(ValueError, match='every species'):
         rclouds.RMClouds(**dict(kw, molef=[0.0] * 13))
+    # An empty list is 0 for every species, and a NaN passes "< 0".
+    with pytest.raises(ValueError, match=r'molef is \[\]: 0 for every'):
+        rclouds.RMClouds(**dict(kw, molef=[]))
+    with pytest.raises(ValueError, match='finite, non-negative'):
+        rclouds.RMClouds(**dict(kw, molef=[1e-4, float('nan')]))
     with pytest.raises(ValueError, match='asymmetry_weighting'):
         rclouds.RMClouds(**dict(kw, asymmetry_weighting='mean'))
 
@@ -241,3 +246,18 @@ def test_check_clouds_refuses_another_dtype_or_wavelength_count(ref, mie_dir):
         rclouds.check_clouds(clouds, np.float64, nw)
     with pytest.raises(ValueError, match=f'the clouds have {nw}'):
         rclouds.check_clouds(clouds, np.float32, nw + 1)
+
+
+def test_cell_sums_before_pad_raise_a_runtime_error_naming_the_fix(ref,
+                                                                   mie_dir):
+    """Checks a call of the clouds before pad() raises RuntimeError, as the
+    providers do (it was a TypeError from indexing None), and that passing
+    arrs= works without pad()."""
+    model = _clouds(ref, mie_dir)
+    state = model.state(ref['T'][..., ::-1], ref['z_0'][..., ::-1],
+                        ref['zq_0'], ref['P_lev'], ref['g_lev'][..., ::-1])
+    for call in (model, model.cell_sums):
+        with pytest.raises(RuntimeError, match=r'pad\(lo, total\)'):
+            call(state, 0, 2)
+    arrs = _clouds(ref, mie_dir).pad(0, 4)
+    assert model(state, 0, 2, arrs)[0].shape[-1] == 2

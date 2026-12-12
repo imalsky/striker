@@ -965,11 +965,22 @@ class TableOpacity:
           logP: log10 pressure nodes [Pa] (an opacity.OpacityTable's
             pressures_log10).
           dtype: Precision of the padded tables and nodes.
+
+        Raises:
+          ValueError: If the table is not 3-D, or T or logP is not finite and
+            strictly ascending with one value per row of the table's first or
+            second axis (the lookup brackets them by binary search, so
+            another order gives wrong values, not an error).
         """
+        shape = np.shape(table)
+        if len(shape) != 3:
+            raise ValueError(f'table must be (nT, nP, nw), not shape {shape}')
+        opacity_lookup.check_ascending('T', T, shape[0])
+        opacity_lookup.check_ascending('logP', logP, shape[1])
         self.table = table
         self.dtype = dtype
         self.T, self.logP = jnp.asarray(T, dtype), jnp.asarray(logP, dtype)
-        self.nw = np.shape(table)[-1]
+        self.nw = shape[-1]
 
     def pad(self, lo, total):
         """Returns the table padded along wavelength with its edge values.

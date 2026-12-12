@@ -16,7 +16,8 @@ import numpy as np
 import jax.numpy as jnp
 from jax import lax
 
-from striker.opacity.lookup import blend_bilinear, bracket_weight
+from striker.opacity.lookup import (blend_bilinear, bracket_weight,
+                                    check_ascending)
 from striker.utils import constants
 
 __all__ = ['PCAOpacity', 'GridOpacity']
@@ -42,6 +43,24 @@ def _check_abundance_rows(abundances, n_species, n_tonly):
             f'needs one ln mixing ratio row per species: {n_species} PCA '
             f'species and {n_tonly} T-only ones, {n_species + n_tonly} in '
             'all')
+
+
+def _check_tables(op, tonly):
+    """Raises ValueError unless the PCA tables agree in shape and logT
+    ascends: the lookups bracket logT by binary search and index the tables
+    by position, so a mismatch gives wrong values, not an error."""
+    coef, vec = np.shape(op['coefT']), np.shape(op['vec'])
+    if len(coef) != 4:
+        raise ValueError(f'op["coefT"] must be (S, c, nlay, nw), not {coef}')
+    if len(vec) != 3 or (vec[0], vec[2]) != (coef[0], coef[1]):
+        raise ValueError(
+            f'op["vec"] must be (S, nT, c) = ({coef[0]}, nT, {coef[1]}) to '
+            f'match op["coefT"] {coef}, not {vec}')
+    check_ascending('op["logT"]', op['logT'], vec[1])
+    if tonly is not None and np.shape(tonly)[1:] != (vec[1], coef[3]):
+        raise ValueError(
+            f'tonly must be (E, nT, nw) = (E, {vec[1]}, {coef[3]}) to match '
+            f'op["logT"] and op["coefT"], not {np.shape(tonly)}')
 
 
 class PCAOpacity:
@@ -96,10 +115,13 @@ class PCAOpacity:
             the S PCA ones.
 
         Raises:
-          ValueError: If the layer pressures are not positive and
-            ascending, or do not match the coefficients' layers, or
-            abundances does not have one row per species.
+          ValueError: If the tables' shapes do not agree (S species, c
+            components, nT temperatures, nw wavelengths), logT is not
+            finite and strictly ascending, the layer pressures are not
+            positive and ascending or do not match the coefficients' layers,
+            or abundances does not have one row per species.
         """
+        _check_tables(op, tonly)
         layer_pressure_pa = np.asarray(layer_pressure_pa, float)
         n_layer = np.shape(op['coefT'])[2]
         if layer_pressure_pa.shape != (n_layer,):
@@ -109,8 +131,10 @@ class PCAOpacity:
                 f'{layer_pressure_pa.shape}')
         if not (np.all(layer_pressure_pa > 0.0) and
                 np.all(np.diff(layer_pressure_pa) > 0.0)):
-            raise ValueError('layer_pressure_pa must be positive and '
-                             'ascending [Pa]; check the unit (bar x 1e5)')
+            raise ValueError(
+                'layer_pressure_pa must be positive and ascending [Pa]; '
+                f'check the unit (bar x 1e5): it runs from '
+                f'{layer_pressure_pa[0]:.3g} to {layer_pressure_pa[-1]:.3g}')
         self.coef = np.asarray(op['coefT'], dtype)
         self.vec = jnp.asarray(op['vec'], dtype)
         self.logT = jnp.asarray(op['logT'], dtype)
