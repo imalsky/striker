@@ -23,7 +23,7 @@ class Diagnostics(NamedTuple):
       top_above_zmax: int32, 1 if the state's top level is above
         zmax_ratio * r_planet (the pair superset may miss pairs), else 0.
       temperature_outside_range: int32, the cells whose temperature is
-        outside Emission3D's temperature_range. Its kernel path sizes the
+        outside Emission3D's temperature_range, or NaN. Its kernel path sizes the
         table-row budget for that range, and a call over the budget gives
         NaN; the count can be nonzero without a NaN. 0 without a range and
         in Transmission3D.

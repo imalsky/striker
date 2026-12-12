@@ -5,6 +5,8 @@ for bit (the column flux under jit to a float64 rounding: XLA turns the division
 multiplication), and equal under jit, vmap and lax.map over vmap. The supported() checks decide from the arrays'
 device. Skipped without a GPU.
 """
+import ctypes
+import gc
 import types
 
 import jax
@@ -269,3 +271,124 @@ def test_supported_follows_the_arrays_device(limb_case, column_case):
         jax.jit(lambda t, x: seen.append((column_cuda.supported(t, x), column_kernel.supported(t, x))) or t)(
             cpu_t, cpu_table)
     assert seen == [(True, True), (False, False)]
+
+
+def _edge_tables(rows, rng):
+    """A limb table and a column table with at least rows rows (of nT x nP)."""
+    n_t = -(-rows // NP_NODES)
+    limb_tab = jnp.asarray(_table(rng, (n_t, NP_NODES, NW_PAD)))
+    nodes = _column_sample(rng)['tab']
+    column_tab = (*nodes[:3], jnp.asarray(_table(rng, (n_t, NP_NODES, NW)) - 5.0))
+    return limb_tab, column_tab
+
+
+def test_row_budget_counts_the_static_shared_memory():
+    """Checks that a budget which fits a block's shared memory only without the kernels' static arrays gives
+    Unsupported (not a driver error), and that the largest budget which fits runs and agrees with a small one.
+    One row more than smem_max // row_bytes does not fit even without them, so this window is device independent."""
+    ordinal = jax.devices()[0].local_hardware_id
+    limb_mod = _cuda.module(limb_cuda._SOURCE, limb_cuda._NAMES, ordinal)
+    row_bytes = (limb_cuda._WAVE + 1) * 4
+    window = limb_mod.smem_max // row_bytes  # fits as dynamic memory alone
+    fits = window - 3  # 3 rows (204 bytes) leave room for the kernels' static arrays (128 and 192 bytes)
+    rng = np.random.default_rng(5)
+    limb_tab, column_tab = _edge_tables(window, rng)
+    lc, cc = _limb_sample(rng, limb_tab), _column_sample(rng, column_tab)
+    with pytest.raises(limb_cuda.Unsupported, match='static arrays'):
+        _limb_ffi(lc, lc['tav'], lc['wts'], max_table_rows=window)
+    with pytest.raises(column_cuda.Unsupported, match='static arrays'):
+        _column_ffi(cc, cc['dl'], cc['ts'], max_table_rows=window)
+    for name, run in (('limb', lambda rows: _limb_ffi(lc, lc['tav'], lc['wts'], max_table_rows=rows)),
+                      ('column', lambda rows: _column_ffi(cc, cc['dl'], cc['ts'], max_table_rows=rows))):
+        assert _same(run(fits), run(400)), name
+
+
+def _static_shared(function):
+    """The static shared memory of a kernel (CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES), bytes."""
+    size = ctypes.c_int()
+    _cuda.check(_cuda.driver().cuFuncGetAttribute(ctypes.byref(size), 1, function), 'static shared memory')
+    return size.value
+
+
+def test_eager_kernels_count_the_static_shared_memory(limb_case, column_case, monkeypatch):
+    """As the FFI test above, for LimbKernel.sums and column_cuda.start, whose row count is read from the
+    device: the block's limit is lowered to just under what the used rows and the static arrays need."""
+    ordinal = jax.devices()[0].local_hardware_id
+    c, cc = limb_case, column_case
+    n_p = cc['tab'][3].shape[1]
+    n_used = int(column_cuda._inputs(cc['bracket'], cc['dl'], cc['ts'], cc['tab'][2], cc['weight'],
+                                     cc['real'], n_p=n_p, n_nodes=NT_NODES * NP_NODES)[4])
+    column_mod = _cuda.module(column_cuda._SOURCE, column_cuda._NAMES, ordinal)
+    need = _cuda.tile_bytes(n_used, column_cuda._WAVE, column_cuda._THREADS) + _static_shared(
+        column_mod.fn['column_partial'])
+    args = (cc['bracket'], cc['dl'], cc['ts'], cc['tab'], cc['weight'], cc['real'], cc['solid'])
+    monkeypatch.setattr(column_mod, 'smem_max', need)
+    column_cuda.start(*args).result()
+    monkeypatch.setattr(column_mod, 'smem_max', need - 1)
+    with pytest.raises(column_cuda.Unsupported, match='static arrays'):
+        column_cuda.start(*args)
+
+    limb_mod = _cuda.module(limb_cuda._SOURCE, limb_cuda._NAMES, ordinal)
+    kernel = limb_cuda.LimbKernel(c['idx'], c['wts'], c['first'], c['area2'], LIMB_NL, LIMB_NT,
+                                  NT_NODES * NP_NODES, jax.devices()[0])
+    try:
+        call = lambda: kernel.sums(c['tab'], c['prep'], c['tav'], c['pref'], c['x0'], NW)
+        call()
+        n_used = int(kernel.n_used.read(np.zeros(1, np.int32))[0])
+        need = _cuda.tile_bytes(n_used, limb_cuda._WAVE, limb_cuda._THREADS) + _static_shared(
+            limb_mod.fn['limb_partial'])
+        monkeypatch.setattr(limb_mod, 'smem_max', need)
+        call()
+        monkeypatch.setattr(limb_mod, 'smem_max', need - 1)
+        with pytest.raises(limb_cuda.Unsupported, match='static arrays'):
+            call()
+    finally:
+        kernel.close()
+
+
+def test_a_launch_just_over_48_kib_with_the_static_arrays_runs(limb_case, column_case):
+    """Checks the opt-in to more than 48 KiB of shared memory, which the static arrays count against: with 721
+    rows the dynamic part alone is under 48 KiB and the total is over (the launch failed before the opt-in
+    counted them)."""
+    lc, cc = limb_case, column_case
+    for rows in (721, 722):
+        assert _same(_limb_ffi(lc, lc['tav'], lc['wts'], max_table_rows=rows),
+                     _limb_ffi(lc, lc['tav'], lc['wts'], max_table_rows=400))
+        assert _same(_column_ffi(cc, cc['dl'], cc['ts'], max_table_rows=rows),
+                     _column_ffi(cc, cc['dl'], cc['ts'], max_table_rows=400))
+
+
+def test_column_workspaces_do_not_accumulate(column_case, monkeypatch):
+    """Checks that the idle workspace is one per device: a larger launch replaces it (freeing the old buffers),
+    a smaller one reuses it, and a Pending dropped without result() gives its workspace back."""
+    c = column_case
+    ordinal = jax.devices()[0].local_hardware_id
+
+    def run(ncol, take_result=True):
+        monkeypatch.setitem(globals(), 'COL_NCOL', ncol)
+        x = _column_sample(np.random.default_rng(ncol), c['tab'])
+        pending = column_cuda.start(x['bracket'], x['dl'], x['ts'], x['tab'], x['weight'], x['real'], x['solid'])
+        return pending.result() if take_result else pending
+
+    run(5)
+    small = column_cuda._IDLE[ordinal]
+    run(600)
+    large = column_cuda._IDLE[ordinal]
+    assert large is not small and small.partial.ptr == 0 and small.total.ptr == 0
+    assert large.partial.nbytes > small.partial.nbytes
+    run(5)
+    assert column_cuda._IDLE[ordinal] is large
+    run(300, take_result=False)  # dropped: the finalizer waits for the kernels, then returns the workspace
+    gc.collect()
+    assert column_cuda._IDLE[ordinal] is large
+
+
+def test_column_entry_points_refuse_wavelengths_that_do_not_match_the_table(column_case):
+    """Checks that a wavelength array shorter than the opacity table's last axis is refused (the kernels read
+    the scale and x0 of every opacity wavelength)."""
+    c = column_case
+    short = (*c['tab'][:2], c['tab'][2][:-3], c['tab'][3])
+    with pytest.raises(ValueError, match='wavelengths'):
+        _column_ffi({**c, 'tab': short}, c['dl'], c['ts'])
+    with pytest.raises(ValueError, match='wavelengths'):
+        column_cuda.start(c['bracket'], c['dl'], c['ts'], short, c['weight'], c['real'], c['solid'])

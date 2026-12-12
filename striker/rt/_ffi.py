@@ -144,7 +144,12 @@ def _ensure_registered():
         if _registered:
             return
         # The backend must exist before the driver path binds its context.
-        if jax.devices()[0].platform != 'gpu':
+        # (Not jax.devices()[0]: with JAX_PLATFORMS=cpu,cuda that is a CPU.)
+        try:
+            has_gpu = bool(jax.devices('gpu'))
+        except RuntimeError:  # no GPU backend in this process
+            has_gpu = False
+        if not has_gpu:
             raise FFIError('CUDA kernels in jit need a CUDA GPU backend; '
                            f'JAX runs on {jax.default_backend()!r}.')
         path = _build_library()
@@ -205,6 +210,17 @@ def launch(kernel,
     builds the handler (see the module docstring), which needs a C++
     compiler.
 
+    The launcher cannot check these counts against the kernel. Reading a
+    kernel's parameter list needs cuFuncGetParamInfo (CUDA 12.4 and later),
+    which older drivers lack, and the argument list is built from the call
+    alone. A call with too few operands, results or scalars makes the kernel
+    read garbage arguments; the tests launch every kernel of the package.
+    The counts must match the kernel's signature.
+
+    The first operand's device does not choose where the kernel runs: the
+    XLA program does, and the CUfunction belongs to one device's module.
+    Under jit the program must run on the device the module was loaded on.
+
     The module that holds the kernel must stay loaded while the compiled
     program can run (_cuda.module keeps its modules for the process). A
     compiled program holds the kernel's address, so it cannot be reused by
@@ -221,8 +237,9 @@ def launch(kernel,
             result, with the unbatched shapes. Contents are undefined
             unless the kernel writes them or zero_outputs is set.
         scalars: Ints passed to the kernel as int32 after the pointers.
-        shared_bytes: Dynamic shared memory per block, bytes. Above 48 KiB
-            the kernel needs _cuda.Module.allow_shared first.
+        shared_bytes: Dynamic shared memory per block, bytes. Where the
+            kernel's static and dynamic shared memory together exceed
+            48 KiB, the kernel needs _cuda.Module.allow_shared first.
         zero_outputs: Set every result to zero bytes before each launch
             sequence (once per call, not per batch element).
 

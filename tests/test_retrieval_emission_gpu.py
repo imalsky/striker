@@ -16,6 +16,7 @@ import pytest
 
 import analytic_emission as ae
 from striker.opacity import table
+from striker.retrieval import emission_kernels
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
 from striker.retrieval.grid import Grid
@@ -265,3 +266,10 @@ def test_a_bad_temperature_range_is_refused(atm, opac):
     for bad in ((2300.0, 700.0), (0.0, 1000.0), (700.0,), (700.0, np.nan)):
         with pytest.raises(ValueError, match='temperature_range'):
             _model(atm, opac, temperature_range=bad)
+
+
+def test_a_nan_temperature_counts_as_outside_the_range():
+    """Checks that a NaN cell is counted: it compares False to both ends, and the row budget does not hold for it."""
+    temperature = jnp.asarray([[[1000.0, jnp.nan, 3000.0, 500.0]]], jnp.float32)
+    assert int(emission_kernels.temperature_outside_range(temperature, (600.0, 2300.0))) == 3
+    assert int(emission_kernels.temperature_outside_range(temperature, None)) == 0

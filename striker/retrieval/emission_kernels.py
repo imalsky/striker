@@ -71,13 +71,16 @@ def temperature_outside_range(temperature, temperature_range):
       temperature_range: (t_min, t_max) [K], or None for no range.
 
     Returns:
-      int32 count of cells with T below t_min or above t_max (0 without a
-      range). The kernels' row budget holds only for a count of 0.
+      int32 count of cells with T below t_min or above t_max, or not a
+      number (0 without a range). The kernels' row budget holds only for a
+      count of 0.
     """
     if temperature_range is None:
         return jnp.zeros((), jnp.int32)
     low, high = (jnp.float32(t) for t in temperature_range)
-    return jnp.sum((temperature < low) | (temperature > high),
+    # Not (T < low) | (T > high): both are False for a NaN, which would count
+    # as inside.
+    return jnp.sum(~((temperature >= low) & (temperature <= high)),
                    dtype=jnp.int32)
 
 

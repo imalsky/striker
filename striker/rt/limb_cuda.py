@@ -46,8 +46,9 @@ class Unsupported(RuntimeError):
 
 def supported(model, clouds, deck, return_rays, table=None):
     """Whether LimbKernel runs for this limb_emission call: the opacity
-    table on a GPU, a model without Doppler, the log blend, float32, no
-    clouds, deck or returned rays, and the NVRTC wheel importable.
+    table on a GPU, a model without Doppler, a kappa blend in ln kappa
+    ('state' or 'log', not 'linear'), float32, no clouds, deck or returned
+    rays, and the NVRTC wheel importable.
 
     table is the opacity table array the kernels will read. Without it the
     default device decides, which is wrong for a table on another device (a
@@ -343,11 +344,12 @@ class LimbKernel:
                    ])
             n_used = int(self.n_used.read(np.zeros(1, np.int32))[0])
             smem = _cuda.tile_bytes(n_used, _WAVE, _THREADS)
-            if smem > self._mod.smem_max:
+            room = self._mod.max_dynamic_shared('limb_partial')
+            if smem > room:
                 raise Unsupported(
                     f'the limb uses {n_used} table rows: {smem} bytes of '
-                    f'shared memory, over the {self._mod.smem_max} a block '
-                    'has')
+                    f'shared memory, over the {room} a block has left after '
+                    'its static arrays')
             self._sums_buffers(nw)
             self.b_max.write(b_max)  # (b_max stays alive until the read)
             launch('limb_partial', (-(-nw // _WAVE), self.blocks), _THREADS,
@@ -390,10 +392,16 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     jax.jit, jax.vmap and jax.lax.map, with every input an operand.
 
     The same kernels as LimbKernel.sums on the same arrays: the results
-    agree bit for bit when the crossing layout is the model's. The sums run
-    on the table's device, or under a tracer on the default device. Each
-    call allocates its stencils (about 300 bytes per crossing, per vmapped
+    agree bit for bit when the crossing layout is the model's. Each call
+    allocates its stencils (about 300 bytes per crossing, per vmapped
     sample). The first call of the process builds the FFI launcher (rt/_ffi).
+
+    Device limit: the kernels are loaded on the table's device. Under jit,
+    vmap or lax.map the table is a tracer, which names no device, so they
+    are loaded on the default device (jax.default_device, else the first)
+    and the program must run there. With several GPUs, make the table's GPU
+    the default; under a default device that is not a GPU this raises
+    Unsupported, even if the table is on a GPU.
 
     A jit program cannot read how many table rows the call uses before it
     sizes the kernels' shared memory, so it is sized for max_table_rows. If
@@ -455,10 +463,11 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             f'is on {device or "several devices"}')
     mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
     smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS)
-    if smem > mod.smem_max:
+    if smem > mod.max_dynamic_shared('limb_partial'):
         raise Unsupported(
             f'{max_rows} table rows need {smem} bytes of shared memory, over '
-            f'the {mod.smem_max} a block has: pass max_table_rows')
+            f'the {mod.max_dynamic_shared("limb_partial")} a block has left '
+            'after its static arrays: pass max_table_rows')
     mod.allow_shared('limb_partial', smem)
 
     nl = area2.shape[0]

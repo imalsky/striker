@@ -222,7 +222,7 @@ code.
 - ``top_above_zmax``: 1 if the state's top level is above ``zmax_ratio *
   r_planet``. The pair superset may miss pairs. Raise ``zmax_ratio``.
 - ``temperature_outside_range``: the cells whose temperature is outside
-  ``Emission3D``'s ``temperature_range``. It sizes the CUDA kernels'
+  ``Emission3D``'s ``temperature_range``, or NaN. It sizes the CUDA kernels'
   table-row budget, and a call over the budget gives NaN. It is 0 without a
   range, and always 0 in ``Transmission3D``.
 
@@ -418,8 +418,8 @@ rows a call uses, so it is sized for a budget.
 temperature nodes that bracket the range, times every pressure node (the
 pressure is part of the state and has no range); without it the budget is
 every row. A call that uses more rows gives NaN, and
-``diagnostics.temperature_outside_range`` counts the cells outside the range
-(it can be nonzero without a NaN).
+``diagnostics.temperature_outside_range`` counts the cells outside the range,
+or NaN (it can be nonzero without a NaN).
 
 On the HAT-P-32b clear case (48 x 96 x 60 cells, 31783 wavelengths, one
 phase, float32, RTX 6000 Ada) a call takes 83 ms with the budget of

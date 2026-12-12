@@ -398,7 +398,7 @@ class Emission3D:
 
     def temperature_outside_range(self, state):
         """Counts the cells of a state whose temperature is outside
-        temperature_range.
+        temperature_range, or NaN.
 
         The kernel path's table-row budget holds for states inside the range
         only; a nonzero count means a call may have used more rows than the

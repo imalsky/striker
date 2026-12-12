@@ -7,7 +7,6 @@ Pallas kernel it replaces where NVRTC is available), with series for the
 thin-layer terms that would cancel in float32. start() launches eagerly;
 flux_ffi runs inside jax.jit and jax.vmap (XLA custom calls, rt/_ffi.py).
 """
-import collections
 import ctypes
 import functools
 import weakref
@@ -72,37 +71,85 @@ def _inputs(bracket, dl, temperature_solve, wavelength, weight, real, *, n_p,
             scale, x0)
 
 
+def _count_columns(temperature_solve, weight, tab):
+    """The number of columns of the temperatures (..., ntau).
+
+    Raises:
+        ValueError: If weight does not have one entry per column, or the
+            table's wavelengths are not as many as its opacity table's.
+    """
+    ncol = int(np.prod(temperature_solve.shape[:-1]))
+    if np.size(weight) != ncol:
+        raise ValueError(
+            f'weight {np.shape(weight)} has {np.size(weight)} entries; the '
+            f'temperatures {temperature_solve.shape} have {ncol} columns')
+    if np.shape(tab[2]) != (tab[3].shape[2],):
+        raise ValueError(
+            f'the table has {tab[3].shape[2]} wavelengths in its opacities '
+            f'but wavelengths of shape {np.shape(tab[2])}; the kernels read '
+            'one per opacity')
+    return ncol
+
+
 class _Workspace:
-    """The partial and total sums' buffers of one launch."""
+    """The partial and total sums' buffers of a launch."""
 
-    def __init__(self, n_blocks, nw):
-        self.partial = _cuda.Buffer(n_blocks * nw * 8)
-        self.total = _cuda.Buffer(nw * 8)
+    def __init__(self, partial_bytes, total_bytes):
+        self.partial = _cuda.Buffer(partial_bytes)
+        self.total = _cuda.Buffer(total_bytes)
 
-
-# Idle workspaces by (device ordinal, blocks, wavelengths), kept for the
-# process so that a launch allocates nothing; a Pending holds one until its
-# result is read or it is dropped. Reuse is safe once a workspace is back:
-# every launch on a device runs on one stream, in order. (No lock: list
-# append and pop are atomic, and the return also runs from finalizers.)
-_IDLE = collections.defaultdict(list)
+    def free(self):
+        self.partial.free()
+        self.total.free()
 
 
-def _take_workspace(key):
-    try:
-        return _IDLE[key].pop()
-    except IndexError:
-        return _Workspace(*key[1:])
+# The idle workspace of each device (device ordinal -> _Workspace), kept for
+# the process so that a launch allocates nothing: one per device, replaced
+# when a launch needs larger buffers, so the memory does not grow with the
+# shapes launched. A Pending holds one until its result is read or it is
+# dropped. Reuse is safe once a workspace is back: every launch on a device
+# runs on one stream, in order, and _give_back waits for it. (No lock: dict
+# pop and setdefault are atomic, and the return also runs from finalizers.)
+_IDLE = {}
+
+
+def _take_workspace(ordinal, n_blocks, nw):
+    """An idle workspace of the device with room for n_blocks x nw sums, or
+    a new one. The device's context must be bound."""
+    partial_bytes, total_bytes = n_blocks * nw * 8, nw * 8
+    ws = _IDLE.pop(ordinal, None)
+    if ws is not None:
+        if (ws.partial.nbytes >= partial_bytes and
+                ws.total.nbytes >= total_bytes):
+            return ws
+        partial_bytes = max(partial_bytes, ws.partial.nbytes)
+        total_bytes = max(total_bytes, ws.total.nbytes)
+        ws.free()
+    return _Workspace(partial_bytes, total_bytes)
+
+
+def _give_back(ordinal, workspace, keep):
+    """Waits for the launches that use workspace and keep (the JAX inputs
+    they read), then makes workspace the device's idle one: a second idle
+    workspace is freed."""
+    _cuda.bind(ordinal)
+    _cuda.synchronize()
+    if _IDLE.setdefault(ordinal, workspace) is not workspace:
+        workspace.free()
 
 
 class Pending:
     """Launched column kernels; result() waits for them, once."""
 
-    def __init__(self, key, workspace, nw, solid, keep):
+    def __init__(self, ordinal, workspace, nw, solid, keep):
         self._ws, self._nw, self._solid = workspace, nw, solid
-        self._keep = keep  # inputs the kernels read until they finish
-        self._ordinal = key[0]
-        self._release = weakref.finalize(self, _IDLE[key].append, workspace)
+        self._ordinal = ordinal
+        # keep: inputs the kernels read until they finish; the finalizer
+        # holds them, so a dropped Pending frees nothing before the kernels
+        # end. (Not at exit: the context may be gone.)
+        self._release = weakref.finalize(self, _give_back, ordinal, workspace,
+                                         keep)
+        self._release.atexit = False
 
     def result(self):
         """(nw,) float64 thermal flux of the visible disc, W m^-2 Hz^-1
@@ -115,7 +162,6 @@ class Pending:
             raise RuntimeError('this column_cuda result was already taken')
         _cuda.bind(self._ordinal)
         out = self._ws.total.read(np.empty(self._nw, np.float64))
-        self._keep = None
         self._release()
         return out * np.pi / self._solid
 
@@ -143,14 +189,12 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
     Raises:
         Unsupported: if the table rows the columns use do not fit in a
             block's shared memory.
-        ValueError: if weight does not have one entry per column.
+        ValueError: if weight does not have one entry per column, or the
+            table's wavelengths do not match its opacities.
     """
     n_t, n_p, nw = tab[3].shape
     ntau = temperature_solve.shape[-1]
-    ncol = int(np.prod(temperature_solve.shape[:-1]))
-    if np.size(weight) != ncol:
-        raise ValueError(f'weight has {np.size(weight)} columns; the '
-                         f'temperatures have {ncol}')
+    ncol = _count_columns(temperature_solve, weight, tab)
     device = next(iter(tab[3].devices()))
     mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
     arrays = _inputs(bracket, dl, temperature_solve, tab[2], weight, real,
@@ -159,14 +203,14 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
     n_used_array = n_used
     n_used = int(n_used)  # waits for _inputs
     smem = _cuda.tile_bytes(n_used, _WAVE, _THREADS)
-    if smem > mod.smem_max:
-        raise Unsupported(f'the columns use {n_used} table rows: {smem} '
-                          f'bytes of shared memory, over the {mod.smem_max} '
-                          'a block has')
+    if smem > mod.max_dynamic_shared('column_partial'):
+        raise Unsupported(
+            f'the columns use {n_used} table rows: {smem} bytes of shared '
+            f'memory, over the {mod.max_dynamic_shared("column_partial")} a '
+            'block has left after its static arrays')
     _cuda.bind(device.local_hardware_id)
     n_blocks = -(-ncol // _THREADS)
-    key = (device.local_hardware_id, n_blocks, nw)
-    ws = _take_workspace(key)
+    ws = _take_workspace(device.local_hardware_id, n_blocks, nw)
     jax.block_until_ready((arrays, tab[3]))
     i32, ptr = ctypes.c_int, _cuda.ptr
     mod.launch('column_partial', (-(-nw // _WAVE), n_blocks), _THREADS, smem, [
@@ -189,7 +233,8 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
                [ptr(ws.partial),
                 ptr(ws.total),
                 i32(n_blocks), i32(nw)])
-    return Pending(key, ws, nw, float(solid), (arrays, tab[3]))
+    return Pending(device.local_hardware_id, ws, nw, float(solid),
+                   (arrays, tab[3]))
 
 
 def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
@@ -198,9 +243,15 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
     table, as XLA custom calls: usable inside jax.jit, jax.vmap and
     jax.lax.map, with every input an operand.
 
-    The same kernels as start() on the same arrays (the same bits). They run
-    on the table's device, or under a tracer on the default device. The
-    first call of the process builds the FFI launcher (rt/_ffi).
+    The same kernels as start() on the same arrays (the same bits). The first
+    call of the process builds the FFI launcher (rt/_ffi).
+
+    Device limit: the kernels are loaded on the table's device. Under jit,
+    vmap or lax.map the table is a tracer, which names no device, so they
+    are loaded on the default device (jax.default_device, else the first)
+    and the program must run there. With several GPUs, make the table's GPU
+    the default; under a default device that is not a GPU this raises
+    Unsupported, even if the table is on a GPU.
 
     A jit program cannot read how many table rows the columns use before it
     sizes the kernels' shared memory, so it is sized for max_table_rows. If
@@ -234,10 +285,7 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
     """
     n_t, n_p, nw = tab[3].shape
     n_nodes, ntau = n_t * n_p, temperature_solve.shape[-1]
-    ncol = int(np.prod(temperature_solve.shape[:-1]))
-    if np.size(weight) != ncol:
-        raise ValueError(f'weight has {np.size(weight)} columns; the '
-                         f'temperatures have {ncol}')
+    ncol = _count_columns(temperature_solve, weight, tab)
     if temperature_solve.dtype != jnp.float32 or tab[3].dtype != jnp.float32:
         raise ValueError('temperature_solve and the table must be float32; '
                          f'they are {temperature_solve.dtype} and '
@@ -257,10 +305,11 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
             f'is on {device or "several devices"}')
     mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
     smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS)
-    if smem > mod.smem_max:
+    if smem > mod.max_dynamic_shared('column_partial'):
         raise Unsupported(
             f'{max_rows} table rows need {smem} bytes of shared memory, over '
-            f'the {mod.smem_max} a block has: pass max_table_rows')
+            f'the {mod.max_dynamic_shared("column_partial")} a block has '
+            'left after its static arrays: pass max_table_rows')
     mod.allow_shared('column_partial', smem)
     corner, cell, iface, rows, n_used, disc_weight, scale, x0 = _inputs(
         bracket, dl, temperature_solve, tab[2], weight, real, n_p=n_p,

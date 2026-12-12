@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "xla/ffi/api/c_api.h"
@@ -77,15 +78,18 @@ Driver LoadDriver() {
     d.error = std::string("cannot load ") + kDriverLibrary;
     return d;
   }
-  d.launch = reinterpret_cast<decltype(d.launch)>(
-      dlsym(lib, "cuLaunchKernel"));
-  d.memset_async = reinterpret_cast<decltype(d.memset_async)>(
-      dlsym(lib, "cuMemsetD8Async"));
-  d.error_string = reinterpret_cast<decltype(d.error_string)>(
-      dlsym(lib, "cuGetErrorString"));
-  if (!d.launch || !d.memset_async || !d.error_string) {
-    d.error =
-        std::string(kDriverLibrary) + " lacks a function the launcher uses";
+  const char* missing = nullptr;
+  auto find = [&](auto* slot, const char* name) {
+    *slot = reinterpret_cast<std::remove_reference_t<decltype(*slot)>>(
+        dlsym(lib, name));
+    if (*slot == nullptr && missing == nullptr) missing = name;
+  };
+  find(&d.launch, "cuLaunchKernel");
+  find(&d.memset_async, "cuMemsetD8Async");
+  find(&d.error_string, "cuGetErrorString");
+  if (missing != nullptr) {
+    d.error = std::string(kDriverLibrary) + " lacks " + missing +
+              ", which the launcher uses; update the NVIDIA driver";
   }
   return d;
 }
@@ -348,7 +352,9 @@ extern "C" XLA_FFI_Error* LaunchKernel(XLA_FFI_CallFrame* frame) {
   std::vector<XLA_FFI_Buffer*> bufs;
   for (int64_t i = 0; i < frame->args.size; ++i) {
     if (frame->args.types[i] != XLA_FFI_ArgType_BUFFER) {
-      return Invalid(api, "operand " + std::to_string(i) + " is not a buffer");
+      return Invalid(api, "operand " + std::to_string(i) +
+                              " is not a buffer (argument type " +
+                              std::to_string(frame->args.types[i]) + ")");
     }
     bufs.push_back(static_cast<XLA_FFI_Buffer*>(frame->args.args[i]));
   }

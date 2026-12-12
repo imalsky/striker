@@ -15,11 +15,13 @@ import jax
 import numpy as np
 
 KERNELS = pathlib.Path(__file__).parent / 'kernels'
-# Dynamic shared memory a launch may use without opting in, bytes.
+# Shared memory (static and dynamic together) a launch may use without
+# opting in, bytes.
 BYTES_FREE_SHARED = 48 * 1024
 _NVRTC_LIBRARY = 'libnvrtc.so.12'  # inside the nvidia-cuda-nvrtc wheel
 # Which operations fuse sets the result's bits: the default, stated.
 _NVRTC_OPTIONS = (b'-std=c++17', b'--fmad=true')
+_ATTR_STATIC_SHARED = 1  # CUfunction_attribute SHARED_SIZE_BYTES
 _ATTR_MAX_DYNAMIC_SHARED = 8  # CUfunction_attribute
 _ATTR_CC_MAJOR, _ATTR_CC_MINOR = 75, 76  # CUdevice_attribute
 _ATTR_MAX_SHARED_OPTIN = 97  # CUdevice_attribute
@@ -91,6 +93,7 @@ def driver():
     cu.cuModuleLoadData.argtypes = [ctypes.POINTER(vp), ctypes.c_char_p]
     cu.cuModuleGetFunction.argtypes = [ctypes.POINTER(vp), vp, ctypes.c_char_p]
     cu.cuFuncSetAttribute.argtypes = [vp, i32, i32]
+    cu.cuFuncGetAttribute.argtypes = [ctypes.POINTER(i32), i32, vp]
     cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(u64), ctypes.c_size_t]
     cu.cuMemFree_v2.argtypes = [u64]
     cu.cuMemcpyHtoDAsync_v2.argtypes = [u64, vp, ctypes.c_size_t, vp]
@@ -168,9 +171,13 @@ def cubin(source, arch):
     nv = ctypes.CDLL(str(lib))
     nv.nvrtcGetErrorString.restype = ctypes.c_char_p
     prog = ctypes.c_void_p()
-    if nv.nvrtcCreateProgram(ctypes.byref(prog), source.read_text().encode(),
-                             source.name.encode(), 0, None, None):
-        raise RuntimeError(f'NVRTC could not create a program of {source}')
+    created = nv.nvrtcCreateProgram(ctypes.byref(prog),
+                                    source.read_text().encode(),
+                                    source.name.encode(), 0, None, None)
+    if created:
+        raise RuntimeError(
+            f'NVRTC could not create a program of {source}: '
+            f'{nv.nvrtcGetErrorString(created).decode()} (error {created})')
     try:
         opts = (f'-arch=sm_{arch}'.encode(),) + _NVRTC_OPTIONS
         res = nv.nvrtcCompileProgram(prog, len(opts),
@@ -192,8 +199,9 @@ def cubin(source, arch):
 
 
 class Module:
-    """A kernel file's kernels on one device: fn[name] and the device's
-    shared memory per block (smem_max, bytes).
+    """A kernel file's kernels on one device: fn[name], the device's shared
+    memory per block (smem_max, bytes) and each kernel's static shared memory
+    (static_shared[name], bytes), which counts against smem_max.
 
     Args:
         source: pathlib.Path of the kernel file.
@@ -221,18 +229,33 @@ class Module:
             f'loading {source.name}')
         self._shared_allowed = {}
         self.fn = {}
+        self.static_shared = {}
         for name in names:
             fn = ctypes.c_void_p()
             check(cu.cuModuleGetFunction(ctypes.byref(fn), module,
                                          name.encode()), name)
             self.fn[name] = fn
+            static = ctypes.c_int()
+            check(
+                cu.cuFuncGetAttribute(ctypes.byref(static),
+                                      _ATTR_STATIC_SHARED, fn),
+                f'static shared memory of {name}')
+            self.static_shared[name] = static.value
+
+    def max_dynamic_shared(self, name):
+        """The most dynamic shared memory a launch of kernel name may ask
+        for, bytes: the block's limit less the kernel's static shared
+        memory."""
+        return self.smem_max - self.static_shared[name]
 
     def allow_shared(self, name, smem):
         """Lets kernel name use smem bytes of dynamic shared memory per
-        block (a launch above 48 KiB needs this first). The limit only
+        block (a launch needs this first when the kernel's static and
+        dynamic shared memory together exceed 48 KiB). The limit only
         grows, so a launch compiled earlier into a jit program (rt/_ffi.py)
         stays valid after a smaller eager one."""
-        if smem > max(self._shared_allowed.get(name, 0), BYTES_FREE_SHARED):
+        free = BYTES_FREE_SHARED - self.static_shared[name]
+        if smem > max(self._shared_allowed.get(name, 0), free):
             bind(self.ordinal)
             check(
                 driver().cuFuncSetAttribute(self.fn[name],
@@ -242,7 +265,7 @@ class Module:
 
     def launch(self, name, grid, block, smem, args):
         """Launches kernel name on a (gx, gy) grid of block threads with
-        smem bytes of dynamic shared memory (opting in above 48 KiB); args
+        smem bytes of dynamic shared memory (opting in where needed); args
         are ctypes values in the kernel's order."""
         self.allow_shared(name, smem)
         argv = (ctypes.c_void_p * len(args))(

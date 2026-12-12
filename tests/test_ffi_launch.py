@@ -220,3 +220,16 @@ def test_no_gpu_error():
     with pytest.raises(_ffi.FFIError, match='need a CUDA GPU backend'):
         _ffi.launch(1, (1,), (1,), (jnp.ones(1),),
                     (jax.ShapeDtypeStruct((1,), jnp.float32),))
+
+
+@on_gpu
+def test_registration_finds_a_gpu_that_is_not_the_first_device(monkeypatch):
+    """Checks that the handler registers when jax.devices() lists the CPU first (JAX_PLATFORMS=cpu,cuda)."""
+    # pylint: disable=protected-access
+    devices = jax.devices
+    monkeypatch.setattr(jax, 'devices', lambda backend=None: devices('cpu' if backend is None else backend))
+    for name in ('_registered', '_session', '_library'):  # put back after the registration below
+        monkeypatch.setattr(_ffi, name, getattr(_ffi, name))
+    monkeypatch.setattr(_ffi, '_registered', False)
+    _ffi._ensure_registered()
+    assert _ffi._registered
