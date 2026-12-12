@@ -9,6 +9,7 @@ import test_round11_rt as r11
 from striker import opacity, results, spectra
 from striker.atmosphere import clouds
 from striker.rt import fast_transit as ft
+from striker.rt import flux
 from striker.rt import raystrike
 from striker.utils import interp, spectral
 
@@ -223,3 +224,11 @@ def test_raystrike_takes_pressure_products_in_float64(shell):
         ft.ds_from_alt(alt), np.asarray(tab.wavelength_um) * 1e-6, tab,
         tab.log10_kappa, 90.0, 270.0, shell=shell)
     assert all(np.isfinite(np.asarray(t)).all() for t in tau)
+
+
+def test_latitude_dphi_has_one_weight_per_latitude():
+    """One latitude gave two weights (both ends were built), shape (2,)."""
+    for lat in ([10.0], [-30.0, 30.0], [-60.0, 0.0, 60.0]):
+        dphi = np.asarray(flux.latitude_dphi(np.array(lat)))
+        assert dphi.shape == (len(lat),)
+        np.testing.assert_allclose(dphi.sum(), np.pi, rtol=1e-12)

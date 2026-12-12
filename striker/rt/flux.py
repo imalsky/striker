@@ -156,7 +156,9 @@ def latitude_dphi(lat):
         (nlat,) dphi [radians].
     """
     lat_rad = jnp.radians(jnp.asarray(lat))
-
+    if lat_rad.size == 1:
+        # One latitude spans the whole limb.
+        return jnp.full((1,), jnp.pi, lat_rad.dtype)
     first = (0.5 * (lat_rad[0] + lat_rad[1]) + jnp.pi / 2.0)[None]
     middle = 0.5 * (lat_rad[2:] - lat_rad[:-2])
     last = (jnp.pi / 2.0 - 0.5 * (lat_rad[-1] + lat_rad[-2]))[None]
