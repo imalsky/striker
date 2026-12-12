@@ -1208,6 +1208,22 @@ def _doppler_edge(opacity, u, v, r_top, rotation_period_days, doppler, wind,
             int(np.ceil(shift / (lnw[-1] - lnw[-2]))))
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class _EmittingGeometry:
+    """One phase's emitting geometry, computed beforehand by phase_curve for
+    all its phases at once. A class of its own, so that a tuple a user passes
+    as emitting_radius is read as radii, as a list is.
+
+    Attributes:
+        radii: (nw,) emitting radius [m].
+        limb: (nw,) limb sums, or None.
+        rays: The limb rays, or None.
+    """
+    radii: np.ndarray
+    limb: object = None
+    rays: object = None
+
+
 def _r_emit(atmosphere,
             opacity,
             r_star,
@@ -1226,8 +1242,8 @@ def _r_emit(atmosphere,
 
     table_key: _table_fingerprint(opacity), if already computed.
 
-    emitting_radius may also be a tuple (radii, limb[, rays]) computed
-    beforehand (phase_curve does, for all phases at once).
+    emitting_radius may also be an _EmittingGeometry computed beforehand
+    (phase_curve does, for all phases at once).
 
     Raises:
         ValueError: If emitting_radius is an array that is not (nw,) finite
@@ -1250,13 +1266,22 @@ def _r_emit(atmosphere,
         radii, limb = res[0], res[1]
         return (radii[0], None if limb is None else limb[0],
                 res[2][0] if return_rays else None)
-    if isinstance(emitting_radius, tuple):
-        return tuple(emitting_radius) + (None,) * (3 - len(emitting_radius))
+    if isinstance(emitting_radius, _EmittingGeometry):
+        return (emitting_radius.radii, emitting_radius.limb,
+                emitting_radius.rays)
     r = np.asarray(emitting_radius, float)
-    if r.shape != (nw,) or not np.all(np.isfinite(r) & (r > 0)):
-        raise ValueError(f'emitting_radius as radii must be ({nw},) finite, '
-                         f'positive values [m], not shape {r.shape}')
+    if r.shape != (nw,):
+        raise ValueError(f'emitting_radius as radii must have shape ({nw},): '
+                         f'one radius [m] per wavelength, not {r.shape}')
+    _check_radii(r)
     return r.copy(), None, None
+
+
+def _check_radii(radii):
+    """Raises ValueError unless every emitting radius is finite and > 0."""
+    if not np.all(np.isfinite(radii) & (radii > 0)):
+        raise ValueError('emitting_radius as radii must be finite and '
+                         f'positive [m], not {radii.min()} ... {radii.max()}')
 
 
 def setup(atmosphere,
@@ -1359,7 +1384,8 @@ def setup(atmosphere,
     u = np.asarray(getattr(atmosphere, 'vel_ew', np.zeros_like(P)), float)
     v = np.asarray(getattr(atmosphere, 'vel_ns', np.zeros_like(P)), float)
     if np.any(P <= 0):
-        raise ValueError('atmosphere has P <= 0 cells')
+        raise ValueError('atmosphere has P <= 0 cells (minimum '
+                         f'{P.min():g} Pa); pressures must be positive')
     radius = r_planet + cell_widths(z).sum()
     incident_frac = incident_frac_grid(incident_frac, lat.size, lon.size)
     _check_spectrum_inputs(r_star, t_star, r_planet, radius, phase,
@@ -1803,8 +1829,8 @@ def scattering_solve(k_gas, cloud_sums, dl, temperature_solve, wl, phase,
     albedo and asymmetry are
 
         w0 = sum_c kappa_c albedo_c / kappa_total
-             (the gas absorbs; capped at 1 - 1e-6, where the two-stream
-             formulas are singular)
+             (the gas absorbs; capped at two_stream.W0_MAX = 1 - 1e-6,
+             where the two-stream formulas are singular)
         g0 = sum_c kappa_c albedo_c g_c / sum_c kappa_c albedo_c
              (opts.g0_weighting == 'scattering')
           or sum_c kappa_c g_c / kappa_total
@@ -1831,7 +1857,8 @@ def scattering_solve(k_gas, cloud_sums, dl, temperature_solve, wl, phase,
     """
     k_ext, k_sca, g_sum = cloud_sums
     k_tot = k_gas + k_ext
-    w0 = jnp.minimum(k_sca / jnp.where(k_tot > 0, k_tot, 1.0), 1.0 - 1e-6)
+    w0 = jnp.minimum(k_sca / jnp.where(k_tot > 0, k_tot, 1.0),
+                    two_stream.W0_MAX)
     weight = k_sca if opts.g0_weighting == 'scattering' else k_tot
     g0 = g_sum / jnp.where(weight > 0, weight, 1.0)
     return two_stream.two_stream((k_tot * dl).astype(temperature_solve.dtype),
@@ -2635,9 +2662,9 @@ def emission(atmosphere,
             'transit' the planet's silhouette at this phase (exact for an
             isothermal atmosphere); 'top' the top of the grid (too bright
             when the grid extends far above where the atmosphere turns
-            transparent); or an (nw,) array of radii [m]. emitting_radius_m
-            reports the radius the thermal flux is effectively spread
-            over.
+            transparent); or (nw,) finite, positive radii [m] as an array,
+            list or tuple. emitting_radius_m reports the radius the thermal
+            flux is effectively spread over.
         slant_sampling: True (default): each column's cells are taken where
             its line of sight actually crosses each level (latitude and
             longitude drift toward the sub-observer point with height;
@@ -2963,8 +2990,10 @@ def phase_curve(atmosphere,
 
     Raises:
         TypeError: If phase= is given (use phases=).
-        ValueError: If phases is empty or not one-dimensional; as
-            emission(), at any phase.
+        ValueError: If phases is empty or not one-dimensional, emitting_radius
+            is a string not in EMITTING_RADII or radii that are not finite
+            and positive or do not broadcast to (nphase, nw); as emission(),
+            at any phase.
     """
     if 'phase' in emission_kw:
         raise TypeError('phase_curve takes phases=[...] (a list of phases), '
@@ -2997,6 +3026,9 @@ def phase_curve(atmosphere,
     # The emitting radius for every phase at once: one transmission model
     # and one compile, not one per phase.
     radius = emission_kw.pop('emitting_radius', 'limb')
+    if isinstance(radius, str) and radius not in EMITTING_RADII:
+        raise ValueError(f'emitting_radius must be one of {EMITTING_RADII} or '
+                         f'an array of radii [m], not {radius!r}')
     nz = np.size(atmosphere.z)
     if (verbose and isinstance(radius, str) and radius == 'limb' and
             (phases.size >= 24 or nz >= 100)):
@@ -3044,14 +3076,22 @@ def phase_curve(atmosphere,
                 'phase_curve: emitting_radius=%r for %d phases took %.1f s; '
                 'now the disc', method, phases.size, geometry_seconds)
     else:
-        radii = np.broadcast_to(np.asarray(radius, float),
-                                (phases.size, np.size(opacity.lambdas)))
+        shape = (phases.size, np.size(opacity.lambdas))
+        try:
+            radii = np.broadcast_to(np.asarray(radius, float), shape)
+        except ValueError as err:
+            raise ValueError(
+                'emitting_radius as radii must broadcast to (nphase, nw) = '
+                f'{shape} [m] (a number, (nw,) or (nphase, nw)), not shape '
+                f'{np.shape(radius)}') from err
+        _check_radii(radii)
         limbs, rays = None, [None] * phases.size
         geometry_seconds = 0.0
-    # Per phase: (radii, limb sums or None, limb rays or None), as setup()
-    # takes them.
-    per_phase = [(r, None if limbs is None else limbs[k], rays[k])
-                 for k, r in enumerate(radii)]
+    # Per phase: the radii, limb sums and limb rays, as setup() takes them.
+    per_phase = [
+        _EmittingGeometry(r, None if limbs is None else limbs[k], rays[k])
+        for k, r in enumerate(radii)
+    ]
     if not (emission_kw.get('doppler') or emission_kw.get('full_solve') or
             emission_kw.get('clouds') or return_columns or
             emission_kw.get('slant_sampling', True)):
@@ -3086,7 +3126,7 @@ def phase_curve(atmosphere,
             tab = st.tab
             columns = None
             if return_columns:
-                columns = r[2] if r[2] is not None else False
+                columns = r.rays if r.rays is not None else False
             out.append(
                 _spectrum(st,
                           opacity,
@@ -3335,6 +3375,12 @@ def emission_contribution(atmosphere,
     # Doppler: leave out the table's unreliable end pixels (see emission).
     lo, hi = st.edge
     idx = idx[(idx >= lo) & (idx < st.wl.size - hi)]
+    if idx.size == 0:
+        raise ValueError(
+            f'no wavelength is left: every {wavelength_stride}-th of the '
+            f'{st.wl.size} wavelengths lies in the outer {lo} + {hi} that '
+            'Doppler shifts make unreliable; use a smaller '
+            'wavelength_stride or a wider opacity table')
     wl = st.wl[idx]
     nlat, nlon, ntau = st.P_full.shape
     if by == 'level':

@@ -53,6 +53,10 @@ DTAU_MAX = 30.0
 # small, and the exp(lambda dtau) terms are capped at exp(35) anyway.
 DTAU_MAX_SCATTERING = 1e6
 
+# Cap on the single-scattering albedo: w0 = 1 makes the two-stream formulas
+# singular (lambda = 0).
+W0_MAX = 1.0 - 1e-6
+
 
 def _solve_dtype(x):
     """float32 for a float32 array, float64 for anything else."""
@@ -199,16 +203,13 @@ def _tridiag_rows(top, odd, even, batch_shape, m):
         [top, body, jnp.zeros(batch_shape + (1,), body.dtype)], axis=-1)
 
 
-def _layer_optics(dtau, w0, g0, y1, y2):
+def _layer_optics(dtau, y1, y2):
     """Per-layer two-stream quantities from the Toon coefficients y1, y2.
-
-    w0 and g0 are not used: they enter only through y1 and y2.
 
     Returns:
         (lambdas, gamma, temp_e_val, exptrm_positive, exptrm_negative), each
         dtau's shape; the exponent of exptrm_positive is capped at 35.
     """
-    del w0, g0  # They enter through y1 and y2.
     lambdas = jnp.sqrt(jnp.abs(y1**2 - y2**2))
     gamma = y2 / (y1 + lambdas)
     temp_e_val = jnp.exp(-lambdas * dtau)
@@ -418,7 +419,7 @@ def _shortwave_system(dtau,
     the whole disc, cos(180 deg - phase).
 
     Returns:
-        (A2, B2, D2, E2, (temp_e_sw, gamma_sw, cpb_sw)): the system, and the
+        (A2, B2, D2, E2, (e3_sw, e4_sw, cp_sw)): the system, and the
         pieces its emergent flux needs.
     """
     # ---------------- shortwave (reflected) ----------------
@@ -599,8 +600,7 @@ def two_stream(dtau,
     dtau = jnp.asarray(dtau)
     dtype = _solve_dtype(dtau)
     dtau = dtau.astype(dtype)
-    # w0 = 1 makes the two-stream formulas singular (lambda = 0).
-    w0 = jnp.broadcast_to(jnp.minimum(jnp.asarray(w0, dtype), 1.0 - 1e-6),
+    w0 = jnp.broadcast_to(jnp.minimum(jnp.asarray(w0, dtype), W0_MAX),
                           dtau.shape)
     g0 = jnp.broadcast_to(jnp.clip(jnp.asarray(g0, dtype), -1.0, 1.0),
                           dtau.shape)
@@ -664,7 +664,7 @@ def two_stream(dtau,
     y1_lw = 2.0 - w0 * (1.0 + g0)
     y2_lw = w0 * (1.0 - g0)
     lambdas_lw, gamma_lw, temp_e_lw, exptrm_p_lw, exptrm_n_lw = _layer_optics(
-        dtau, w0, g0, y1_lw, y2_lw)
+        dtau, y1_lw, y2_lw)
 
     e1_lw = exptrm_p_lw + gamma_lw * temp_e_lw
     e2_lw = exptrm_p_lw - gamma_lw * temp_e_lw

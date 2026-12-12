@@ -317,7 +317,9 @@ def projected_area_weights(lat, lon, phase):
     # visible hemisphere: its sliver goes to its neighbour on the visible
     # side (dropping it made the weights jump when a centre crossed the
     # limb).
-    hidden = np.abs(centre - shift) > np.pi / 2 + 1e-12
+    # A single column covers the whole sphere, so some of it is always
+    # visible: it is never hidden.
+    hidden = (w_lon.size > 1) & (np.abs(centre - shift) > np.pi / 2 + 1e-12)
     nlon = w_lon.size
     for m in np.flatnonzero(hidden & (w_lon > 0)):
         towards = -1 if centre[m] - shift[m] > 0 else 1
