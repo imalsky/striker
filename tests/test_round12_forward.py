@@ -2,6 +2,7 @@
 import dataclasses
 import os
 import stat
+import types
 
 import jax
 import numpy as np
@@ -13,6 +14,7 @@ from striker import opacity, results, spectra
 from striker.atmosphere import clouds
 from striker.opacity import table as table_module
 from striker.rt import fast_transit as ft
+from striker.rt import emission
 from striker.rt import flux
 from striker.rt import raystrike
 from striker.rt import transmission
@@ -459,3 +461,15 @@ def test_opacity_table_accepts_list_log10_kappa(tmp_path):
     np.testing.assert_array_equal(listed.subset(stride=2).log10_kappa,
                                   tab.subset(stride=2).log10_kappa)
 
+
+def test_emission_doppler_edge_holds_a_shift_of_v_max():
+    """The emission edge trim took ln(1 + v_max / c), the redshift's: a
+    lookup at lambda (1 - v_max / c) from the first kept pixel fell off the
+    table (4 pixels short at R = 1e5 and 2000 km/s)."""
+    dln, v_max = 1e-5, 2000e3
+    lam = 1e-6 * np.exp(dln * np.arange(3000))
+    table = types.SimpleNamespace(lambdas=lam)
+    lo, hi = emission._doppler_edge(table, np.array([v_max]), np.zeros(1),
+                                    r11.R0, 1.0, True, True, False)
+    assert lam[lo] * (1 - v_max / r11.C) >= lam[0]
+    assert lam[-1 - hi] * (1 + v_max / r11.C) <= lam[-1]

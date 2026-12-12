@@ -1197,8 +1197,9 @@ def _doppler_edge(opacity, u, v, r_top, rotation_period_days, doppler, wind,
 
     A lookup shifted by up to v_max (the fastest wind plus the equatorial
     rotation speed at the top: a bound known before the run, the same for
-    every phase) can fall off the table within ln(1 + v_max / c) of either
-    end, where the table has no data.
+    every phase) can fall off the table within -ln(1 - v_max / c) of either
+    end, where the table has no data (the blue shift's, the larger of the
+    two, as fast_transit.doppler_pad).
     """
     if not doppler:
         return (0, 0)
@@ -1206,8 +1207,9 @@ def _doppler_edge(opacity, u, v, r_top, rotation_period_days, doppler, wind,
     if wind:
         v_max += float(np.sqrt(np.asarray(u)**2 + np.asarray(v)**2).max())
     if rotation:
-        v_max += 2 * np.pi * r_top / (rotation_period_days * 86400.0)
-    shift = np.log1p(v_max / constants.C)
+        v_max += 2 * np.pi * r_top / (rotation_period_days *
+                                      doppler_lib.SECONDS_PER_DAY)
+    shift = -np.log1p(-v_max / constants.C)
     lnw = np.log(np.asarray(opacity.lambdas, float))
     if lnw.size < 2 or shift == 0:
         return (0, 0)
