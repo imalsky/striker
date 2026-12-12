@@ -278,8 +278,10 @@ clamps that cannot raise an error inside jitted code.
 
 - ``doppler_over_vmax``: line-of-sight speeds above ``vmax``. Their shifts
   read past the padded wavelength edge. Raise ``DopplerSettings.vmax``.
-- ``top_above_zmax``: 1 if the state's top level is above ``zmax_ratio *
-  r_planet``. The pair superset may miss pairs. Raise ``zmax_ratio``.
+- ``top_above_zmax``: 1 if the state's top radius is above ``1 +
+  zmax_ratio`` times its bottom radius (``r_planet + altitude``; for a bottom
+  at 0, a top above ``zmax_ratio * r_planet``). The pair superset may miss
+  pairs. Raise ``zmax_ratio``.
 - ``temperature_outside_range``: the cells whose temperature is outside
   ``Emission3D``'s ``temperature_range``, or NaN. It sizes the CUDA kernels'
   table-row budget, and a call over the budget gives NaN. It is 0 without a

@@ -247,6 +247,10 @@ def test_diagnostics_count_the_clamps():
     assert int(diag.top_above_zmax) == 0
     high = _state(12, z_top=2.0e7)  # 0.23 r_planet > zmax_ratio 0.1
     assert int(model.model(high).diagnostics.top_above_zmax) == 1
+    # A top below zmax_ratio * r_planet over a bottom below 0: the rays
+    # tangent at the core's bottom reach pairs the superset does not hold.
+    deep = _state(12, alt=np.linspace(0.05, -0.6, 12) * R_P)
+    assert int(model.model(deep).diagnostics.top_above_zmax) == 1
 
 
 def _build(**kw):

@@ -20,8 +20,10 @@ class Diagnostics(NamedTuple):
       doppler_over_vmax: int32, the (phase, latitude, pair) line-of-sight
         speeds above the model's vmax (their shifts read past the padded
         wavelength edge).
-      top_above_zmax: int32, 1 if the state's top level is above
-        zmax_ratio * r_planet (the pair superset may miss pairs), else 0.
+      top_above_zmax: int32, 1 if the state's top radius is above
+        (1 + zmax_ratio) times its bottom radius, r_planet + altitude (for a
+        bottom at 0: a top above zmax_ratio * r_planet; the pair superset
+        may miss pairs), else 0.
       temperature_outside_range: int32, the cells whose temperature is
         outside Emission3D's temperature_range, or NaN. Its kernel path
         sizes the table-row budget for that range, and a call over the
