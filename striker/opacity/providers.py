@@ -118,8 +118,8 @@ class PCAOpacity:
           ValueError: If the tables' shapes do not agree (S species, c
             components, nT temperatures, nw wavelengths), logT is not
             finite and strictly ascending, the layer pressures are not
-            positive and ascending or do not match the coefficients' layers,
-            or abundances does not have one row per species.
+            finite, positive and ascending or do not match the coefficients'
+            layers, or abundances does not have one row per species.
         """
         _check_tables(op, tonly)
         layer_pressure_pa = np.asarray(layer_pressure_pa, float)
@@ -129,11 +129,12 @@ class PCAOpacity:
                 'layer_pressure_pa must have one value per layer of '
                 f'op["coefT"] ({n_layer}), not shape '
                 f'{layer_pressure_pa.shape}')
-        if not (np.all(layer_pressure_pa > 0.0) and
+        if not (np.all(np.isfinite(layer_pressure_pa)) and
+                np.all(layer_pressure_pa > 0.0) and
                 np.all(np.diff(layer_pressure_pa) > 0.0)):
             raise ValueError(
-                'layer_pressure_pa must be positive and ascending [Pa]; '
-                f'check the unit (bar x 1e5): it runs from '
+                'layer_pressure_pa must be finite, positive and ascending '
+                '[Pa]; check the unit (bar x 1e5): it runs from '
                 f'{layer_pressure_pa[0]:.3g} to {layer_pressure_pa[-1]:.3g}')
         self.coef = np.asarray(op['coefT'], dtype)
         self.vec = jnp.asarray(op['vec'], dtype)
@@ -218,7 +219,10 @@ class PCAOpacity:
             raise RuntimeError('PCAOpacity was called before pad(lo, total): '
                                'pad it (the retrieval models do), or pass '
                                'arrs=')
-        abund = self.abundances if abundances is None else abundances
+        temperature = jnp.asarray(temperature)
+        pressure_pa = jnp.asarray(pressure_pa)
+        abund = jnp.asarray(
+            self.abundances if abundances is None else abundances)
         n_species = arrs['cs'].shape[0]
         n_tonly = 0 if arrs.get('tonly') is None else arrs['tonly'].shape[0]
         _check_abundance_rows(abund, n_species, n_tonly)
@@ -291,7 +295,8 @@ class GridOpacity:
             still follow P.
 
         Raises:
-          ValueError: If a node array is not 1-D, positive and ascending.
+          ValueError: If a node array is not 1-D, finite, positive and
+            ascending.
         """
         if pressure_nodes_pa is None:
             pressure_nodes_pa = base.layer_pressure_pa
@@ -299,10 +304,11 @@ class GridOpacity:
         for name, x in (('temperature_nodes', temperature_nodes),
                         ('pressure_nodes_pa', pressure_nodes_pa)):
             x = np.asarray(x, float)
-            if x.ndim != 1 or x.size < 2 or not (np.all(x > 0.0) and np.all(
-                    np.diff(x) > 0.0)):
+            if x.ndim != 1 or x.size < 2 or not (
+                    np.all(np.isfinite(x)) and np.all(x > 0.0) and
+                    np.all(np.diff(x) > 0.0)):
                 raise ValueError(f'{name} must be 1-D (at least 2 values), '
-                                 f'positive and ascending, not {x}')
+                                 f'finite, positive and ascending, not {x}')
             nodes.append(x)
         self.base = base
         self.dtype = base.dtype

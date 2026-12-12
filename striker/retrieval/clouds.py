@@ -190,16 +190,18 @@ class RMClouds:
             clouds whose dtype is not its provider's.
 
         Raises:
-          ValueError: If the pressures are not 1-D, positive and
+          ValueError: If the pressures are not 1-D, finite, positive and
             descending, a mole fraction is negative or not finite or all are
             0, or the weighting is unknown.
           FileNotFoundError: If a species' Mie table is missing.
         """
         pressure = np.asarray(pressure_native_pa, float)
         if (pressure.ndim != 1 or pressure.size < 2 or
-                not np.all(pressure > 0) or not np.all(np.diff(pressure) < 0)):
-            raise ValueError('pressure_native_pa must be 1-D, positive and '
-                             f'descending [Pa] (deepest first), not {pressure}')
+                not np.all(np.isfinite(pressure)) or not np.all(pressure > 0) or
+                not np.all(np.diff(pressure) < 0)):
+            raise ValueError('pressure_native_pa must be 1-D, finite, '
+                             'positive and descending [Pa] (deepest first), '
+                             f'not {pressure}')
         molef = [float(m) for m in molef]
         if len(molef) > len(rm_clouds.CLOUD_SPECIES) or not all(
                 np.isfinite(m) and m >= 0 for m in molef):

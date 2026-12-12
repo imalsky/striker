@@ -33,8 +33,10 @@ float32 is fine (measured: ~1e-6 relative; striker's default for the
 lookups); only the pressures need care (their log is taken in the query
 dtype, so pass P that float32 can represent, or float64). Wavelengths in
 metres need float64 at high resolution: float32's 6e-8 relative spacing is
-0.06 pixel at R = 1e6 (up to ~0.15 dex in a line wing). The backends pass
-float64 wavelengths.
+0.06 pixel at R = 1e6 (up to ~0.15 dex in a line wing). The transmission
+backends pass float64 wavelengths; forward emission's point kernel (clouds,
+Doppler, contributions) passes them in its dtype, float32 by default, which
+is 6e-4 pixel at R = 1e4 but 0.06 pixel at R = 1e6.
 
 Outside the table the lookup is CLAMPED in temperature, wavelength and
 above the highest pressure: every interpolation weight is clipped to [0, 1],
@@ -101,10 +103,12 @@ def low_pressure_log10_shift(pressures_log10, log_pressure):
 
 
 def check_ascending(name, values, size=None):
-    """Raises ValueError unless values is a finite, strictly ascending 1-D axis.
+    """Raises ValueError unless values is a finite, strictly ascending 1-D axis
+    of at least 2 values.
 
     The lookups bracket a query by binary search, so an axis that is not
-    ascending gives wrong values, not an error.
+    ascending gives wrong values, not an error. They need a pair of nodes to
+    interpolate between, so a 1-value axis is refused too.
 
     Args:
         name: The axis's name, for the message.
@@ -112,13 +116,17 @@ def check_ascending(name, values, size=None):
         size: Required length, or None for any.
 
     Raises:
-        ValueError: If the axis is not 1-D, has another length than size, has
-            a non-finite value, or does not strictly ascend.
+        ValueError: If the axis is not 1-D, has another length than size or
+            fewer than 2 values, has a non-finite value, or does not strictly
+            ascend.
     """
     x = np.asarray(values, float)
     if x.ndim != 1 or (size is not None and x.size != size):
         want = '' if size is None else f' with {size} values'
         raise ValueError(f'{name} must be 1-D{want}, not shape {x.shape}')
+    if x.size < 2:
+        raise ValueError(f'{name} must have at least 2 values to interpolate '
+                         f'between, not {x.size}')
     bad = np.flatnonzero(~np.isfinite(x))
     if bad.size:
         raise ValueError(f'{name} must be finite: value {bad[0]} is '

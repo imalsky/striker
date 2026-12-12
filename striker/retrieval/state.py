@@ -164,9 +164,9 @@ def check_state(state, shape, with_winds, bottom_at_zero=False):
       bottom_at_zero: Whether the last level must be altitude 0.
 
     Raises:
-      ValueError: If a field has another shape, or a concrete altitude is not
-        finite and strictly descending (or, with bottom_at_zero, does not end
-        at 0 within 1 m).
+      ValueError: If a field has another shape, r_planet is not a scalar, or
+        a concrete altitude is not finite and strictly descending (or, with
+        bottom_at_zero, does not end at 0 within 1 m).
     """
     shape = tuple(shape)
     for name in ('temperature', 'pressure_pa') + (('vel_ew', 'vel_ns')
@@ -179,6 +179,10 @@ def check_state(state, shape, with_winds, bottom_at_zero=False):
         raise ValueError(f'state.altitude has shape '
                          f'{jnp.shape(state.altitude)}; this model needs '
                          f'({shape[2]},)')
+    if jnp.shape(state.r_planet) != ():
+        raise ValueError(f'state.r_planet has shape '
+                         f'{jnp.shape(state.r_planet)}; it must be a scalar '
+                         '[m]')
     _check_altitude(state.altitude, bottom_at_zero)
 
 
@@ -200,18 +204,19 @@ def lookup_pressure(pressure_pa, dtype):
 
 
 def _check_native_pressures(pressure_pa):
-    """Raises ValueError unless the native pressures are finite, positive and
-    strictly descending (deepest level first). Traced pressures are not
-    checked: their values are unknown."""
+    """Raises ValueError unless the native pressures are at least 2, finite,
+    positive and strictly descending (deepest level first). Traced pressures
+    are not checked: their values are unknown."""
     if _is_traced(pressure_pa):
         return
     p = np.asarray(pressure_pa, float)
-    if p.ndim == 1 and not (np.all(np.isfinite(p)) and np.all(p > 0.0) and
-                            np.all(np.diff(p) < 0.0)):
+    if p.ndim == 1 and not (p.size >= 2 and np.all(np.isfinite(p)) and
+                            np.all(p > 0.0) and np.all(np.diff(p) < 0.0)):
         raise ValueError(
-            'pressure_pa must be finite, positive and strictly descending '
-            '[Pa] (deepest level first, pressure_pa[0] at r_planet): pass '
-            f'the deepest level first, e.g. pressure_pa[::-1]; got {p}')
+            'pressure_pa must have at least 2 levels, be finite, positive '
+            'and strictly descending [Pa] (deepest level first, '
+            'pressure_pa[0] at r_planet): pass the deepest level first, e.g. '
+            f'pressure_pa[::-1]; got {p}')
 
 
 def _top_first(temperature, pressure_pa, mu_amu):
@@ -271,10 +276,12 @@ def native_altitudes(temperature, pressure_pa, r_planet, mass, mu_amu):
 
     Raises:
       ValueError: If pressure_pa is not 1-D with temperature's last length,
-        or (when not traced) not finite, positive and strictly descending, or
-        mu_amu does not broadcast to temperature.
+        or (when not traced) has fewer than 2 levels or is not finite,
+        positive and strictly descending, or mu_amu does not broadcast to
+        temperature.
     """
     t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
+    r_planet = jnp.asarray(r_planet, jnp.float64)
     return _altitudes_top_first(t, p, mu, r_planet, mass)[..., ::-1]
 
 
@@ -305,10 +312,10 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass,
     Raises:
       ValueError: If temperature or pressure_pa is not floating point, or
         pressure_pa is not 1-D with temperature's last length, or (when not
-        traced) not finite, positive and strictly descending, or mu_amu does
-        not broadcast to temperature, or (when not traced) a level is below
-        altitude 0, under the native data, where it would get the deepest
-        native level's T and P.
+        traced) has fewer than 2 levels or is not finite, positive and
+        strictly descending, or mu_amu does not broadcast to temperature, or
+        (when not traced) a level is below altitude 0, under the native data,
+        where it would get the deepest native level's T and P.
     """
     dtype = jnp.result_type(jnp.asarray(temperature),
                             jnp.asarray(pressure_pa))
@@ -323,6 +330,7 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass,
                 "[0]'s level): the native data have nothing there. Choose "
                 'levels at or above 0 (level_altitudes does)')
     t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
+    r_planet = jnp.asarray(r_planet, jnp.float64)
     z = _altitudes_top_first(t, p, mu, r_planet, mass)
     p_out, t_out = gcm.columns_on_levels(
         z,
@@ -356,6 +364,7 @@ def level_altitudes(z_native, r_planet, zmax_ratio, n_levels):
     """
     if not isinstance(n_levels, (int, np.integer)) or n_levels < 2:
         raise ValueError(f'n_levels must be an integer >= 2, not {n_levels!r}')
+    r_planet = jnp.asarray(r_planet, jnp.float64)
     z_top = jnp.minimum(jnp.max(z_native[..., -1]), zmax_ratio * r_planet)
     return z_top * jnp.linspace(1.0, 0.0, n_levels)
 
@@ -374,6 +383,8 @@ def floor_columns(z_native, r_planet):
     Returns:
       int32 count of columns at the cap.
     """
-    cap = (1.0 / _INV_R_FLOOR - 1.0) * r_planet
+    # float64, as native_altitudes' cap: a float32 radius would round the two
+    # caps differently by more than _FLOOR_RTOL.
+    cap = (1.0 / _INV_R_FLOOR - 1.0) * jnp.asarray(r_planet, jnp.float64)
     return jnp.sum(z_native[..., -1] >= cap * (1.0 - _FLOOR_RTOL),
                    dtype=jnp.int32)

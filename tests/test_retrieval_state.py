@@ -478,3 +478,91 @@ def test_on_altitude_levels_refuses_levels_below_the_native_data():
         state_lib.on_altitude_levels(t_nat, p_nat,
                                      np.linspace(2e6, -1e6, 10), R_P, MASS,
                                      2.3)
+
+
+def test_pca_call_takes_python_numbers_and_lists():
+    """Checks PCAOpacity (alone and under GridOpacity) takes abundances as a
+    list and temperature and pressure as Python floats, as TableOpacity does,
+    and gives the array result (it raised AttributeError on .ndim)."""
+    op, p_lay_bar, log_t, _, _, rows = _pca()
+    nw = op['coefT'].shape[-1]
+    pca = PCAOpacity(op, p_lay_bar * PA_PER_BAR, rows, dtype=np.float64)
+    pca.pad(0, nw)
+    want = pca(jnp.asarray(1500.0), jnp.asarray(1e4), 0, nw)
+    np.testing.assert_array_equal(np.asarray(pca(1500.0, 1e4, 0, nw)),
+                                  np.asarray(want))
+    t, p = jnp.asarray([1500.0, 1600.0]), jnp.asarray([1e4, 1e3])
+    np.testing.assert_array_equal(
+        np.asarray(pca(t, p, 0, nw, abundances=list(rows))),
+        np.asarray(pca(t, p, 0, nw)))
+    grid = GridOpacity(pca, 10.0**log_t[1:5])
+    np.testing.assert_array_equal(
+        np.asarray(grid(t, p, 0, nw, abundances=list(rows))),
+        np.asarray(grid(t, p, 0, nw)))
+
+
+def test_float32_radius_gives_the_float64_cap_count():
+    """Checks floor_columns counts a column native_altitudes capped when
+    r_planet is a float32 scalar. For this radius the two caps, each rounded
+    in float32, differed by more than the tolerance and the count was 0. A
+    bound column is still not counted."""
+    p_nat = np.logspace(1, -6, 60) * PA_PER_BAR
+    r32 = jnp.float32(1.7717336e7)
+    hot = np.full((1, 1, 60), 4000.0)
+    z = state_lib.native_altitudes(hot, p_nat, r32, 1e24, 2.3)
+    np.testing.assert_allclose(float(z[0, 0, -1]), 19.0 * float(r32),
+                               rtol=1e-9)
+    assert int(state_lib.floor_columns(z, r32)) == 1
+    cold = np.full((1, 1, 60), 300.0)
+    z = state_lib.native_altitudes(cold, p_nat, r32, 1e27, 2.3)
+    assert int(state_lib.floor_columns(z, r32)) == 0
+    assert state_lib.level_altitudes(z, r32, 0.6, 5).dtype == np.float64
+
+
+def test_infinite_pressures_and_nodes_are_refused():
+    """Checks a +inf layer pressure, node, or cloud pressure is refused when
+    built (each passed the sign and order checks and gave NaN later)."""
+    op, p_lay_bar, log_t, _, _, rows = _pca()
+    p_lay_pa = p_lay_bar * PA_PER_BAR
+    pca = PCAOpacity(op, p_lay_pa, rows, dtype=np.float64)
+    with pytest.raises(ValueError, match='layer_pressure_pa.*finite'):
+        PCAOpacity(op, np.append(p_lay_pa[:-1], np.inf), rows)
+    with pytest.raises(ValueError, match='temperature_nodes.*finite'):
+        GridOpacity(pca, [500.0, np.inf])
+    with pytest.raises(ValueError, match='pressure_nodes_pa.*finite'):
+        GridOpacity(pca, 10.0**log_t[1:5], [1.0, np.inf])
+    with pytest.raises(ValueError, match='finite'):
+        retrieval_clouds.RMClouds(
+            '', [np.inf, 1e5, 1e4], [1.0], 0.0, [], 1.0, 1.0, [1.0])
+
+
+def test_check_state_refuses_a_radius_that_is_not_a_scalar():
+    """Checks check_state refuses r_planet of shape (1,) or (n_levels,)
+    (the first gave a (1, nphase, nw) depth, the second a wrong geometry,
+    silently)."""
+    shape = (2, 3, 4)
+    fields = dict(temperature=jnp.ones(shape), pressure_pa=jnp.ones(shape),
+                  vel_ew=jnp.zeros(shape), vel_ns=jnp.zeros(shape),
+                  altitude=jnp.asarray([3.0, 2.0, 1.0, 0.0]))
+    state_lib.check_state(
+        state_lib.AtmosphereState(r_planet=jnp.asarray(R_P), **fields), shape,
+        True)
+    for radius in ([R_P], [R_P] * 4):
+        with pytest.raises(ValueError, match='r_planet.*must be a scalar'):
+            state_lib.check_state(
+                state_lib.AtmosphereState(r_planet=jnp.asarray(radius),
+                                          **fields), shape, True)
+
+
+def test_axes_with_one_value_are_refused():
+    """Checks native pressures, a table's T and logP, and the PCA's logT with
+    one value are refused: the lookups need a pair of nodes (a 1-row table's
+    bracket index was -1, and 1 native level gave altitude 0 everywhere)."""
+    with pytest.raises(ValueError, match='at least 2 levels'):
+        state_lib.native_altitudes(np.full((1, 1, 1), 1000.0), [1e5], R_P,
+                                   MASS, 2.3)
+    with pytest.raises(ValueError, match='T must have at least 2'):
+        TableOpacity(np.zeros((1, 5, 3)), [1000.0], np.linspace(0.0, 4.0, 5))
+    with pytest.raises(ValueError, match='logP must have at least 2'):
+        TableOpacity(np.zeros((5, 1, 3)), np.linspace(800.0, 3000.0, 5),
+                     [2.0])

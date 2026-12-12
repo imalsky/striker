@@ -121,8 +121,8 @@ have a leading axis. ``from_atmosphere(atm, r_planet)`` builds one from a
 ``gcm.Atmosphere`` (float64), and ``state.astype(dtype)`` casts the
 temperature, pressure and winds, and leaves ``altitude`` and ``r_planet``.
 
-Each call checks the state's shapes. The winds count only with Doppler
-shifts. It also checks the altitude's values when the altitude is a concrete
+Each call checks the state's shapes, and that ``r_planet`` is a scalar. The
+winds count only with Doppler shifts. It also checks the altitude's values when the altitude is a concrete
 array: finite and strictly descending, top level first. It cannot read a
 traced altitude (under ``jit`` or ``vmap`` over samples), so it skips it.
 Levels from ``level_altitudes`` always pass. ``Emission3D`` also needs the
@@ -134,8 +134,10 @@ depends on ``r_planet + altitude`` only.
 ``native_altitudes`` finds the altitudes of the native levels, and so the
 highest column top. The native pressures go deepest first: ``native_altitudes``
 and ``on_altitude_levels`` refuse (when concrete) pressures that are not
-finite, positive and strictly descending, which is what the top-first order
-would give. ``level_altitudes`` chooses the levels from it, and
+finite, positive and strictly descending, or have fewer than 2 levels. A
+descending order is what the top-first order would give. ``r_planet`` is
+taken in float64 whatever its dtype, so ``floor_columns`` counts the capped
+columns that ``native_altitudes`` made. ``level_altitudes`` chooses the levels from it, and
 ``on_altitude_levels`` puts the columns on them; it refuses (when concrete) a
 level below altitude 0, where the native data end. Both use the same
 hydrostatic routine as the forward code
@@ -234,7 +236,7 @@ a provider without them, or one whose ``nw`` is not the length of
   tables when built: ``logT`` finite and strictly ascending with one value
   per row of ``vec``, ``vec`` and ``coefT`` with the same species and
   components, ``tonly`` on the same ``logT`` and wavelengths, and the layer
-  pressures positive and ascending. The sum of the
+  pressures finite, positive and ascending. The sum of the
   species' cross sections is floored at the smallest normal number of the
   dtype before its log (1.2e-38 in float32, where such sums flush to 0 and
   ln kappa would be -inf, with NaN gradients). Kappa is negligible there.
@@ -250,8 +252,8 @@ a provider without them, or one whose ``nw`` is not the length of
 :class:`striker.rt.fast_transit.TableOpacity` works with both models. It has
 no abundances, so the model does not pass them, and it refuses
 ``abundances=``. It checks its axes when built: a 3-D table, and ``T`` and
-``logP`` finite and strictly ascending, one value per row of the table's first
-and second axes. The provider's ``dtype`` is the model's
+``logP`` finite and strictly ascending, at least 2 values and one per row of
+the table's first and second axes. The provider's ``dtype`` is the model's
 precision. It must be float32 or float64; the model refuses any other.
 
 ``pad(lo, total)`` pads the tables along wavelength and moves them to the
