@@ -1,5 +1,7 @@
 """Round-12 bug-hunt regressions: transmission, geometry helpers, utilities."""
 import dataclasses
+import os
+import stat
 
 import jax
 import numpy as np
@@ -9,6 +11,7 @@ import test_prt as tp
 import test_round11_rt as r11
 from striker import opacity, results, spectra
 from striker.atmosphere import clouds
+from striker.opacity import table as table_module
 from striker.rt import fast_transit as ft
 from striker.rt import flux
 from striker.rt import raystrike
@@ -405,3 +408,44 @@ def test_opacity_table_accepts_list_grids():
     np.testing.assert_allclose(tab.wavelength_um, [1.0, 2.0])
     assert isinstance(tab.temperatures, np.ndarray)
     assert tab.subset((0.5, 3.0)).lambdas.size == 2
+
+
+@pytest.mark.parametrize('name', ['t.h5', 't.npz'])
+def test_table_save_keeps_links_modes_and_the_no_overwrite_promise(
+        tmp_path, monkeypatch, name):
+    """The temporary-file save replaced a symbolic link by a file (leaving
+    its target stale), dropped the old file's permission bits, replaced a
+    read-only file, and with overwrite=False overwrote a file that appeared
+    after the existence check; it now does as results.save."""
+    tab = r11._line_table(nw=5)
+    real, link = tmp_path / ('real' + name), tmp_path / name
+    tab.save(real)
+    os.chmod(real, 0o640)
+    link.symlink_to(real)
+    tab.meta = {'second': 1}
+    tab.save(link, overwrite=True)
+    assert link.is_symlink()
+    assert opacity.OpacityTable.load(real).meta['second'] == 1
+    assert stat.S_IMODE(os.stat(real).st_mode) == 0o640
+    os.chmod(real, 0o440)
+    with pytest.raises(PermissionError, match='read-only'):
+        tab.save(real, overwrite=True)
+    # A file that appears between the existence check and the rename.
+    fresh = tmp_path / ('fresh' + name)
+    monkeypatch.setattr(table_module, '_check_output_path',
+                        lambda path, overwrite: fresh.write_bytes(b'theirs'))
+    with pytest.raises(FileExistsError):
+        tab.save(fresh)
+    assert fresh.read_bytes() == b'theirs'
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        [name, 'real' + name, 'fresh' + name])
+
+
+def test_opacity_table_accepts_list_log10_kappa(tmp_path):
+    """A list log10_kappa passed the checks, then save and subset failed."""
+    tab = r11._line_table(nw=5)
+    listed = opacity.OpacityTable(tab.temperatures, tab.pressures,
+                                  tab.lambdas, tab.log10_kappa.tolist())
+    listed.save(tmp_path / 't.npz')
+    np.testing.assert_array_equal(listed.subset(stride=2).log10_kappa,
+                                  tab.subset(stride=2).log10_kappa)

@@ -35,12 +35,15 @@ import contextlib
 import dataclasses
 import json
 import os
+import pathlib
+import stat
 import uuid
 
 import h5py
 import numpy as np
 import tqdm
 
+from striker import results
 from striker.opacity import chimera
 from striker.opacity import prt
 from striker.utils import constants
@@ -95,6 +98,9 @@ class OpacityTable:
                     'log10_kappa axis)')
         _check_physical_grids(self.temperatures, self.pressures,
                               self.lambdas)
+        if isinstance(self.log10_kappa, (list, tuple)):
+            # Arrays and h5py datasets (read lazily) are kept as given.
+            self.log10_kappa = np.asarray(self.log10_kappa)
         shape = (np.size(self.temperatures), np.size(self.pressures),
                  np.size(self.lambdas))
         if np.shape(self.log10_kappa) != shape:
@@ -384,9 +390,9 @@ class OpacityTable:
 
         Args:
             path: Output file path.
-            dtype: dtype of the stored log10 kappa: float32 (default; ~1e-7
-                dex, far below the table's accuracy, and half the size) or
-                float64.
+            dtype: dtype of the stored log10 kappa: float32 (default; ~2e-6
+                dex at log10 kappa ~ -30, far below the table's accuracy,
+                and half the size) or float64.
             strip_paths: Record source paths in meta as
                 utils.paths.portable_path does (relative to the working
                 directory, else the file name), not where they sit on this
@@ -398,7 +404,10 @@ class OpacityTable:
 
         The file is written to a temporary name next to path and renamed into
         place when complete, so a failed save leaves no partial file and an
-        existing file is replaced only by a complete one.
+        existing file is replaced only by a complete one. As results.save, a
+        symbolic link's target is replaced, an existing file's permission
+        bits are kept, a read-only file is not replaced, and the folder must
+        be writable.
 
         meta is stored as JSON: dict keys (str, int, float, bool or None)
         become strings, tuples lists, sets sorted lists, bytes text (UTF-8),
@@ -410,12 +419,13 @@ class OpacityTable:
             FileExistsError: If path exists and overwrite is False.
             TypeError: If meta can't be written as JSON (e.g. a dict key
                 that is a tuple or a NumPy integer); nothing is written.
+            PermissionError: If path is an existing read-only file.
         """
         _check_output_path(path, overwrite)
         _check_table_dtype(dtype)
         meta = _encode_meta(
             _portable_table_meta(self.meta) if strip_paths else self.meta)
-        with _replace_atomically(path) as tmp:
+        with _replace_atomically(path, overwrite) as tmp:
             if _is_hdf5(path):
                 with h5py.File(tmp, 'w') as f:
                     dataset = _create_h5_table(f, self.temperatures,
@@ -1021,16 +1031,28 @@ def _encode_meta(meta):
 
 
 @contextlib.contextmanager
-def _replace_atomically(path):
-    """Yields a temporary name beside path; renames it onto path on success.
+def _replace_atomically(path, overwrite):
+    """Yields a temporary name beside path; puts it at path on success.
 
+    As results.save: a symbolic link's target is replaced (the link is
+    kept), an existing file keeps its permission bits, and with overwrite
+    False the file is put in place only if nothing is there at that moment.
     On any error the temporary file is removed and path is left as it was.
     """
-    path = os.fspath(path)
-    tmp = os.path.join(os.path.dirname(path), f'.{uuid.uuid4().hex}.tmp')
+    path = pathlib.Path(path)
+    target = path.resolve() if path.is_symlink() else path
+    if target.exists() and not os.access(target, os.W_OK):
+        raise PermissionError(f'{target} is read-only; make it writable (or '
+                              'remove it) to replace it')
+    tmp = target.with_name(f'.{uuid.uuid4().hex}.tmp')
     try:
         yield tmp
-        os.replace(tmp, path)
+        if overwrite:
+            if target.exists():
+                os.chmod(tmp, stat.S_IMODE(os.stat(target).st_mode))
+            os.replace(tmp, target)
+        else:
+            results._place_new(tmp, target)  # pylint: disable=protected-access
     except BaseException:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -1239,14 +1261,16 @@ def prt_to_file(path,
     range). Read it, or a wavelength window of it, with OpacityTable.load.
     The file is built under a temporary name and renamed into place when
     complete, so a failed build leaves no partial file (and an existing
-    file is replaced only by a complete one).
+    file is replaced only by a complete one; links, permission bits and
+    overwrite=False as OpacityTable.save).
 
     Args:
         path: Output file (.h5 or .hdf5).
         species: As for from_prt.
         wl_range_um: As for from_prt.
         chem_file: As for from_prt.
-        dtype: dtype of the stored log10 kappa (float32: ~1e-7 dex).
+        dtype: dtype of the stored log10 kappa (float32: ~2e-6 dex at
+            log10 kappa ~ -30).
         verbose: Show a progress bar.
         overwrite: Replace an existing file at path.
         **kw: from_prt's other arguments.
@@ -1265,7 +1289,7 @@ def prt_to_file(path,
     _check_table_dtype(dtype)
     build = _PRTBuild(species, wl_range_um, chem_file, verbose=verbose, **kw)
     meta = _encode_meta(_portable_table_meta(build.meta))
-    with _replace_atomically(path) as tmp:
+    with _replace_atomically(path, overwrite) as tmp:
         with h5py.File(tmp, 'w') as f:
             dataset = _create_h5_table(f, build.temperatures, build.pressures,
                                        build.lambdas, meta, dtype)
