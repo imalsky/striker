@@ -167,3 +167,14 @@ def test_cloud_function_filling_by_index_is_refused(atm, opac, what):
                               albedo_field=by_index)
     with pytest.raises(ValueError, match='not pointwise'):
         _setup(atm, opac, [patchy], 180.0)
+
+
+def test_cloud_function_using_statistics_of_its_cells_is_refused(atm, opac):
+    """A function of the mean and spread of the cells it gets passed the
+    reverse-order test, but with slant on it gets only the visible columns:
+    reflected light was 0.73-0.79 times that of the grid-wide cloud."""
+    relative = clouds.Cloud(
+        lambda T, P: 2e-7 * np.exp((T - T.mean()) / T.std()) * (P > 1e3),
+        name='relative', albedo=0.8)
+    with pytest.raises(ValueError, match='not pointwise'):
+        _setup(atm, opac, [relative], 180.0)
