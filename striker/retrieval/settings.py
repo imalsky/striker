@@ -217,9 +217,12 @@ def check_count(name, value, minimum=1):
     Raises:
       ValueError: If value is not an integer >= minimum.
     """
-    ok = (isinstance(value, (int, np.integer, float, np.floating)) and
-          not isinstance(value, bool) and np.isfinite(value) and
-          int(value) == value and value >= minimum)
+    # A 0-d array (np.array(32), jnp.asarray(32)) counts as its number.
+    number = value.item() if np.ndim(value) == 0 and hasattr(
+        value, 'item') else value
+    ok = (isinstance(number, (int, float)) and
+          not isinstance(number, bool) and np.isfinite(float(number)) and
+          int(number) == number and number >= minimum)
     if not ok:
         want = ('a positive integer' if minimum == 1 else
                 f'an integer >= {minimum}')
@@ -237,7 +240,9 @@ def check_positive(name, value):
       ValueError: If value is not a finite number above 0.
     """
     try:
-        number = float(value)
+        # A string or a bool is not a number here, though float() takes it.
+        number = (np.nan if isinstance(value, (str, bytes, bool, np.bool_))
+                  else float(value))
     except (TypeError, ValueError):
         number = np.nan
     if not (np.isfinite(number) and number > 0):

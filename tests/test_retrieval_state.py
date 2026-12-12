@@ -9,6 +9,7 @@ import pytest
 from striker.atmosphere import gcm
 from striker.opacity.lookup import blend_bilinear
 from striker.opacity.providers import GridOpacity, PCAOpacity
+from striker.retrieval import settings
 from striker.retrieval import state as state_lib
 from striker.rt.fast_transit import TableOpacity
 from striker.utils import constants
@@ -435,3 +436,18 @@ def test_table_opacity_axes_are_checked():
         TableOpacity(table, t, logp[:-1])
     with pytest.raises(ValueError, match=r'table must be \(nT, nP, nw\)'):
         TableOpacity(table[0], t, logp)
+
+
+def test_count_and_positive_checks_take_numbers_only():
+    """A 0-d array is a count (it was refused) and 2**70 is checked without
+    a TypeError; a string or a bool is not a radius (float() took them)."""
+    for count in (np.array(32), jnp.asarray(32), 32, 8.0, 2**70):
+        settings.check_count('chunk', count)
+    for bad in (True, 'a', 1.5, np.nan, np.inf, 0, np.array([3])):
+        with pytest.raises(ValueError, match='chunk must be'):
+            settings.check_count('chunk', bad)
+    for radius in (7.6e8, np.float32(2.0), jnp.asarray(3.0)):
+        settings.check_positive('r_star [m]', radius)
+    for bad in ('7.6e8', True, np.bool_(True), 0.0, np.nan):
+        with pytest.raises(ValueError, match='finite and positive'):
+            settings.check_positive('r_star [m]', bad)

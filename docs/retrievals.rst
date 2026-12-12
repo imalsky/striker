@@ -37,6 +37,14 @@ Quick start
 Every unit is SI: K, Pa, m, m/s, kg. Wavelengths are in um, phases in deg and
 the rotation period in days.
 
+The block takes these inputs as given: ``op``, the PCA tables (a dict with
+``coefT``, ``vec`` and ``logT``); ``layer_pressure_pa``, their layer pressures;
+``abundances``, the ln mixing ratios of their species; ``temperature_nodes``
+[K] for ``GridOpacity``; ``lat`` [deg], ``phases_deg`` and ``wavelength_um``
+(ln-uniform, for Doppler shifts); ``pressure_pa``, the native pressure levels,
+deepest first; and the numbers ``r_star``, ``r_planet``, ``mass`` and
+``mu_amu``. Replace ``...`` with batched arrays of the sample's arguments.
+
 .. code-block:: python
 
     import jax
