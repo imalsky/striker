@@ -1,6 +1,7 @@
 // Clear-sky thermal emission of the limb rays, summed over the rays (driven by limb_cuda.py).
 // Kernels in launch order: limb_stencils, limb_compact, limb_pack, limb_partial, limb_reduce. No floating-point atomics, so
-// results repeat bit for bit. Inputs are finite (emission() validates T and P).
+// results repeat bit for bit. emission() validates T and P; a NaN that reaches the kernels under jit gives NaN, as on
+// the XLA path.
 
 constexpr int kWidth = 4;              // cells blended per crossing
 constexpr int kSlots = 4 * kWidth;     // table nodes per crossing before merging: 4 corners per cell
@@ -105,10 +106,12 @@ extern "C" __global__ void limb_stencils(Layout lay, Cells cells, Stencils out, 
   }
   const float neg_inf = __uint_as_float(0xff800000u);  // NVRTC has no math.h INFINITY
   const float wsum = lay.wsum[x];
-  const bool empty = !(wsum > 0.0f);
+  // A NaN path length or temperature is kept, as on the XLA path (fmaxf would return the floor).
+  const bool empty = wsum <= 0.0f;
   out.count[x] = empty ? 0 : n;
   out.offset[x] = empty ? neg_inf : static_cast<float>(shift + log(static_cast<double>(wsum)));
-  out.inv_temp[x] = static_cast<float>(1.0 / static_cast<double>(fmaxf(empty ? kTempFloor : temp, kTempFloor)));
+  const float t = empty ? kTempFloor : temp;
+  out.inv_temp[x] = static_cast<float>(1.0 / static_cast<double>(t < kTempFloor ? kTempFloor : t));
   const int step = x / n_rays, ray = x % n_rays;
   for (int j = 0; j < n; ++j) {
     out.node[(step * kSlots + j) * n_rays + ray] = node[j];
@@ -188,7 +191,8 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
   for (int j = 0; j < kWave; ++j) sum[j] = tau[j] = 0.0f;
   // The ray's later terms are each at most b_max x its transmission now (tau only grows; b_max bounds B over the
   // call's crossings, with margin). Once that is under a quarter of its sum's ulp (sum x 2^-26), or 0, at all of the
-  // lane's wavelengths, adding them cannot change the float32 sum: the ray's remaining crossings are skipped.
+  // lane's wavelengths, adding them cannot change the float32 sum: the ray's remaining crossings are skipped. A NaN
+  // b_max (the call has a NaN input) or sum never skips, so a NaN behind an opaque crossing still reaches the sum.
   const int n_steps = live ? steps[g] : 0;
   for (int st = 0; st < n_steps; ++st) {
     const int at = st * n_rays + g;
@@ -208,7 +212,8 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
     bool still = false;
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float d = fminf(expf(mix[j] + off), kDtauMax);
+      const float raw = expf(mix[j] + off);
+      const float d = raw > kDtauMax ? kDtauMax : raw;  // NaN stays NaN, as in jnp.minimum (not so fminf)
       // B = pref / expm1(x), x = h nu / k T; from x = 1 on as pref e / (1 - e), e = exp(-x), whose 1 - e
       // keeps float32 accuracy there (as 1 - exp(-d) below).
       const float x = x0[j] * inv_t;

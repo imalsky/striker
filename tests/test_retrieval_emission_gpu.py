@@ -273,3 +273,29 @@ def test_a_nan_temperature_counts_as_outside_the_range():
     temperature = jnp.asarray([[[1000.0, jnp.nan, 3000.0, 500.0]]], jnp.float32)
     assert int(emission_kernels.temperature_outside_range(temperature, (600.0, 2300.0))) == 3
     assert int(emission_kernels.temperature_outside_range(temperature, None)) == 0
+
+
+def test_a_nan_cell_gives_nan_where_the_jax_path_does(models, atm):
+    """Checks that a NaN temperature or pressure in one cell, under jit
+    (check_state refuses it eagerly), gives NaN in the same values of the
+    disc and the limb as the JAX path, and that the other values agree as
+    for a finite state. The kernels' clips made a NaN temperature 1 K and a
+    NaN optical depth transparent or opaque, and the limb's skip dropped a
+    NaN behind opaque crossings (the bottom cell)."""
+    kernel, plain = models
+    run_kernel, run_plain = jax.jit(kernel.model), jax.jit(plain.model)
+    middle, bottom = (3, 4, NLEV // 2), (3, 4, NLEV - 1)
+    for name, cell in (('temperature', middle), ('pressure_pa', middle),
+                       ('pressure_pa', bottom)):
+        values = np.asarray(getattr(_state(atm), name)).copy()
+        values[cell] = np.nan
+        state = dataclasses.replace(_state(atm), **{name: jnp.asarray(values)})
+        got, want = run_kernel(state), run_plain(state)
+        for out in ('disc_ppm', 'limb_ppm'):
+            g, w = np.asarray(getattr(got, out)), np.asarray(getattr(want, out))
+            nan = np.isnan(w)
+            assert nan.any(), (name, cell, out)
+            assert np.array_equal(np.isnan(g), nan), (name, cell, out)
+            finite = np.logical_not(nan)
+            if finite.any():
+                assert _peak_rtol(g[finite], w[finite]) < PATH_RTOL

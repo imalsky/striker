@@ -1,7 +1,7 @@
 // Clear-sky thermal emission of the visible columns, summed over the disc (driven by column_cuda.py).
 // Kernels in launch order: column_partial, column_reduce. No floating-point atomics, so results repeat bit for bit.
-// Inputs are finite (emission() validates T and P). Pointer parameters come before the int ones, as the FFI launcher
-// (rt/_ffi.py) passes them.
+// emission() validates T and P; a NaN that reaches the kernels under jit gives NaN, as on the XLA path. Pointer
+// parameters come before the int ones, as the FFI launcher (rt/_ffi.py) passes them.
 
 constexpr int kWave = 16;           // wavelengths per lane
 constexpr int kStride = kWave + 1;  // shared-memory row stride in floats, odd against bank conflicts
@@ -109,11 +109,13 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
 
   // The layer's dtau at wavelength j: the bilinear log10 kappa (P first, then T), 10^, times the path. x: clipped
   // for the exponentials; y: for the slope b1 = Delta B / dtau, the layer's own dtau (both floored at kDtauMin).
+  // The clips keep a NaN, as jnp.clip does (fmaxf and fminf would return the bound).
   auto dtau = [&](const int4& at, const float4& cl, int j) {
     const float c0 = tile[at.x + j] * (1.0f - cl.y) + tile[at.y + j] * cl.y;
     const float c1 = tile[at.z + j] * (1.0f - cl.y) + tile[at.w + j] * cl.y;
-    const float d = fmaxf(exp10f(c0 * (1.0f - cl.x) + c1 * cl.x + cl.z) * cl.w, kDtauMin);
-    return make_float2(fminf(d, kDtauMax), fminf(d, kDtauSlopeMax));
+    const float raw = exp10f(c0 * (1.0f - cl.x) + c1 * cl.x + cl.z) * cl.w;
+    const float d = raw < kDtauMin ? kDtauMin : raw;
+    return make_float2(d > kDtauMax ? kDtauMax : d, d > kDtauSlopeMax ? kDtauSlopeMax : d);
   };
 
   float up[kWave], b_lo[kWave];

@@ -192,17 +192,21 @@ def _ordered_layout(idx, wts, area2, plan):
 
 
 @jax.jit
-def _b_bound(temp, pref, x0):
+def _b_bound(temp, pref, x0, others):
     """B at the call's largest T, floored at the smallest normal float32:
     (nw,) float32, an upper bound of every crossing's B that limb_partial's
     skip needs. B grows with T, and the crossings' T are means of the
     pairs'; the margin covers the rounding of those means. (Floored: the
     bound must also hold where B is subnormal or 0, as rounded in the
-    kernels.) Not finite if B is not at that T."""
+    kernels.) Not finite if B is not at that T; NaN if temp or one of the
+    arrays in others (the call's other per-crossing inputs) holds a NaN,
+    which turns the skip off so the NaN reaches the sums."""
     t_max = jnp.maximum(
         jnp.max(temp).astype(jnp.float64) * (1.0 + _T_MEAN_ROUNDING), _T_FLOOR)
     inv_t_max = (1.0 / t_max).astype(jnp.float32)
-    return jnp.maximum(pref / jnp.expm1(x0 * inv_t_max), _FLT_TINY)
+    bound = jnp.maximum(pref / jnp.expm1(x0 * inv_t_max), _FLT_TINY)
+    has_nan = jnp.any(jnp.stack([jnp.isnan(x).any() for x in others]))
+    return jnp.where(has_nan, jnp.nan, bound)
 
 
 class LimbKernel:
@@ -306,10 +310,10 @@ class LimbKernel:
                 raise ValueError(f'{name} must be float32 on {self.device}; '
                                  f'it is {x.dtype} on {x.devices()}')
         jax.block_until_ready((cells, tab, pref, x0))
-        b_max = np.asarray(_b_bound(cells[5], pref, x0))
+        b_max = np.asarray(_b_bound(cells[5], pref, x0, cells[2:5]))
         if not np.all(np.isfinite(b_max)):
             raise Unsupported("B(T) is not finite at the call's largest T at "
-                              'some wavelength')
+                              'some wavelength, or an input is NaN')
         # (One call at a time: the buffers are the kernel's own.)
         with self._lock:
             _cuda.bind(self.device.local_hardware_id)
@@ -475,9 +479,11 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     n_steps, n_rays, n_x = plan.n_steps, plan.n_rays, plan.n_x
     cell, what, wsum, area = _ordered_layout(idx, wts, area2, plan)
     cells = _cell_arrays(prep, tav)
-    # A bound that is not finite (T beyond float32) only turns the skip off.
-    bound = _b_bound(cells[5], pref, x0)
-    b_max = jnp.where(jnp.isfinite(bound), bound, _FLT_MAX)
+    # An infinite bound (T beyond float32) only turns the skip off. A NaN one
+    # (a NaN input) is kept: then no crossing is skipped, and a NaN behind an
+    # opaque one reaches the sums, as on the XLA path.
+    bound = _b_bound(cells[5], pref, x0, (*cells[2:5], wts))
+    b_max = jnp.where(jnp.isinf(bound), _FLT_MAX, bound)
     fn = mod.fn
     blocks_x = -(-n_x // _STENCIL_THREADS)
 
