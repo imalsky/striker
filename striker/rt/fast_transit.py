@@ -3028,6 +3028,18 @@ def _limb_row_order(nl, nf, p):
     return rows[ll, limb, f, seen ^ limb, k].reshape(-1).astype(np.int32)
 
 
+def _planck_ratio(pref, u):
+    """pref / expm1(u), the Planck function, with 0 where expm1 overflows.
+
+    Rows with no weight carry T = 1 K, where u = h nu / k T overflows: the
+    value is 0 either way, but the forward-mode tangent of pref / inf is
+    inf / inf = NaN, and a zero tangent times NaN stays NaN. Here the
+    overflowing entries take no tangent. The value is unchanged bit for bit.
+    """
+    big = u > np.log(np.finfo(u.dtype).max)
+    return jnp.where(big, 0.0, pref / jnp.expm1(jnp.where(big, 1.0, u)))
+
+
 @functools.partial(jax.jit,
                    static_argnames=('nl', 'nt', 'n', 'nb', 'sub',
                                     'return_rays', 'log_blend', 'pad'))
@@ -3199,15 +3211,16 @@ def _limb_kernel(lnk,
         # (Every term of the sums below is >= 0; the clip only keeps
         # 0 x inf out of the products.)
         dtau = jnp.minimum(dtau, 1e30)
-        b = pref_s[None, :] / jnp.expm1(
-            x0_s[None, :] / jnp.maximum(tseg, 1.0)[:, None])
+        b = _planck_ratio(pref_s[None, :],
+                          x0_s[None, :] / jnp.maximum(tseg, 1.0)[:, None])
         # (nf, near / far, p, nl x limb x sub).
         dtau = dtau.reshape(nf, 2, p, -1)
         b = b.reshape(nf, 2, p, -1)
         dn, df, bn, bf = dtau[:, 0], dtau[:, 1], b[:, 0], b[:, 1]
         if t_hit is not None:
             # The near side's surface at the deck (see deck_geo).
-            bh = pref_s[None, :] / jnp.expm1(
+            bh = _planck_ratio(
+                pref_s[None, :],
                 x0_s[None, :] / jnp.maximum(t_hit, 1.0)[:, None])
             bn = bh.reshape(nf, 2, p, -1)[:, 0]
 

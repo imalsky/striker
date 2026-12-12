@@ -83,6 +83,25 @@ def test_kernel_gradient_is_finite_and_the_same_for_any_sub_batches():
                                        atol=1e-4 * np.abs(r).max())
 
 
+def test_kernel_forward_mode_agrees_with_reverse_mode():
+    """Rows with no weight carry T = 1 K, where expm1(h nu / k T) overflows;
+    the forward-mode tangent of the Planck function there was inf / inf =
+    NaN, which reached every output through 0 * NaN (jvp NaN, grad fine)."""
+    model, _, _, args = _kernel_inputs()
+
+    def f(tav, lnk):
+        return _kernel_sum(model, args, 1, 4, lnk=lnk, tav=tav)
+
+    primals = (args['tav'], args['lnk'])
+    tangents = (jnp.ones_like(args['tav']), jnp.ones_like(args['lnk']))
+    _, forward = jax.jvp(f, primals, tangents)
+    reverse = sum(
+        jnp.vdot(g, t)
+        for g, t in zip(jax.grad(f, argnums=(0, 1))(*primals), tangents))
+    assert np.isfinite(float(forward))
+    np.testing.assert_allclose(float(forward), float(reverse), rtol=1e-4)
+
+
 def test_kernel_gradient_through_an_opaque_deck_is_finite():
     """The deck's hit point sqrt((h + x)(c + x)) is 0 at a tangent crossing
     above the deck; its gradient was inf, and 0 * inf = NaN."""
