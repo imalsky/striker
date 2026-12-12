@@ -241,6 +241,38 @@ def test_binned_cloud_tables_refuse_nan_and_out_of_range(which, bad):
         clouds.prepare(_binned(**{which: table}), T, P, w)
 
 
+@pytest.mark.parametrize('bad', [np.nan, np.inf, -1.0])
+def test_cloud_extinction_tables_and_factors_are_checked(bad):
+    """Checks a negative or non-finite BinnedCloud ext, Cloud spectrum or
+    albedo factor is refused when the clouds are prepared.
+
+    A NaN reached the spectra and was blamed on float32 overflow; a weak
+    negative one gave finite, wrong depths and fluxes.
+    """
+    T = np.full((2, 2, 2), 1000.0)
+    P = np.full((2, 2, 2), 1e5)
+    w = [1.0, 2.0, 3.0]
+    ext = np.ones((2, 3))
+    ext[1, 2] = bad
+    with pytest.raises(ValueError, match='ext table must be finite'):
+        clouds.prepare(_binned(ext=ext), T, P, w)
+    with pytest.raises(ValueError, match='spectrum must be finite'):
+        clouds.prepare(
+            clouds.Cloud(np.ones(T.shape), spectrum=lambda x: np.full_like(
+                x, bad)), T, P, w)
+    with pytest.raises(ValueError, match='albedo_field must be finite'):
+        clouds.prepare(
+            clouds.Cloud(np.ones(T.shape), albedo=0.5,
+                         albedo_field=np.full(T.shape, bad)), T, P, w)
+    if not np.isfinite(bad):
+        with pytest.raises(ValueError, match='asymmetry_field must be'):
+            clouds.prepare(
+                clouds.Cloud(np.ones(T.shape), asymmetry=0.3,
+                             asymmetry_field=np.full(T.shape, bad)), T, P, w)
+    clouds.prepare(clouds.Cloud(np.ones(T.shape), albedo=0.5,
+                                albedo_field=np.full(T.shape, 3.0)), T, P, w)
+
+
 def test_cell_optics_refuses_an_unknown_weighting():
     """Checks a g0_weighting typo is not read as 'extinction'."""
     args = [np.ones((1, 1)), np.zeros((1, 1), int), np.ones((1, 1)),

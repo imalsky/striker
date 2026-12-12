@@ -67,6 +67,14 @@ PLAUSIBLE_CROSS_SECTION = 1e-20
 _TABLE_RANGE_SLACK = 1e-9
 
 
+def _check_nonnegative(name, what, values):
+    """Raises ValueError unless every value is finite and >= 0."""
+    v = np.asarray(values, float)
+    if not np.all(np.isfinite(v) & (v >= 0)):
+        raise ValueError(f'{name}: {what} must be finite and >= 0, got min '
+                         f'{np.min(v)}, max {np.max(v)}')
+
+
 # eq=False: identity equality (numpy fields make value == ambiguous), and
 # hashable, so clouds can be dict keys and `cloud in list` works.
 @dataclasses.dataclass(eq=False)
@@ -136,7 +144,8 @@ class Cloud:
             (nlat, nlon, ntau) spatial factor; ones if it is not set.
 
         Raises:
-            ValueError: If the factor has the wrong shape.
+            ValueError: If the factor has the wrong shape, is not finite, or
+                (for the albedo) is negative.
         """
         f = getattr(self, f'{which}_field')
         if f is None:
@@ -145,6 +154,10 @@ class Cloud:
         if f.shape != np.shape(T):
             raise ValueError(f'{self.name}: {which}_field has shape '
                              f'{f.shape}, the atmosphere {np.shape(T)}')
+        if which == 'albedo':
+            _check_nonnegative(self.name, 'albedo_field', f)
+        elif not np.all(np.isfinite(f)):
+            raise ValueError(f'{self.name}: asymmetry_field must be finite')
         return f
 
     def albedo_on(self, wavelength_um):
@@ -172,10 +185,17 @@ class Cloud:
         return g
 
     def spectrum_on(self, wavelength_um):
-        """Returns the (nw,) spectral shape (ones for a gray cloud)."""
+        """Returns the (nw,) spectral shape (ones for a gray cloud).
+
+        Raises:
+            ValueError: If the shape is negative or not finite.
+        """
         w = np.asarray(wavelength_um, float)
-        return np.ones_like(w) if self.spectrum is None else np.broadcast_to(
-            np.asarray(self.spectrum(w), float), w.shape)
+        if self.spectrum is None:
+            return np.ones_like(w)
+        s = np.broadcast_to(np.asarray(self.spectrum(w), float), w.shape)
+        _check_nonnegative(self.name, 'spectrum', s)
+        return s
 
 
 @dataclasses.dataclass(eq=False)
@@ -241,7 +261,8 @@ class BinnedCloud:
                 albedo and asymmetry do not all have the shape
                 (nbin, len(table_wavelength_um)), or an albedo is outside
                 [0, 1] or an asymmetry outside [-1, 1] (or either is not
-                finite), as for Cloud, up to rounding of 1e-9.
+                finite), as for Cloud, up to rounding of 1e-9, or an ext is
+                negative or not finite.
         """
         w = np.asarray(wavelength_um, float)
         tw = np.asarray(self.table_wavelength_um, float)
@@ -252,6 +273,7 @@ class BinnedCloud:
                 f'{self.name}: ext, albedo and asymmetry have shapes '
                 f'{shapes}; each must be (nbin, {tw.size}), one column per '
                 'table wavelength')
+        _check_nonnegative(self.name, 'ext table', self.ext)
         for what, table, lo in (('albedo', self.albedo, 0.0),
                                 ('asymmetry', self.asymmetry, -1.0)):
             t = np.asarray(table, float)
