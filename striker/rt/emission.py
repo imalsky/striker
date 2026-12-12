@@ -2507,8 +2507,8 @@ def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
                 _FALLBACKS['column_cuda'] += 1
                 n_calls = _FALLBACKS['column_cuda']
                 log.warn_once(_logger,
-                              '%s; the columns ran on column_kernel instead '
-                              '(slower, same results to float32 rounding), '
+                              '%s; the columns ran on a slower path instead '
+                              '(same results to float32 rounding), '
                               '%d calls so far',
                               err,
                               n_calls,
