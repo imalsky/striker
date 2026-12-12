@@ -26,13 +26,19 @@ import jax.numpy as jnp
 
 
 def sqrt_pos(x):
-    """sqrt(max(x, 0)) with a finite gradient (0) where x <= 0."""
+    """sqrt(max(x, 0)) with a finite gradient (0) where x <= 0.
+
+    A NaN x gives 0 (it is not > 0): callers check their inputs.
+    """
     pos = x > 0
     return jnp.where(pos, jnp.sqrt(jnp.where(pos, x, 1.0)), 0.0)
 
 
 def arccos_le1(x):
-    """arccos(clip(x, -1, 1)) with a finite gradient (0) where |x| >= 1."""
+    """arccos(clip(x, -1, 1)) with a finite gradient (0) where |x| >= 1.
+
+    A NaN x gives pi (it is not inside): callers check their inputs.
+    """
     inside = jnp.abs(x) < 1
     # Outside: arccos(+-1) = 0 or pi, as constants (no gradient path).
     return jnp.where(inside, jnp.arccos(jnp.where(inside, x, 0.0)),
@@ -40,7 +46,10 @@ def arccos_le1(x):
 
 
 def arcsin_le1(x):
-    """arcsin(clip(x, -1, 1)) with a finite gradient (0) where |x| >= 1."""
+    """arcsin(clip(x, -1, 1)) with a finite gradient (0) where |x| >= 1.
+
+    A NaN x gives -pi / 2 (it is not inside): callers check their inputs.
+    """
     inside = jnp.abs(x) < 1
     return jnp.where(inside, jnp.arcsin(jnp.where(inside, x, 0.0)),
                      jnp.where(x > 0, jnp.pi / 2, -jnp.pi / 2))
@@ -80,7 +89,8 @@ def check_lat_lon(lat, lon):
     if lon[-1] - lon[0] >= 360:
         raise ValueError(
             'longitudes must span less than 360 deg (one periodic copy of '
-            f'each column); got {lon[0]}...{lon[-1]}')
+            f'each column; drop a duplicate wrap-around column); got '
+            f'{lon[0]}...{lon[-1]}')
 
 
 def radius_of_atmosphere(ds, r_planet):

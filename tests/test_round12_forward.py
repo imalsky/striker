@@ -1,0 +1,208 @@
+"""Round-12 bug-hunt regressions: transmission, geometry helpers, utilities."""
+import dataclasses
+
+import jax
+import numpy as np
+import pytest
+
+import test_round11_rt as r11
+from striker import opacity, results, spectra
+from striker.atmosphere import clouds
+from striker.rt import fast_transit as ft
+from striker.rt import raystrike
+from striker.utils import interp, spectral
+
+# Thin gas (the default table is opaque to the top) so a deck at 1e-3 bar
+# shows in the depth.
+DECK_BAR = 1e-3
+
+
+def _deck_depth(atm, tab):
+    clear = spectra.transmission(atm, tab, r11.R_STAR, verbose=False,
+                                 dtype=np.float64).depth_ppm[0]
+    deck = spectra.transmission(atm, tab, r11.R_STAR,
+                                clouds=[clouds.gray_deck(DECK_BAR)],
+                                verbose=False, dtype=np.float64).depth_ppm[0]
+    return clear, deck
+
+
+def test_deck_with_one_longitude_column_is_not_dropped():
+    """One column makes the deck's slope along the ray 0 / 0: NaN, and the
+    deck was silently ignored (the depth of the clear atmosphere)."""
+    tab = r11._line_table(nw=5, scale=1e-4)
+    clear, deck_one = _deck_depth(r11._atm([0.0]), tab)
+    _, deck_many = _deck_depth(r11._atm(np.arange(8) * 45.0), tab)
+    assert (deck_many - clear).min() > 500.0
+    np.testing.assert_allclose(deck_one, deck_many, rtol=1e-12)
+
+
+def test_deck_at_a_pole_row_does_not_turn_longitude_noise_into_a_slope():
+    """A row at latitude 90 has cos(lat) = 6e-17: a 1e-12 relative pressure
+    noise between its columns gave the deck a huge slope, a wall along the
+    whole row (+461 ppm)."""
+    tab = r11._line_table(nw=5, scale=1e-4)
+    lon = np.arange(8) * 45.0
+    out = []
+    for noise in (0.0, 1e-12):
+        atm = r11._atm(lon, nlat=9, nz=30)
+        atm.lat[:] = np.linspace(-90.0, 90.0, 9)
+        for row in (0, -1):
+            atm.pressure[row] *= (1 + noise * np.cos(np.radians(lon)))[:,
+                                                                         None]
+        out.append(_deck_depth(atm, tab)[1])
+    np.testing.assert_allclose(out[1], out[0], rtol=1e-9)
+
+
+def test_doppler_pad_holds_a_redshift_of_vmax():
+    """A redshift of vmax is farther in ln(lambda) than a blueshift: at
+    R = 1e5 and vmax = 2000 km/s the old padding was 3 pixels short, and the
+    depths were NaN for speeds within vmax."""
+    dln, vmax = 1e-5, 2000e3
+    pad = ft.doppler_pad(vmax, dln)
+    assert pad - ft.DOPPLER_PAD_MARGIN >= -np.log1p(-vmax / r11.C) / dln
+    nw = 300
+    lam = 1e-6 * np.exp(dln * (np.arange(nw) - nw // 2))
+    tab_t, tab_p = np.arange(300.0, 3001.0, 100.0), np.logspace(-30, 8, 39)
+    log_k = (-29.0 + np.log10(tab_p)[None, :, None] -
+             np.log10(r11.K_B * tab_t)[:, None, None] + 0 * lam)
+    table = opacity.OpacityTable(tab_t, tab_p, lam, log_k)
+    atm = r11._atm(np.arange(8) * 45.0, nz=12)
+    model = spectra.TransmissionModel(atm, table, r11.R_STAR, doppler=True,
+                                      rotation=False, vmax=vmax,
+                                      dtype=np.float64).model
+    for sign in (1.0, -1.0):
+        wind = np.full_like(atm.vel_ew, sign * vmax)
+        depth = model.depth(atm.temperature, atm.pressure, wind, atm.vel_ns)
+        assert np.isfinite(np.asarray(depth)).all(), sign
+
+
+def test_sky_transmittance_flags_a_speed_beyond_the_padding_when_traced():
+    """depth() gives NaN when a traced speed overruns vmax; sky_transmittance
+    returned clamped values instead."""
+    atm = r11._atm(np.arange(8) * 45.0, nz=12)
+    model = spectra.TransmissionModel(atm, r11._line_table(nw=40), r11.R_STAR,
+                                      doppler=True, rotation=False,
+                                      vmax=1000.0, dtype=np.float64).model
+    wind = np.full_like(atm.vel_ew, 5000.0)
+    sky = jax.jit(model.sky_transmittance)(atm.temperature, atm.pressure,
+                                           wind, atm.vel_ns)
+    assert np.isnan(np.asarray(sky)).all()
+    ok = jax.jit(model.sky_transmittance)(atm.temperature, atm.pressure,
+                                          0.0 * wind, atm.vel_ns)
+    assert np.isfinite(np.asarray(ok)).all()
+
+
+def test_deck_inside_a_top_layer_at_zero_pressure_is_found():
+    """A model top at P = 0 (read as P_FLOOR by prepare) made the deck's
+    interpolation inf / inf: NaN altitude, and the deck was ignored."""
+    atm = r11._atm(np.arange(8) * 45.0, nz=12)
+    model = spectra.TransmissionModel(atm, r11._line_table(nw=5),
+                                      r11.R_STAR, dtype=np.float64).model
+    pressure = atm.pressure.copy()
+    pressure[..., 0] = 0.0
+    z_deck = np.asarray(model.deck_top_altitude(pressure, np.array([1e-4])))
+    assert np.isfinite(z_deck).all()
+    assert (z_deck <= model.alt[0]).all() and (z_deck >= model.alt[1]).all()
+
+
+@pytest.mark.parametrize('bad', ['descending', 'constant', 'nan', 'zero'])
+def test_doppler_refuses_wavelengths_it_cannot_shift(bad):
+    """Descending or constant wavelengths gave a negative padding or a
+    ZeroDivisionError; NaN and 0 passed unnoticed."""
+    atm = r11._atm(np.arange(8) * 45.0, nz=12)
+    tab = r11._line_table(nw=40)
+    model = spectra.TransmissionModel(atm, tab, r11.R_STAR, doppler=True,
+                                      rotation=False).model
+    wl = model.wl.copy()
+    wl = {'descending': wl[::-1], 'constant': np.full(5, 1.0),
+          'nan': np.r_[wl[:3], np.nan, wl[4:]],
+          'zero': np.r_[0.0, wl[1:]]}[bad]
+    with pytest.raises(ValueError, match='finite, positive and strictly'):
+        ft.Transit3D(atm.lat, atm.lon, atm.z, r11.R0, r11.R_STAR, [0.0], wl,
+                     model.opacity, doppler=True, rotation=False)
+
+
+def test_doppler_model_without_winds_says_so():
+    atm = r11._atm(np.arange(8) * 45.0, nz=12)
+    model = spectra.TransmissionModel(atm, r11._line_table(nw=40), r11.R_STAR,
+                                      doppler=True, rotation=False).model
+    with pytest.raises(ValueError, match='wind=False'):
+        model.depth(atm.temperature, atm.pressure)
+
+
+def test_model_refuses_an_atmosphere_with_another_bottom_radius():
+    """The model keeps the radius it was built with; a reused model gave the
+    old radius's spectrum (21695 ppm instead of 25815) with no warning."""
+    atm = r11._atm(np.arange(8) * 45.0, nz=12)
+    model = spectra.TransmissionModel(atm, r11._line_table(nw=5), r11.R_STAR,
+                                      dtype=np.float64)
+    other = dataclasses.replace(
+        atm, meta=dict(atm.meta, r_bottom=1.1 * atm.meta['r_bottom']))
+    with pytest.raises(ValueError, match='r_bottom'):
+        model(other)
+    np.testing.assert_array_equal(model(atm).depth_ppm,
+                                  model(atm).depth_ppm)
+
+
+def test_interp_columns_gradient_is_finite_with_repeated_end_nodes():
+    x = np.array([0.0, 1.0, 1.0])
+    y = np.array([0.0, 1.0, 2.0])
+    for xq in (0.5, 1.0, 2.0):
+        grad = jax.grad(lambda y_, q=xq: interp.interp_columns(
+            jax.numpy.asarray(x), np.array([q]), y_)[0].sum())(
+                jax.numpy.asarray(y))
+        assert np.isfinite(np.asarray(grad)).all(), xq
+    got, = interp.interp_columns(x, [1.0], y)
+    assert got[0] == np.interp(1.0, x, y)
+
+
+@pytest.mark.parametrize('shape', [(1, 8, 5), (8, 5), (4, 8, 5)])
+def test_interp_columns_broadcasts_per_column_queries(shape):
+    rng = np.random.default_rng(0)
+    x = np.sort(rng.uniform(size=(4, 8, 10)), -1)
+    y = rng.uniform(size=(4, 8, 10))
+    xq = rng.uniform(size=shape)
+    for conv in (np.asarray, jax.numpy.asarray):
+        got, = interp.interp_columns(conv(x), conv(xq), conv(y))
+        xq_full = np.broadcast_to(xq, (4, 8, 5))
+        want = np.array([[np.interp(xq_full[i, j], x[i, j], y[i, j])
+                          for j in range(8)] for i in range(4)])
+        np.testing.assert_allclose(got, want, rtol=1e-12)
+    with pytest.raises(ValueError, match='at least 1-D'):
+        interp.interp_columns(x, 0.5, y)
+
+
+@pytest.mark.parametrize('bad', [[0.0, 1.0, 2.0], [1.0, 2.0, np.inf],
+                                 [-1.0, 1.0, 2.0], [1.0, np.nan, 2.0]])
+def test_convolve_refuses_wavelengths_that_are_not_positive_and_finite(bad):
+    """0 and inf passed and returned the spectrum unsmoothed; negative and
+    NaN crashed on an integer conversion."""
+    with pytest.raises(ValueError, match='finite and positive'):
+        spectral.convolve_to_resolution(np.array(bad), np.ones(3), 100.0)
+
+
+def test_band_refuses_a_zero_wavelength():
+    """A 0 um entry made the Planck weights NaN, and band() then said the
+    throughput was zero."""
+    pc = results.PhaseCurve(np.array([0.0, 90.0]), np.array([0.0, 1.0, 2.0]),
+                            np.ones((2, 3)), np.ones((2, 3)),
+                            np.zeros((2, 3)), dict(t_star=5000.0))
+    with pytest.raises(ValueError, match='positive'):
+        pc.band(0.0, 2.0)
+
+
+def test_raystrike_mid_shell_extrapolates_the_top_pressure_in_float64():
+    """P0^2 / P1 underflowed float32 for P0 < 1e-19 Pa: NaN optical depths."""
+    lat, lon = np.array([-45.0, 45.0]), np.arange(4) * 90.0
+    alt = np.array([1e6, 5e5, 0.0])
+    tab = r11._line_table(nw=4)
+    shape = (2, 4, 3)
+    pressure = np.broadcast_to(np.array([1e-20, 1e-18, 1e-10], np.float32),
+                               shape).copy()
+    temperature = np.full(shape, 1000.0, np.float32)
+    wind = np.zeros(shape, np.float32)
+    tau = raystrike.build_raystrike_tau(
+        pressure, temperature, wind, wind, lat, lon, r11.R0,
+        ft.ds_from_alt(alt), np.asarray(tab.wavelength_um) * 1e-6, tab,
+        tab.log10_kappa, 90.0, 270.0, shell='mid')
+    assert all(np.isfinite(np.asarray(t)).all() for t in tau)

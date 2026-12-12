@@ -27,7 +27,8 @@ def interp_columns(x, xq, *ys, left=None, right=None):
 
     Args:
         x: (..., n) nodes, ascending along the last axis (n >= 2).
-        xq: (nq,) or (..., nq) query points.
+        xq: (nq,) or (..., nq) query points (the leading axes broadcast
+            to x's).
         *ys: Values on the nodes, each (..., n).
         left: Value below each column's first node (default: its first y).
         right: Value above each column's last node (default: its last y).
@@ -37,7 +38,8 @@ def interp_columns(x, xq, *ys, left=None, right=None):
 
     Raises:
         ValueError: If x has fewer than 2 nodes or is not ascending
-            (non-decreasing) along its last axis.
+            (non-decreasing) along its last axis, or xq is a scalar or its
+            leading axes do not broadcast to x's.
     """
     use_jax = any(isinstance(a, jax.Array) for a in (x, xq) + ys)
     xp = jnp if use_jax else np
@@ -50,8 +52,11 @@ def interp_columns(x, xq, *ys, left=None, right=None):
         raise ValueError('interp_columns: the nodes x must be ascending '
                          'along the last axis (reverse descending columns)')
     xq = xp.asarray(xq, float)
-    if xq.ndim == 1:
-        xq = xp.broadcast_to(xq, x.shape[:-1] + xq.shape)
+    if xq.ndim == 0:
+        raise ValueError('interp_columns: xq must be at least 1-D, got a '
+                         'scalar; pass [xq]')
+    # (nq,) is shared by every column; (..., nq) must broadcast to them.
+    xq = xp.broadcast_to(xq, x.shape[:-1] + xq.shape[-1:])
     # Node j with x[j] <= xq < x[j + 1], as np.interp's binary search.
     if use_jax:
         j = jax.vmap(lambda xc, qc: jnp.searchsorted(xc, qc, side='right'))(
@@ -74,7 +79,10 @@ def interp_columns(x, xq, *ys, left=None, right=None):
         y = xp.broadcast_to(xp.asarray(y, float), x.shape)
         y0 = xp.take_along_axis(y, j, -1)
         y1 = xp.take_along_axis(y, j + 1, -1)
-        slope = (y1 - y0) / (x1 - x0)
+        # Repeated end nodes give dx = 0 where the result is replaced below;
+        # a masked 0 / 0 would still turn a gradient to NaN.
+        dx = x1 - x0
+        slope = xp.where(dx > 0, (y1 - y0) / xp.where(dx > 0, dx, 1.0), 0.0)
         v = slope * (xq - x0) + y0
         v = xp.where(at_end, y[..., -1:], v)
         v = xp.where(below, y[..., :1] if left is None else left, v)

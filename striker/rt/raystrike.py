@@ -614,10 +614,11 @@ def _doppler_bracket_window(lambdas, wavelengths, beta_max):
 def _bucket(window):
     """Rounds a Doppler bracket window up to a power of 2 (0 stays 0).
 
-    window is a static argument of _step_dop; bucketing it means a sweep
-    over winds or rotation rates compiles once per bucket rather than once
-    per call. A wider window gives the same brackets (the extra candidates
-    lie beyond each query's provable range; see _step_dop).
+    window is a static argument of _batch_dop and _step_dop; bucketing it
+    means a sweep over winds or rotation rates compiles once per bucket
+    rather than once per call. A wider window gives the same brackets (the
+    extra candidates lie beyond each query's provable range; see
+    _step_dop).
     """
     return 0 if window <= 0 else max(4, 1 << (int(window) - 1).bit_length())
 
@@ -830,7 +831,9 @@ def raystrike_tau_batches(pressure,
         # k+1" on the padded arrays is levels k-1 and k of the real ones
         # (winds: level k-1, the upper level of the pair, as 'c' takes
         # level k).
-        pressure, temperature = np.asarray(pressure), np.asarray(temperature)
+        # (float64: P0^2 underflows float32 below about 1e-19 Pa.)
+        pressure, temperature = np.asarray(pressure, float), np.asarray(
+            temperature)
         vel_ew, vel_ns = np.asarray(vel_ew), np.asarray(vel_ns)
         p_top = pressure[..., :1]**2 / pressure[..., 1:2]
         pressure = np.concatenate([p_top, pressure], axis=-1)

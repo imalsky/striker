@@ -419,9 +419,9 @@ class PhaseCurve(_Saveable):
                              f'not {t_star!r}')
         wl = np.asarray(self.wavelength_um, float)
         if wl.ndim != 1 or not np.all(np.isfinite(wl)) or np.any(
-                np.diff(wl) <= 0):
-            raise ValueError('wavelength_um must be a finite, strictly '
-                             'ascending 1-D grid for band()')
+                wl <= 0) or np.any(np.diff(wl) <= 0):
+            raise ValueError('wavelength_um must be a finite, positive, '
+                             'strictly ascending 1-D grid for band()')
         sel = (wl >= lo_um) & (wl <= hi_um)
         if sel.sum() < 2:
             raise ValueError(

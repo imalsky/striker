@@ -50,11 +50,11 @@ def convolve_to_resolution(wavelength_um, spectrum, resolution):
 
     Raises:
         ValueError: If resolution is not a finite positive number (a bool or
-            an array is refused too), there are fewer than 2 wavelengths,
-            spectrum's last axis has a different length, the grid is not
-            strictly ascending, it is so uneven that resampling would need
-            over 50 times as many points, or the profile's half-width (4
-            sigma) is longer than the grid.
+            an array is refused too), there are fewer than 2 wavelengths or
+            any is not finite and positive, spectrum's last axis has a
+            different length, the grid is not strictly ascending, it is so
+            uneven that resampling would need over 50 times as many points,
+            or the profile's half-width (4 sigma) is longer than the grid.
     """
     r = np.asarray(resolution)
     if (isinstance(resolution, (bool, np.bool_)) or r.ndim != 0 or
@@ -62,9 +62,15 @@ def convolve_to_resolution(wavelength_um, spectrum, resolution):
         raise ValueError('resolution (lambda / FWHM) must be a finite, '
                          f'positive number, not {resolution!r}')
     resolution = float(r)
-    lnw = np.log(np.asarray(wavelength_um, float))
-    if lnw.ndim != 1 or lnw.size < 2:
-        raise ValueError('need a 1-D grid of at least 2 wavelengths')
+    wl = np.asarray(wavelength_um, float)
+    if wl.ndim != 1 or wl.size < 2:
+        raise ValueError('need a 1-D grid of at least 2 wavelengths, got '
+                         f'shape {wl.shape}')
+    bad = ~(np.isfinite(wl) & (wl > 0))
+    if bad.any():
+        raise ValueError('the wavelengths [um] must be finite and positive; '
+                         f'got {wl[bad][:3]} (drop those entries)')
+    lnw = np.log(wl)
     d = np.asarray(spectrum, float)
     if d.ndim == 0 or d.shape[-1] != lnw.size:
         raise ValueError(f'spectrum has shape {np.shape(spectrum)}; its last '

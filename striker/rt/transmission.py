@@ -12,9 +12,10 @@ Rauscher C code (RAYSTRIKE == 1). The entry points::
 Two backends trace the same rays:
 
   'fast': fast_transit.Transit3D. Opacities once per (column, level); each
-    ray crossing blends the cells around it (in ln kappa for the gas by
-    default: kappa_blend); any number of phases in one call; clouds and
-    Doppler shifts.
+    ray crossing blends the cells around it (kappa_blend: by default the
+    cells' T and ln P, with kappa looked up once per crossing; or kappa
+    itself, in ln kappa or linearly); any number of phases in one call;
+    clouds and Doppler shifts.
   'raystrike': raystrike.py. T and P interpolated, and the opacity looked
     up, at every ray crossing; faithful to the C code, including its
     reading of each ray's tangent latitude row along the whole path (the
@@ -98,7 +99,7 @@ def transmission(atmosphere,
     """Computes the transit depth of a 3D atmosphere.
 
     Args:
-      atmosphere: gcm.Atmosphere (or anything with lat, lon, z or alt,
+      atmosphere: gcm.Atmosphere (or anything with lat, lon, z,
         pressure [Pa], temperature [K], vel_ew, vel_ns on
         (nlat, nlon, ntau), altitudes descending to 0).
       opacity: opacity.OpacityTable (from .dat files or PCA tables).
@@ -680,8 +681,8 @@ def deck_min_kappa(z, r_planet):
     """The smallest gray-deck kappa [1/m] the fast backend makes a surface.
 
     A gray deck is a hard surface (see TransmissionModel._inputs) once a
-    chord across one level below its top, of length ~2 sqrt(2 r dz), has
-    optical depth >~ 30.
+    half-chord across one level below its top, of length about
+    sqrt(2 r dz), has optical depth >~ 30 (_DECK_TAU).
     """
     z = np.asarray(z, float)
     dz = float(np.min(-np.diff(z))) if z.size > 1 else float(z.max())
@@ -994,6 +995,9 @@ class TransmissionModel:
                        lon_step, dtype, kappa_blend)
         _warn_c_convention('fast', convention, doppler, phase)
         meta_in = getattr(atmosphere, 'meta', {})
+        # What the atmosphere said at construction (r_planet may override
+        # it): _fields refuses a later atmosphere that says otherwise.
+        self._meta_r_bottom = meta_in.get('r_bottom')
         if r_planet is None:
             r_planet = meta_in.get('r_bottom')
             if r_planet is None:
@@ -1098,7 +1102,8 @@ class TransmissionModel:
 
         Raises:
           ValueError: If the atmosphere's grid (shape, or its lat, lon or z
-            values) is not the model's, or it has P <= 0 cells.
+            values) or its meta['r_bottom'] is not the model's, or it has
+            P <= 0 cells.
         """
         T, P = (np.asarray(getattr(atmosphere, k), float)
                 for k in ('temperature', 'pressure'))
@@ -1117,6 +1122,13 @@ class TransmissionModel:
                     f"the atmosphere's {name} grid differs from the model's "
                     '(same shape, different values); build a new '
                     'TransmissionModel for it')
+        r_bottom = getattr(atmosphere, 'meta', {}).get('r_bottom')
+        if r_bottom != self._meta_r_bottom:
+            raise ValueError(
+                f"the atmosphere's meta['r_bottom'] = {r_bottom!r} m differs "
+                f"from the {self._meta_r_bottom!r} m the model was built "
+                'with, and the model keeps its radius; build a new '
+                'TransmissionModel for it')
         u = np.asarray(getattr(atmosphere, 'vel_ew', np.zeros_like(P)), float)
         v = np.asarray(getattr(atmosphere, 'vel_ns', np.zeros_like(P)), float)
         if np.any(P <= 0):
@@ -1370,8 +1382,10 @@ class TransmissionModel:
 
         Returns:
           (nphase, nw) depth [ppm]. With doppler, all NaN if a
-          line-of-sight speed exceeds the model's vmax (the shift would
-          otherwise be clipped silently): build the model with a vmax that
+          line-of-sight speed exceeds the model's vmax by more than the
+          padding's margin of a few pixels (fast_transit.DOPPLER_PAD_MARGIN;
+          the shift would otherwise be clipped silently; a speed between
+          vmax and that is not flagged): build the model with a vmax that
           bounds every wind and rotation rate you will pass. Unlike
           __call__, nothing is trimmed: with doppler the outer pixels (where
           shifts up to vmax read beyond the opacity table; see

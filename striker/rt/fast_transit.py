@@ -160,6 +160,9 @@ LN_UNIFORM_TOLERANCE = 0.01
 # Optical depth an opaque deck adds to a limb crossing one full layer below
 # its top (in proportion for less): limb_emission.
 DECK_TAU = 1e6
+# Rows with cos(latitude) below this (within ~6e-5 degrees of a pole) have no
+# longitude spacing to measure a deck's slope along (deck_weights).
+MIN_COS_LAT = 1e-6
 
 
 def ln_uniform_deviation(wl):
@@ -879,7 +882,7 @@ def los_velocity(u,
     if wind:
         out = out + u * jnp.sin(ang) + v * jnp.cos(ang) * jnp.sin(lr)
     if rotation:
-        omega = 2.0 * np.pi / (p_rot_days * 86400.0)
+        omega = 2.0 * np.pi / (p_rot_days * doppler_lib.SECONDS_PER_DAY)
         out = out + omega * (r_planet +
                              jnp.asarray(alt)) * jnp.sin(ang) * jnp.cos(lr)
     return out
@@ -1079,7 +1082,8 @@ def doppler_pad(vmax, dlnlam, margin=DOPPLER_PAD_MARGIN):
     Returns:
       The padding [pixels].
     """
-    return int(np.ceil(np.log1p(vmax / constants.C_M_S) / dlnlam)) + margin
+    # A redshift (v = -vmax) shifts farther in ln(lam) than a blueshift.
+    return int(np.ceil(-np.log1p(-vmax / constants.C_M_S) / dlnlam)) + margin
 
 
 def doppler_rows(rows, i0, f, pad, n):
@@ -1391,6 +1395,14 @@ class Transit3D:
         self.r_planet, self.r_star = float(r_planet), float(r_star)
         self.phases = np.atleast_1d(np.asarray(phases, float))
         self.wl = np.asarray(wl, float)
+        if doppler and (self.wl.ndim != 1 or not np.all(np.isfinite(self.wl))
+                        or np.any(self.wl <= 0) or
+                        np.any(np.diff(self.wl) <= 0)):
+            raise ValueError(
+                'Doppler shifts need wavelengths [um] that are finite, '
+                'positive and strictly ascending (a 1-D array); got shape '
+                f'{self.wl.shape}, starting {self.wl.ravel()[:3]}; sort '
+                'them or drop the bad ones')
         lnw = np.log(self.wl)
         self.dlnlam = float(
             (lnw[-1] - lnw[0]) /
@@ -1806,13 +1818,17 @@ class Transit3D:
           (vs, vc), each (nlat * A,) [m/s]: vs = u + omega (r_planet + alt)
           cos(lat), vc = v sin(lat) (each term only if it is on).
         """
+        if self.wind and (u is None or v is None):
+            raise ValueError(
+                'this Doppler model includes the wind (wind=True): pass the '
+                'winds u and v [m/s], or build it with wind=False')
         lat = jnp.radians(jnp.asarray(self.lat))[:, None]
         vs = vc = jnp.zeros((self.nlat, self.npair))
         if self.wind:
             vs = vs + self.pairs(u)
             vc = vc + self.pairs(v) * jnp.sin(lat)
         if self.rotation:
-            omega = 2.0 * np.pi / (self.p_rot * 86400.0)
+            omega = 2.0 * np.pi / (self.p_rot * doppler_lib.SECONDS_PER_DAY)
             vs = vs + omega * (self.r_planet +
                                jnp.asarray(self.alt_shell[self.pk])[None]
                                ) * jnp.cos(lat)
@@ -2018,7 +2034,8 @@ class Transit3D:
         Returns:
           (nlat, nlon) deck-top altitude [m] (the highest of the decks).
         """
-        lnP = jnp.log(jnp.asarray(P, jnp.float64))
+        # A level at P = 0 (a model top) is read as P_FLOOR, as prepare().
+        lnP = jnp.log(jnp.maximum(jnp.asarray(P, jnp.float64), P_FLOOR))
         z = jnp.asarray(self.alt)
         nt = self.ntau
 
@@ -2028,7 +2045,10 @@ class Transit3D:
             k = jnp.clip(jnp.sum(lnP < lp, axis=-1), 1, nt - 1)
             lo = jnp.take_along_axis(lnP, (k - 1)[..., None], -1)[..., 0]
             hi = jnp.take_along_axis(lnP, k[..., None], -1)[..., 0]
-            f = jnp.clip((lp - lo) / (hi - lo), 0.0, 1.0)
+            span = hi - lo
+            f = jnp.clip(
+                jnp.where(span > 0, (lp - lo) / jnp.where(span > 0, span, 1.0),
+                          1.0), 0.0, 1.0)
             return z[k - 1] + f * (z[k] - z[k - 1])
 
         tops = jnp.stack([one(lp) for lp in jnp.log(jnp.atleast_1d(p_top))])
@@ -2070,7 +2090,8 @@ class Transit3D:
         arrs = self.arrs if arrs is None else arrs
         geo = arrs['deck']
         if geo is None:
-            raise ValueError("hard deck surfaces need shell='linear'")
+            raise ValueError("hard deck surfaces need shell='linear', not "
+                             f'{self.shell!r}; build the model with it')
         z = jnp.asarray(self.alt)
         nt = self.ntau
         # Ray j crosses level k only if k <= j.
@@ -2105,7 +2126,12 @@ class Transit3D:
             dz = ((1.0 - gl) * (z_deck[sl0, mn] - z_deck[sl0, m]) + gl *
                   (z_deck[sl1, mn] - z_deck[sl1, m]))
             # Deck slope per metre along the ray.
-            a = jnp.abs(dz) / (dlon * r[None, :] * cos_lat[:, None])
+            # No slope where the column spacing is 0 (one longitude column)
+            # or the row sits on a pole (cos lat ~ 0): a rise over a zero
+            # spacing is 0 / 0, or noise blown up by the divide.
+            den = dlon * r[None, :] * cos_lat[:, None]
+            ok = (dlon > 0) & (cos_lat[:, None] > MIN_COS_LAT)
+            a = jnp.where(ok, jnp.abs(dz) / jnp.where(ok, den, 1.0), 0.0)
             s = jnp.minimum(a * r[None, :], s_next[None, :])
             return a * s - s**2 / (2.0 * r[None, :])
 
@@ -2313,7 +2339,7 @@ class Transit3D:
         # (C, q, l, 2 nt, n) -> (q, 2, l, nt, nw).
         t = jnp.moveaxis(t, 0, -2).reshape(nq, self.nlat, 2 * nt, -1)
         t = t[..., :self.nw].reshape(nq, self.nlat, 2, nt, self.nw)
-        return jnp.moveaxis(t, 2, 1)
+        return self._nan_if_over(pre, jnp.moveaxis(t, 2, 1))
 
     def _crossing_sources(self):
         """Each level crossing's source latitude rows and their weights.
@@ -2372,7 +2398,8 @@ class Transit3D:
 
         Returns:
           A dict: first (nf, nt + 1) bool, area2 (nlat, nf, 2) each row's
-          two rays' areas / r_star^2, area (nlat, ntau) each ray's.
+          two rays' areas / r_star^2, area (nlat, ntau) each ray's, deck
+          (_limb_deck_geometry).
         """
         if self._limb_geo is not None:
             return self._limb_geo
@@ -2443,12 +2470,12 @@ class Transit3D:
         Doppler the opacities are shifted as in depth(). The crossings are
         transmission rays': each level crossing carries dtau = w kappa,
         with the gas's kappa blended between its (2 columns) x (2 latitude
-        rows) as the model's kappa_blend says (default in log kappa, a
-        geometric mean: between neighbouring columns the pressure at a
-        fixed altitude varies exponentially, and a linear mean overweights
-        the denser column) and the clouds' linearly; T is blended
-        linearly. Computed in float32 (Planck's nu^3 / c^2 factor
-        in float64 first), ~1e-6 relative.
+        rows) in ln kappa, a geometric mean, unless kappa_blend is 'linear'
+        (the default, 'state', blends in ln kappa here too: between
+        neighbouring columns the pressure at a fixed altitude varies
+        exponentially, and a linear mean overweights the denser column) and
+        the clouds' linearly; T is blended linearly. Computed in float32
+        (Planck's nu^3 / c^2 factor in float64 first), ~1e-6 relative.
 
         The crossings are the model's own (the layout depth() uses). Every
         wavelength chunk and phase runs in one compiled program (limb_sweep:
@@ -2480,7 +2507,8 @@ class Transit3D:
           ValueError: Unless shell is 'linear'.
         """
         if self.shell != 'linear':
-            raise ValueError("limb_emission needs shell='linear'")
+            raise ValueError("limb_emission needs shell='linear', not "
+                             f'{self.shell!r}; build the model with it')
         arrs = self.arrs if arrs is None else arrs
         geo = self._limb_geometry()
         xing = arrs['xing']
@@ -3015,8 +3043,9 @@ def _limb_kernel(lnk,
                  pad=0):
     """One phase's limb sums for one wavelength batch (Transit3D.limb_emission).
 
-    Module-level, with only the grid's shape static: it refers to no model,
-    and its compiled code is shared by every model of that shape.
+    Module-level, with only the grid's shape and the batching (the static
+    arguments) fixed: it refers to no model, and its compiled code is shared
+    by every model of that shape.
 
     Args:
       lnk: (nlat * A, n) gas ln kappa; with shift, (nlat * A, n + 2 pad)
@@ -3090,7 +3119,7 @@ def _limb_kernel(lnk,
             h, dz, c, s_k, s_up = deck_geo[:, :, None, :, None, None]
             rr = rho.reshape(nf, 2, p, nl, 2)
             x = rr * dz
-            s_d = jnp.sqrt(jnp.maximum((h + x) * (c + x), 0.0))
+            s_d = geometry.sqrt_pos((h + x) * (c + x))
             den = s_up - s_k
             frac = jnp.where(den > 0,
                              jnp.clip((s_up - s_d) / jnp.where(den > 0, den,
@@ -3112,15 +3141,15 @@ def _limb_kernel(lnk,
     later = (same_b & (q_[None, None, :] > q_[None, :, None])).astype(f32)
     r_idx = jnp.arange(nf)
 
-    def padn(x):
-        return jnp.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, n_pad - n)])
-
-    def batches(x):
-        # (..., n_pad) -> (nb, ..., sub).
-        x = padn(x)
+    def batches(x, mode='constant'):
+        # (..., n) -> (nb, ..., sub), padded to nb * sub.
+        x = jnp.pad(x, [(0, 0)] * (x.ndim - 1) + [(0, n_pad - n)], mode=mode)
         return jnp.moveaxis(x.reshape(x.shape[:-1] + (nb, sub)), -2, 0)
 
-    xs = dict(pref=batches(pref), x0=batches(x0))
+    # The Planck factors are padded with their last value: zeros there make
+    # pref / expm1(x0) 0 / 0, whose gradient is NaN even though the padded
+    # wavelengths are dropped.
+    xs = dict(pref=batches(pref, 'edge'), x0=batches(x0, 'edge'))
     if shift is None:
         xs['lk'] = batches(lnk)
     else:
