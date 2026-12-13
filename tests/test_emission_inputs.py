@@ -92,6 +92,20 @@ def test_one_longitude_column_is_always_visible(phase):
     np.testing.assert_allclose(float(uniform), np.pi, rtol=1e-12)
 
 
+def test_longitude_gaps_over_180_degrees_are_refused():
+    """Checks projected_area_weights refuses a grid with a gap over 180 deg
+    (across the wrap too): its weights missed part of the visible hemisphere
+    (a sum of 0 at phase 0 for 0, 10, 20 deg). A gap of exactly 180 deg is
+    exact: the weights sum to pi at every phase."""
+    for lon in ([0.0, 90.0], [0.0, 10.0, 20.0], [0.0, 181.0]):
+        with pytest.raises(ValueError, match='deg gap'):
+            flux.projected_area_weights([-30.0, 30.0], lon, 0.0)
+    for lon in ([0.0, 180.0], [10.0, 100.0, 190.0]):
+        for phase in (0.0, 37.0, 90.0, 250.0):
+            _, solid = flux.projected_area_weights([-30.0, 30.0], lon, phase)
+            np.testing.assert_allclose(float(solid), np.pi, rtol=1e-12)
+
+
 def test_one_longitude_emission_runs_on_the_nightside(opac):
     """A grid with one longitude is the same seen from the opposite side (it
     raised 'no longitude column is visible' at phase 0)."""

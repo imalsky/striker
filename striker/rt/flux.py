@@ -36,6 +36,11 @@ MIN_PLAUSIBLE_AREA_RATIO = 1e-5
 # while a real Earth around the Sun covers 8e-5.
 MIN_PLAUSIBLE_GIANT_AREA_RATIO = 1e-4
 GIANT_RADIUS = 2e7
+# The widest longitude gap [deg] projected_area_weights takes, and the slack
+# for rounding in it. Past 180 deg a whole visible hemisphere can hold no
+# column's centre, and the weights then miss part of the disc.
+MAX_LONGITUDE_GAP_DEG = 180.0
+_LONGITUDE_GAP_SLACK_DEG = 1e-9
 
 
 def _check_radius(name, value, plausible, hint):
@@ -271,6 +276,22 @@ def _cell_edges_lon(lon):
     return np.stack([0.5 * (prv + lon), 0.5 * (lon + nxt)], axis=-1)
 
 
+def _check_longitude_gaps(lon):
+    """Raises ValueError for several longitudes with a gap over 180 deg."""
+    lon = np.asarray(lon, float)
+    if lon.size < 2:
+        return
+    gaps = np.append(np.diff(lon), lon[0] + 360.0 - lon[-1])
+    k = int(np.argmax(gaps))
+    if gaps[k] > MAX_LONGITUDE_GAP_DEG + _LONGITUDE_GAP_SLACK_DEG:
+        raise ValueError(
+            f'the longitudes leave a {gaps[k]:.6g} deg gap (from '
+            f'{lon[k]:g} to {lon[(k + 1) % lon.size]:g} deg), over '
+            f'{MAX_LONGITUDE_GAP_DEG:g} deg: the disc weights would miss part '
+            'of the visible hemisphere. Add columns across the gap, or pass '
+            'one column for a planet that is uniform in longitude')
+
+
 def projected_area_weights(lat, lon, phase):
     """Each column's share of the planet's disc, as seen at this phase.
 
@@ -298,7 +319,12 @@ def projected_area_weights(lat, lon, phase):
     Returns:
         (weight, solid): (nlat, nlon) weights, 0 behind the limb, and their
         sum.
+
+    Raises:
+        ValueError: If lon has several columns and a gap between neighbours
+            (the one across the wrap too) is over MAX_LONGITUDE_GAP_DEG.
     """
+    _check_longitude_gaps(lon)
     edges = _cell_edges_lat(lat)
     a, b = edges[:-1], edges[1:]
     # int cos^2 = lat / 2 + sin(2 lat) / 4.
