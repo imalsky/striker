@@ -47,6 +47,7 @@ from striker import results
 from striker.opacity import chimera
 from striker.opacity import lookup
 from striker.opacity import prt
+from striker.utils import checks
 from striker.utils import constants
 from striker.utils import interp
 from striker.utils import log
@@ -544,7 +545,9 @@ class OpacityTable:
             An OpacityTable.
 
         Raises:
-            ValueError: If the species tables are on different grids (to a
+            ValueError: If n_lambda is not a positive integer or cia_pairs is
+                not a list of 'A-B' strings, the species tables are on
+                different grids (to a
                 relative 1e-5, i.e. printf precision), the CIA file has no
                 block at one of their temperatures, a file is empty or
                 compressed, or a cross section or abundance is out of range.
@@ -552,6 +555,9 @@ class OpacityTable:
         if not species or not isinstance(species, dict):
             raise ValueError('from_dat needs a dict of at least one species: '
                              "{'H2O': 'opacH2O.dat', ...}")
+        chimera.check_cia_pairs(cia_pairs)
+        if n_lambda is not None:
+            checks.check_positive_int('n_lambda', n_lambda)
         real = {}
         for name, path in species.items():
             key = os.path.realpath(path)

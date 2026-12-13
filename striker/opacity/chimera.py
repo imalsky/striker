@@ -15,6 +15,7 @@ import os
 
 import numpy as np
 
+from striker.utils import checks
 from striker.utils import constants
 from striker.utils import interp
 
@@ -79,6 +80,7 @@ class Opac:
                 than nlambda blocks need, repeats a temperature, pressure or
                 wavelength, or holds a negative cross section.
         """
+        checks.check_positive_int('nlambda', nlambda)
         check_text_file(filepath)
         with open(filepath, encoding='utf-8') as f:
             temperatures = np.array(next(f, '').split(), dtype=float)
@@ -421,6 +423,7 @@ class CIA:
                 columns, or pressures is not ascending.
             KeyError: If a pair's species is not in chem.
         """
+        check_cia_pairs(cia_pairs)
         _check_ascending(pressures, 'CIA pressures')
         if npres != len(pressures):
             raise ValueError(f'npres={npres} but {len(pressures)} pressures '
@@ -556,6 +559,29 @@ class CIA:
             pair_density = (n1 * n2).T  # -> (temperature, pressure)
             pair_opac = self.opac_temp[:, :, i]  # (temperature, wavelength)
             self.opac += pair_density[:, :, None] * pair_opac[:, None, :]
+
+
+def check_cia_pairs(cia_pairs):
+    """Raises ValueError unless cia_pairs is a sequence of 'A-B' strings.
+
+    One string would be read as its characters.
+
+    Args:
+        cia_pairs: The pairs, e.g. ('H2-H2', 'H2-He').
+
+    Raises:
+        ValueError: If it is a single string, or a pair is not 'A-B'.
+    """
+    if isinstance(cia_pairs, (str, bytes)):
+        raise ValueError(
+            'cia_pairs must be a list of pairs such as '
+            f"['H2-H2', 'H2-He'], not the one string {cia_pairs!r}: wrap it "
+            'in a list')
+    for pair in cia_pairs:
+        if not isinstance(pair, str) or pair.count('-') != 1:
+            raise ValueError(
+                f"each CIA pair must be a string 'A-B' (e.g. 'H2-He'), not "
+                f'{pair!r}')
 
 
 def _cia_partner(chem, species, pair):

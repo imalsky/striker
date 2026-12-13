@@ -59,6 +59,23 @@ def check_ascending(name, values, strict=True):
     return values
 
 
+def check_positive_int(name, value):
+    """Raises ValueError unless value is an integer of at least 1.
+
+    A bool, a float, a string and a NumPy bool are refused.
+
+    Args:
+        name: The argument's name, for the message.
+        value: The value to check.
+
+    Raises:
+        ValueError: If value is not a positive integer.
+    """
+    if (isinstance(value, (bool, np.bool_)) or
+            not isinstance(value, (int, np.integer)) or value < 1):
+        raise ValueError(f'{name} must be a positive integer, not {value!r}')
+
+
 def renamed_argument(func_name, old_name, old_value, new_name, new_value):
     """Resolves an argument that was renamed (e.g. to carry its unit).
 

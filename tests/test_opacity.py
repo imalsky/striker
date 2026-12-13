@@ -149,6 +149,19 @@ def test_opacity_table_refuses_empty_non_real_and_huge_input(tmp_path):
         opacity.OpacityTable.load(path, stride=True)
 
 
+def test_from_dat_checks_n_lambda_and_cia_pairs_before_reading(tmp_path):
+    """Checks from_dat refuses n_lambda of 0, True, 2.5 or '3', and cia_pairs
+    given as one string, by name, before it reads any file (the paths here do
+    not exist)."""
+    species = {'H2O': str(tmp_path / 'none.dat')}
+    args = (species, str(tmp_path / 'cia.dat'), str(tmp_path / 'chem.dat'))
+    for bad in (0, True, 2.5, '3'):
+        with pytest.raises(ValueError, match='n_lambda must be a positive'):
+            opacity.OpacityTable.from_dat(*args, n_lambda=bad, verbose=False)
+    with pytest.raises(ValueError, match='cia_pairs must be a list'):
+        opacity.OpacityTable.from_dat(*args, cia_pairs='H2-H2', verbose=False)
+
+
 def test_save_and_load_expand_a_leading_tilde(tmp_path, monkeypatch):
     """Checks save and load treat ~ as the home folder, as results.save does
     (they made a folder called '~')."""
