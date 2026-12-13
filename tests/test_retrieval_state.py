@@ -376,6 +376,36 @@ def test_check_state_reads_a_concrete_altitude_and_skips_a_traced_one():
     jax.vmap(lambda s: state_lib.check_state(s, shape, True, True))(batch)
 
 
+def test_native_inputs_must_be_physical_when_concrete():
+    """Checks native_altitudes and on_altitude_levels refuse a concrete
+    temperature, radius, mass or mean molecular weight that is zero,
+    negative or not finite (mu_amu = 0 gave NaN altitudes), and that a traced
+    one is not checked."""
+    p_nat = np.logspace(1, -6, 20) * PA_PER_BAR
+    t_nat = 1200.0 * np.ones((2, 20))
+    alt = 2e6 * np.linspace(1.0, 0.0, 5)
+    cold = t_nat.copy()
+    cold[1, 7] = 0.0
+    for name, kw in (('mu_amu', dict(mu_amu=0.0)),
+                     ('mu_amu', dict(mu_amu=np.nan)),
+                     ('mass', dict(mass=-MASS)),
+                     ('r_planet', dict(r_planet=0.0)),
+                     ('mass', dict(mass=np.inf)),
+                     ('temperature', dict(temperature=cold))):
+        args = dict(temperature=t_nat, r_planet=R_P, mass=MASS, mu_amu=2.3)
+        args.update(kw)
+        with pytest.raises(ValueError, match=rf'{name} .* finite and positive'):
+            state_lib.native_altitudes(pressure_pa=p_nat, **args)
+        with pytest.raises(ValueError, match=rf'{name} .* finite and positive'):
+            state_lib.on_altitude_levels(pressure_pa=p_nat, altitude=alt,
+                                         **args)
+    want = state_lib.native_altitudes(t_nat, p_nat, R_P, MASS, 2.3)
+    got = jax.jit(lambda m, mu: state_lib.native_altitudes(
+        t_nat, p_nat, R_P, m, mu))(MASS, 2.3)
+    np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-12)
+
+
+
 def test_a_list_of_traced_altitudes_works_under_jit():
     """Checks check_state and on_altitude_levels take an altitude given as a
     Python list of traced scalars (the concrete-value checks crashed on it)."""

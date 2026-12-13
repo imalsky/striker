@@ -135,12 +135,14 @@ wherever it is: its result depends on ``r_planet + altitude`` only.
 ``native_altitudes`` finds the altitudes of the native levels, and so the
 highest column top. The native pressures go deepest first: ``native_altitudes``
 and ``on_altitude_levels`` refuse (when concrete) pressures that are not
-finite, positive and strictly descending, or have fewer than 2 levels. A
-descending order is what the top-first order would give. ``r_planet`` is
-taken in float64 whatever its dtype, so ``floor_columns`` counts the capped
-columns that ``native_altitudes`` made. ``level_altitudes`` chooses the levels
-from it, and ``on_altitude_levels`` puts the columns on them; it refuses (when
-concrete) a level below altitude 0, where the native data end. Both use the same
+finite, positive and strictly descending, or have fewer than 2 levels. They
+also refuse (when concrete) a temperature, ``r_planet``, ``mass`` or
+``mu_amu`` that is not finite and positive. A descending order is what the
+top-first order would give. ``r_planet`` is taken in float64 whatever its
+dtype, so ``floor_columns`` counts the capped columns that
+``native_altitudes`` made. ``level_altitudes`` chooses the levels from it, and
+``on_altitude_levels`` puts the columns on them; it refuses (when concrete) a
+level below altitude 0, where the native data end. Both use the same
 hydrostatic routine as the forward code
 (:func:`striker.atmosphere.gcm.hydrostatic_columns` and
 :func:`striker.atmosphere.gcm.columns_on_levels`). Check

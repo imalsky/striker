@@ -246,6 +246,25 @@ def _check_native_pressures(pressure_pa):
             f'pressure_pa[::-1]; got {p}')
 
 
+def _check_native_inputs(temperature, r_planet, mass, mu_amu):
+    """Raises ValueError unless each concrete temperature, radius, mass and
+    mean molecular weight is finite and positive, naming the first bad value.
+    Traced inputs are not checked: their values are unknown."""
+    for name, unit, x in (('temperature', 'K', temperature),
+                          ('r_planet', 'm', r_planet), ('mass', 'kg', mass),
+                          ('mu_amu', 'amu', mu_amu)):
+        if _is_traced(x):
+            continue
+        v = np.atleast_1d(np.asarray(x, float))
+        bad = np.argwhere(np.logical_not(np.isfinite(v) & (v > 0.0)))
+        if bad.size:
+            cell = tuple(int(i) for i in bad[0])
+            raise ValueError(
+                f'{name} [{unit}] must be finite and positive, not '
+                f'{v[cell]} (at index {cell} of {v.shape}): pass a physical '
+                'value')
+
+
 def _top_first(temperature, pressure_pa, mu_amu):
     """Checks native columns and orders them top first, in float64.
 
@@ -305,8 +324,10 @@ def native_altitudes(temperature, pressure_pa, r_planet, mass, mu_amu):
       ValueError: If pressure_pa is not 1-D with temperature's last length,
         or (when not traced) has fewer than 2 levels or is not finite,
         positive and strictly descending, or mu_amu does not broadcast to
-        temperature.
+        temperature, or (when not traced) a temperature, r_planet, mass or
+        mu_amu is not finite and positive.
     """
+    _check_native_inputs(temperature, r_planet, mass, mu_amu)
     t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
     r_planet = jnp.asarray(r_planet, jnp.float64)
     return _altitudes_top_first(t, p, mu, r_planet, mass)[..., ::-1]
@@ -342,7 +363,9 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass,
         traced) has fewer than 2 levels or is not finite, positive and
         strictly descending, or mu_amu does not broadcast to temperature, or
         (when not traced) a level is below altitude 0, under the native data,
-        where it would get the deepest native level's T and P.
+        where it would get the deepest native level's T and P, or (when not
+        traced) a temperature, r_planet, mass or mu_amu is not finite and
+        positive.
     """
     dtype = jnp.result_type(jnp.asarray(temperature),
                             jnp.asarray(pressure_pa))
@@ -356,6 +379,7 @@ def on_altitude_levels(temperature, pressure_pa, altitude, r_planet, mass,
                 f'altitude goes down to {lowest:.6g} m, below 0 (pressure_pa'
                 "[0]'s level): the native data have nothing there. Choose "
                 'levels at or above 0 (level_altitudes does)')
+    _check_native_inputs(temperature, r_planet, mass, mu_amu)
     t, p, mu = _top_first(temperature, pressure_pa, mu_amu)
     r_planet = jnp.asarray(r_planet, jnp.float64)
     z = _altitudes_top_first(t, p, mu, r_planet, mass)
