@@ -616,38 +616,19 @@ def _check_spectrum_inputs(r_star, r_planet, z, phases, shell):
       ValueError: As flux.check_star_and_planet and _check_phases.
     """
     flux.check_star_and_planet(r_star, r_planet,
-                               _top_radius(r_planet, z, shell))
+                               fast_transit.top_radius(r_planet, z, shell))
     _check_phases(phases)
-
-
-def _top_radius(r_planet, z, shell):
-    """The largest radius [m] the rays reach.
-
-    The top level for shell='linear'; the outer edge of the top shell,
-    r_planet + sum(ds), for 'c' and 'mid' (at least two levels).
-
-    Args:
-      r_planet: Radius of z = 0 [m].
-      z: (ntau,) level altitudes [m], top first.
-      shell: 'linear', 'c' or 'mid'.
-
-    Returns:
-      The radius [m].
-    """
-    if shell != 'linear' and np.size(z) >= 2:
-        return r_planet + fast_transit.ds_from_alt(z).sum()
-    return r_planet + np.max(z)
 
 
 def _speed_radius(r_planet, z, shell, backend, convention):
     """The radius [m] at which the rotation speed bounds abs(v_los).
 
-    _top_radius in the C velocity convention (raystrike, or the fast
+    top_radius in the C velocity convention (raystrike, or the fast
     backend's convention='c'); the top level in the observer convention,
     where the speed is omega times the impact parameter.
     """
     if backend == 'raystrike' or convention == 'c':
-        return _top_radius(r_planet, z, shell)
+        return fast_transit.top_radius(r_planet, z, shell)
     return r_planet + np.max(z)
 
 

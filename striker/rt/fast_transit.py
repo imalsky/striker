@@ -114,6 +114,7 @@ from jax import lax
 
 from striker.opacity import lookup as opacity_lookup
 from striker.rt import doppler as doppler_lib
+from striker.rt import flux
 from striker.rt import geometry
 from striker.rt import limb_cuda
 from striker.utils import constants
@@ -193,6 +194,25 @@ def ds_from_alt(alt):
     alt = np.asarray(alt, float)
     d = alt[:-1] - alt[1:]
     return np.concatenate([d[:1], d])
+
+
+def top_radius(r_planet, z, shell):
+    """The largest radius [m] the rays reach.
+
+    The top level for shell='linear'; the outer edge of the top shell,
+    r_planet + sum(ds), for 'c' and 'mid' (at least two levels).
+
+    Args:
+      r_planet: Radius of z = 0 [m].
+      z: (ntau,) level altitudes [m], top first.
+      shell: 'linear', 'c' or 'mid'.
+
+    Returns:
+      The radius [m].
+    """
+    if shell != 'linear' and np.size(z) >= 2:
+        return r_planet + ds_from_alt(z).sum()
+    return r_planet + np.max(z)
 
 
 def limb_centers(phase):
@@ -1383,7 +1403,10 @@ class Transit3D:
             called with nothing but T and P (no extra keywords).
 
         Raises:
-          ValueError: If doppler is on and the wavelength grid is not
+          ValueError: If the planet's top (the top level, or for shell 'c'
+            and 'mid' the outer edge of the top shell) is not smaller than
+            the star, or r_star or r_planet is not finite and positive; if
+            doppler is on and the wavelength grid is not
             ln-uniform, vmax is not finite and below 0.01 c, or (with
             rotation) p_rot is missing or not a finite positive number; if
             lat or lon is not strictly ascending; if kappa_blend is
@@ -1433,6 +1456,8 @@ class Transit3D:
         self.nw = self.wl.size
         check_shell(shell)
         check_convention(convention)
+        flux.check_star_and_planet(self.r_star, self.r_planet,
+                                   top_radius(self.r_planet, self.alt, shell))
         self.kappa_blend = kappa_blend_of(kappa_blend)
         self.doppler, self.p_rot, self.convention = doppler, p_rot, convention
         self.wind, self.rotation = wind, rotation

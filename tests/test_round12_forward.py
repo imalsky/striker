@@ -257,6 +257,12 @@ def test_star_check_uses_the_outer_radius_of_the_top_shell(shell):
     with pytest.raises(ValueError, match='not smaller than the star'):
         spectra.transmission(atm, tab, r_star, r_planet=r_planet, shell=shell,
                              verbose=False)
+    # So does the model built directly (its weights were NaN).
+    provider = ft.TableOpacity(tab.log10_kappa, tab.temperatures,
+                               tab.pressures_log10)
+    with pytest.raises(ValueError, match='not smaller than the star'):
+        ft.Transit3D(atm.lat, atm.lon, atm.z, r_planet, r_star, 0.0,
+                     tab.wavelength_um, provider, shell=shell)
     # Shell 'linear' stops at the top level and is still accepted.
     model = spectra.TransmissionModel(atm, tab, r_star, r_planet=r_planet,
                                       shell='linear').model
@@ -345,8 +351,8 @@ def test_speed_bound_grows_only_where_the_speed_does():
     for shell, radius in (('linear', r11.R0 + z.max()),
                           ('c', r11.R0 + ft.ds_from_alt(z).sum()),
                           ('mid', r11.R0 + ft.ds_from_alt(z).sum())):
-        assert transmission._top_radius(r11.R0, z, shell) == radius
-    assert transmission._top_radius(r11.R0, z[:1], 'c') == r11.R0 + z[0]
+        assert ft.top_radius(r11.R0, z, shell) == radius
+    assert ft.top_radius(r11.R0, z[:1], 'c') == r11.R0 + z[0]
     outer = r11.R0 + ft.ds_from_alt(z).sum()
     for backend, convention, radius in (('fast', 'obs', r11.R0 + z.max()),
                                         ('fast', 'c', outer),
