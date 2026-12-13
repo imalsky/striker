@@ -419,7 +419,10 @@ Every (column, level) cell is a pair, so one opacity lookup on all cells
 serves the disc and the limb. ``chunk`` is the number of wavelengths per
 batch. By default it is the most that fits a quarter of
 ``WORKING_MEMORY_GB``, by an estimate that was measured to be an upper bound
-(with Doppler shifts, less the 2 pad padding pixels of a batch).
+(with Doppler shifts, less the 2 pad padding pixels of a batch). A given
+value is also replaced by an equal-sized split: with 49 wavelengths,
+``chunk=47`` gives two batches of 25, not one of 47 and one of 2. The results
+do not change.
 The grid's ``lat_weights`` set the limb rays' areas. The disc keeps the
 latitude cells of the forward code.
 
@@ -492,8 +495,10 @@ every row. A call that uses more rows gives NaN, and
 or NaN (it can be nonzero without a NaN).
 
 On the HAT-P-32b clear case (48 x 96 x 60 cells, 31783 wavelengths, one
-phase, float32, RTX 6000 Ada) a call takes 83 ms with the budget of
-700-2800 K, 146 ms with every row, and 1152 ms on the JAX path. A vmap over
+phase, float32, RTX 6000 Ada, median of 10 calls) a call takes 81.7 ms on
+the kernel path with the budget of 700-2800 K and 1127 ms on the JAX path.
+With every row the kernel path is about 2 times slower (146 ms, from an
+earlier measurement of the same case that was not repeated). A vmap over
 samples is no faster per sample: the kernels run one after another.
 
 Agreement with the forward code
@@ -567,7 +572,7 @@ gray deck is a step on whole cells (every cell at or below the top is opaque,
 top changes nothing until a cell crosses it. Do not fit ``cloud_top_pa`` with
 a gradient method. The gradients with respect to the other inputs are not
 affected. A smooth deck, as the forward code's ``deck_top_altitude`` and
-``deck_weights``, is on the todo list.
+``deck_weights``, is not yet supported.
 
 Not in Emission3D yet
 ^^^^^^^^^^^^^^^^^^^^^
