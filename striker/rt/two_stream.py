@@ -745,10 +745,10 @@ def two_stream(dtau,
     # B at the bottom interface, F+ = pi (B_bottom + b1_cp / (y1 + y2)). The
     # row is F+ - C+(bottom), and C+ at the bottom adds only the damped
     # Delta B to B of the layer's top, so the row carries the rest: 0 for a
-    # thick bottom layer, the whole Delta B for a thin one. (With 0 here a
-    # thin bottom layer's fluxes saw B of its top, and the light scattered
-    # above it was too dim: 31 % in a test column against the same column on
-    # a black layer.)
+    # thick bottom layer, the whole Delta B for a thin one. With 0 here a thin
+    # bottom layer's fluxes would see B of its top, and the light scattered
+    # above it would be 16 to 66 % too dim in the black-layer test columns of
+    # tests/test_bottom_layer_slope.py.
     delta_b_rest = (b0[..., -1] - b0[..., -2]) - delta_b[..., -1]
     E = jnp.where(is_boundary,
                   (delta_b_rest * 2.0 * jnp.pi * MU_1_LONGWAVE)[..., None], E)
