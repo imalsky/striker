@@ -560,10 +560,13 @@ def _check_options(phase=0.0,
     """
     fast_transit.kappa_blend_of(kappa_blend)
     try:
-        ph = np.asarray(phase, float)
+        ph = np.asarray(phase)
     except (TypeError, ValueError):
+        ph = None
+    # float() would take '10' and True as 10.0 and 1.0.
+    if ph is None or ph.dtype.kind not in 'iuf':
         raise ValueError(f'phase must be a number or a 1-D sequence of '
-                         f'numbers [deg], not {phase!r}') from None
+                         f'numbers [deg], not {phase!r}')
     if ph.ndim > 1 or ph.size == 0:
         raise ValueError('phase must be a number or a non-empty 1-D sequence '
                          f'[deg], not an array of shape {ph.shape}')

@@ -95,6 +95,14 @@ def _emission(atm, opac, r_star=R_STAR, t_star=T_STAR, **kw):
 # ------------------------------------------------------------- baselines
 
 
+@pytest.mark.parametrize('phase', ['10', True, [0.0, '10'], None])
+def test_a_phase_that_is_not_a_number_raises(atm, opac, phase):
+    """Checks a string or bool phase is refused (float() read '10' as 10.0
+    and True as 1.0)."""
+    with pytest.raises(ValueError, match='phase must be a number'):
+        _transmission(atm, opac, phase=phase)
+
+
 def test_valid_inputs_run_quietly(atm, opac, caplog):
     """Checks good inputs give finite spectra and no warnings."""
     with caplog.at_level(logging.WARNING, logger='striker'):
