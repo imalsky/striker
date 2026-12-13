@@ -9,6 +9,7 @@ module compiles and loads nothing. See docs/installation.rst.
 """
 import ctypes
 import hashlib
+import struct
 import operator
 import os
 import pathlib
@@ -41,6 +42,11 @@ _PLATFORM = 'CUDA'  # XLA's name for the NVIDIA backend
 _INT32_MAX = 2**31 - 1
 _MAX_GRID_DIMS = 3
 _SESSION_BITS = 62  # random bits of the per-process attribute
+# ELF64 little-endian header: e_shoff (section table offset) at byte 40,
+# e_shentsize and e_shnum at 58 and 60; the section table ends the file.
+_ELF64_HEADER = struct.Struct('<4sB35xQ10xHH')
+_ELF_MAGIC = b'\x7fELF'
+_ELFCLASS64 = 2
 
 _LOCK = threading.Lock()
 _library = None  # the loaded handler; kept for the life of the process
@@ -135,6 +141,26 @@ def _build_library():
     return path
 
 
+def _check_complete(path):
+    """Refuses a cached library cut short (a partial copy, a full disk):
+    loading one kills the process with SIGBUS instead of raising. Its ELF
+    header says where the section table ends, which is the file's end. A
+    file that is not ELF64 is left to ctypes, which refuses it."""
+    with open(path, 'rb') as file:
+        header = file.read(_ELF64_HEADER.size)
+    if len(header) < _ELF64_HEADER.size:
+        return
+    magic, elf_class, shoff, shentsize, shnum = _ELF64_HEADER.unpack(header)
+    if magic != _ELF_MAGIC or elf_class != _ELFCLASS64:
+        return
+    size = os.path.getsize(path)
+    if shoff + shentsize * shnum > size:
+        raise FFIError(f'the cached FFI launcher {path} is cut short ({size} '
+                       f'bytes; its section table ends at byte '
+                       f'{shoff + shentsize * shnum}). Delete the cache '
+                       f'directory {_cache_dir()} and run again.')
+
+
 def _ensure_registered():
     """Builds, loads and registers the handler, once per process."""
     global _library, _registered, _session  # pylint: disable=global-statement
@@ -153,6 +179,7 @@ def _ensure_registered():
             raise FFIError('CUDA kernels in jit need a CUDA GPU backend; '
                            f'JAX runs on {jax.default_backend()!r}.')
         path = _build_library()
+        _check_complete(path)
         try:
             library = ctypes.CDLL(str(path))
             jax.ffi.register_ffi_target(TARGET,

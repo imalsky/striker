@@ -209,6 +209,20 @@ def test_build_is_cached_and_keyed(tmp_path, monkeypatch):
     assert other != built
 
 
+@needs_gxx
+def test_a_library_cut_short_is_refused(tmp_path, monkeypatch):
+    """A cached library cut short (a partial copy, a full disk) raises
+    FFIError before it is loaded: loading it killed the process (SIGBUS)."""
+    # pylint: disable=protected-access
+    monkeypatch.setenv(_ffi._CACHE_ENV, str(tmp_path))
+    built = _ffi._build_library()
+    _ffi._check_complete(built)
+    data = built.read_bytes()
+    built.write_bytes(data[:len(data) // 2])
+    with pytest.raises(_ffi.FFIError, match='cut short'):
+        _ffi._check_complete(built)
+
+
 def test_missing_compiler_error(monkeypatch):
     monkeypatch.setattr(shutil, 'which', lambda _: None)
     with pytest.raises(_ffi.FFIError, match='g\\+\\+ is not on PATH'):
