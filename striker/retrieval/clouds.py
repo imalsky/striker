@@ -281,7 +281,8 @@ class RMClouds:
           temperature_native: (nlat, nlon, nP) temperature [K] on the native
             levels, deepest first (the input of on_altitude_levels).
           altitude_native: (nlat, nlon, nP) the native levels' altitudes [m],
-            increasing (its z output).
+            increasing: the result of native_altitudes for temperature_native
+            (on_altitude_levels returns only T and P).
           altitude: (nlev,) the sample's level altitudes [m], descending.
           pressure_pa: (nlat, nlon, nlev) pressure [Pa] on those levels.
           gravity: Gravity [m/s^2]: a scalar, or (nlat, nlon, nP) per

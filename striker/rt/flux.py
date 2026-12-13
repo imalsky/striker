@@ -300,10 +300,15 @@ def projected_area_weights(lat, lon, phase):
     is the patch's exact projected area on the sky, on the unit sphere:
     int cos^2(lat) dlat * int max(cos(lon - lon_obs), 0) dlon over the
     patch, with lon_obs = 180 - phase the sub-observer longitude. The
-    weights of a whole grid sum to pi (the disc's area), whatever the
-    phase, and change smoothly as the hemisphere's edge moves across the
+    weights of a grid that covers the whole sphere (longitudes all round,
+    latitudes out to the poles) sum to pi (the disc's area), whatever the
+    phase. They change smoothly as the hemisphere's edge moves across the
     columns. Columns whose centre is behind the limb get no weight; their
-    sliver of visible area goes to the neighbouring visible column.
+    sliver of visible area goes to the neighbouring visible column. With
+    a single longitude column the sum depends on the phase: for latitudes
+    -45 and 45 and one column at longitude 0 it is 1.5708 at phase 0, 2.6815
+    at 45 and pi from 90 to 270. disc_flux divides by the sum, so the flux
+    is still a weighted mean.
 
     (The C code instead maps each latitude onto the top-of-atmosphere
     sphere, asin(r_bottom sin(lat) / R_top), stretching the polar rows to

@@ -243,8 +243,11 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
     table, as XLA custom calls: usable inside jax.jit, jax.vmap and
     jax.lax.map, with every input an operand.
 
-    The same kernels as start() on the same arrays (the same bits). The first
-    call of the process builds the FFI launcher (rt/_ffi).
+    The same kernels as start() on the same arrays. Called eagerly, the flux
+    has the same bits as start()'s. Under jit it agrees to a relative 1e-15
+    (a few float64 ulp): XLA turns the division by the constant solid angle
+    into a multiplication by its inverse. The first call of the process
+    builds the FFI launcher (rt/_ffi).
 
     Device limit: the kernels are loaded on the table's device. Under jit,
     vmap or lax.map the table is a tracer, which names no device, so they

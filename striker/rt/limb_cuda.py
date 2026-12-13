@@ -395,7 +395,8 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     jax.jit, jax.vmap and jax.lax.map, with every input an operand.
 
     The same kernels as LimbKernel.sums on the same arrays: the results
-    agree bit for bit when the crossing layout is the model's. Each call
+    agree bit for bit, under jit too, when the crossing layout is the
+    model's. Each call
     allocates its stencils (about 300 bytes per crossing, per vmapped
     sample). The first call of the process builds the FFI launcher (rt/_ffi).
 

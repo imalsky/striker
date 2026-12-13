@@ -92,8 +92,7 @@ class Emission3D:
     result is NaN if a call uses more. The budget is the rows of the
     temperature nodes that bracket temperature_range, times all the pressure
     nodes (the pressure is part of the state, so it is not bounded here);
-    None means all rows, about 2 times slower (production table, RTX 6000
-    Ada: 146 against 82 ms per call).
+    None means all rows, about 2 times slower (timings: docs/retrievals.rst).
 
     Attributes:
       grid: The Grid.
@@ -164,7 +163,9 @@ class Emission3D:
             extinction counts, as in the forward code.
           chunk: Wavelengths per batch. None picks the most whose
             estimated working memory (_memory_per_wavelength) fits
-            CHUNK_MEMORY_FRACTION of WORKING_MEMORY_GB.
+            CHUNK_MEMORY_FRACTION of WORKING_MEMORY_GB. A value is also
+            replaced by an equal-sized split (49 wavelengths with chunk=47
+            give 2 batches of 25); the results do not change.
           starlight: A Starlight, which adds the reflected starlight as
             spectra.emission's orbital_distance does, or None (none). Only
             clouds scatter, so without clouds it has no effect. The
