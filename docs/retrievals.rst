@@ -534,7 +534,10 @@ Gradients
 ``model`` is differentiable with ``jax.grad`` and ``jax.jacrev`` with respect
 to ``temperature``, ``pressure_pa`` and ``altitude`` of the state, and to
 ``abundances``. On the plain-JAX path (CPU, float64, with clouds, a gray deck
-or abundances) there is no custom derivative. The CUDA kernel path has one:
+or abundances) the only custom derivative is that of the number density
+P / (k T) in ``PCAOpacity`` and ``GridOpacity``: d ln n = dP / P - dT / T,
+written so that XLA cannot turn it into a division by P k T, which is 0 in
+float32 below about 1e-18 Pa. The CUDA kernel path has its own:
 its gradient is the JAX path's (``jax.vjp`` of it, recomputed in the backward
 pass), so only reverse mode works there. Gradients are finite wherever the
 value is. The ray geometry has square

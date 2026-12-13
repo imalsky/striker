@@ -12,6 +12,7 @@ and the attributes dtype and nw.
 Units: T in K, P in Pa. The tables are interpolated in log10 of the pressure
 in Pa. See docs/retrievals.rst.
 """
+import jax
 import numpy as np
 import jax.numpy as jnp
 from jax import lax
@@ -25,9 +26,28 @@ __all__ = ['PCAOpacity', 'GridOpacity']
 _K_B = float(constants.K_B)
 
 
+@jax.custom_jvp
 def _ln_number_density(pressure_pa, temperature):
     """ln of the number density P / (k T) [1/m^3]."""
     return jnp.log(pressure_pa / (_K_B * temperature))
+
+
+@_ln_number_density.defjvp
+def _ln_number_density_jvp(primals, tangents):
+    # d ln n = dP / P - dT / T. The chain rule of ln(P / (k T)) can be
+    # reassociated by XLA into a division by P k T, which underflows to 0 in
+    # float32 below P ~ 1e-18 Pa (it does when the backward pass recomputes a
+    # wavelength chunk).
+    pressure_pa, temperature = primals
+    d_pressure, d_temperature = tangents
+    out = _ln_number_density(pressure_pa, temperature)
+    # An integer input has a float0 tangent: it is not differentiated.
+    d_out = jnp.zeros_like(out)
+    if d_pressure.dtype != jax.dtypes.float0:
+        d_out = d_out + d_pressure / pressure_pa
+    if d_temperature.dtype != jax.dtypes.float0:
+        d_out = d_out - d_temperature / temperature
+    return out, d_out.astype(out.dtype)
 
 
 def _check_abundance_rows(abundances, n_species, n_tonly):

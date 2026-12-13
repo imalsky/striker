@@ -318,6 +318,41 @@ def test_providers_floor_an_underflowing_cross_section_sum():
                 assert np.all(ln_kappa[:, 0] > np.log(tiny) + ln_n + 5.0)
 
 
+@pytest.mark.parametrize('kind', ['pca', 'grid'])
+def test_number_density_gradient_survives_a_recomputed_chunk(kind):
+    """Checks the float32 providers' gradient in ln P is finite at 1e-20 Pa
+    when the lookup runs in a checkpointed wavelength loop, as the models'
+    backward pass recomputes a chunk. XLA turned the chain rule of
+    ln(P / (k T)) into a division by P k T, which is 0 in float32 there,
+    giving inf. Also checks an integer T or P passes when the other input is
+    differentiated (its tangent is float0)."""
+    op, p_lay_bar, _, _, _, rows = _pca(np.float32, nw=8)
+    provider = PCAOpacity(op, p_lay_bar * PA_PER_BAR, rows, dtype=np.float32)
+    if kind == 'grid':
+        provider = GridOpacity(provider, np.array([800.0, 2000.0]))
+    arrs = provider.pad(0, 8)
+
+    def total(temperature, pressure_pa):
+
+        def chunk(start):
+            return jnp.sum(provider(temperature, pressure_pa, start, 4,
+                                    arrs=arrs))
+
+        return jnp.sum(jax.lax.map(jax.checkpoint(chunk), jnp.arange(2) * 4))
+
+    temperature = jnp.full((3,), 1500.0, jnp.float32)
+    ln_p = jnp.log(jnp.asarray([1e-20, 1e2, 1e4]))
+    grad = jax.jit(jax.grad(lambda x: total(
+        temperature, jnp.exp(x).astype(jnp.float32))))(ln_p)
+    assert np.all(np.isfinite(np.asarray(grad)))
+    integer_t = jnp.full((3,), 1500, jnp.int32)
+    pressure_pa = jnp.asarray([1e2, 1e3, 1e4], jnp.float32)
+    grad = jax.grad(total, argnums=1)(integer_t, pressure_pa)
+    assert np.all(np.isfinite(np.asarray(grad)))
+    grad = jax.grad(total)(temperature, jnp.asarray([100, 1000, 10000]))
+    assert np.all(np.isfinite(np.asarray(grad)))
+
+
 def test_native_pressures_must_descend_when_concrete_and_may_be_traced():
     """Checks native_altitudes and on_altitude_levels refuse pressures given
     top first (the altitudes came out negative, silently), or not finite or
