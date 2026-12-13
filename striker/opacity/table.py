@@ -384,7 +384,8 @@ class OpacityTable:
         OpacityTable.load.
 
         Args:
-            path: Output file path.
+            path: Output file path (a leading ~ is expanded, as results.save
+                does).
             dtype: dtype of the stored log10 kappa: float32 (default; ~2e-6
                 dex at log10 kappa ~ -30, far below the table's accuracy,
                 and half the size) or float64.
@@ -416,6 +417,7 @@ class OpacityTable:
                 that is a tuple or a NumPy integer); nothing is written.
             PermissionError: If path is an existing read-only file.
         """
+        path = pathlib.Path(path).expanduser()
         _check_output_path(path, overwrite)
         _check_table_dtype(dtype)
         meta = _encode_meta(
@@ -447,7 +449,8 @@ class OpacityTable:
         from disk; an .npz table is read whole, then cut (as subset).
 
         Args:
-            path: Path of the .h5 / .hdf5 or .npz file.
+            path: Path of the .h5 / .hdf5 or .npz file (a leading ~ is
+                expanded).
             wl_range_um: (lo, hi) wavelength range [um], inclusive; None
                 reads all wavelengths.
             stride: Keep every stride-th wavelength point.
@@ -461,6 +464,7 @@ class OpacityTable:
                 file is not an OpacityTable (a file without meta loads with
                 an empty one).
         """
+        path = pathlib.Path(path).expanduser()
         _check_sampling(stride, None)
         if not _is_hdf5(path):
             with np.load(path) as f:

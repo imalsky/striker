@@ -149,6 +149,19 @@ def test_opacity_table_refuses_empty_non_real_and_huge_input(tmp_path):
         opacity.OpacityTable.load(path, stride=True)
 
 
+def test_save_and_load_expand_a_leading_tilde(tmp_path, monkeypatch):
+    """Checks save and load treat ~ as the home folder, as results.save does
+    (they made a folder called '~')."""
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    table = opacity.OpacityTable(T_GRID, P_GRID, LAM, np.zeros((3, 3, 6)))
+    for name in ('table.npz', 'table.h5'):
+        table.save('~/' + name)
+        assert (tmp_path / name).exists() and not (tmp_path / '~').exists()
+        loaded = opacity.OpacityTable.load('~/' + name)
+        np.testing.assert_array_equal(loaded.lambdas, LAM)
+
+
 def test_subset_outside_the_table_raises():
     """Checks a wavelength range with no table points is an error."""
     table = opacity.OpacityTable(T_GRID, P_GRID, LAM, np.zeros((3, 3, 6)))
