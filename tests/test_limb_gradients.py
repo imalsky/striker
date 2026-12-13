@@ -50,7 +50,8 @@ def _kernel_inputs(deck_bar=None):
         pref=pref,
         x0=x0,
         first=jnp.asarray(geo['first']),
-        area2=jnp.asarray(model._limb_areas(atm.pressure, deck)[0]),  # pylint: disable=protected-access
+        # pylint: disable-next=protected-access
+        area2=jnp.asarray(model._limb_areas(atm.pressure, deck)[0]),
         deck_geo=None if deck is None else jnp.asarray(geo['deck']))
     return model, atm, deck, args
 
@@ -108,7 +109,8 @@ def test_kernel_gradient_through_an_opaque_deck_is_finite():
     model, atm, deck, args = _kernel_inputs(deck_bar=1e-4)
 
     def f(pressure):
-        deck_rel = model._limb_deck_depth(pressure, deck)  # pylint: disable=protected-access
+        # pylint: disable-next=protected-access
+        deck_rel = model._limb_deck_depth(pressure, deck)
         return _kernel_sum(model, args, 1, 4, deck_rel=deck_rel)
 
     grad = jax.grad(f)(jnp.asarray(atm.pressure))
@@ -146,8 +148,9 @@ def test_emission3d_limb_gradient_does_not_depend_on_the_memory_budget(
             hot = dataclasses.replace(state, temperature=temperature)
             return jnp.sum(model.model(hot).limb_ppm)
 
-        batches = fast_transit.limb_batches(
-            n_wl, *model._rows_shape, False, False, budget_gb)  # pylint: disable=protected-access
+        # pylint: disable-next=protected-access
+        batches = fast_transit.limb_batches(n_wl, *model._rows_shape, False,
+                                            False, budget_gb)
         out.append((batches, np.asarray(jax.grad(limb_flux)(
             state.temperature))))
     (full, g_full), (split, g_split) = out

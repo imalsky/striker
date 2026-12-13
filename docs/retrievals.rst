@@ -122,9 +122,10 @@ have a leading axis. ``from_atmosphere(atm, r_planet)`` builds one from a
 temperature, pressure and winds, and leaves ``altitude`` and ``r_planet``.
 
 Each call checks the state's shapes, and that ``r_planet`` is a scalar. The
-winds count only with Doppler shifts. It also checks the altitude's values when the altitude is a concrete
-array: finite and strictly descending, top level first. It cannot read a
-traced altitude (under ``jit`` or ``vmap`` over samples), so it skips it.
+winds count only with Doppler shifts. It also checks the altitude's values
+when the altitude is a concrete array: finite and strictly descending, top
+level first. It cannot read a traced altitude (under ``jit`` or ``vmap`` over
+samples), so it skips it.
 Levels from ``level_altitudes`` always pass. ``Emission3D`` also needs the
 last level at 0 (to 1 m), because it scales the disc by ``r_planet ** 2``
 while its geometry uses ``r_planet + altitude``. ``Transmission3D`` takes the
@@ -137,9 +138,9 @@ and ``on_altitude_levels`` refuse (when concrete) pressures that are not
 finite, positive and strictly descending, or have fewer than 2 levels. A
 descending order is what the top-first order would give. ``r_planet`` is
 taken in float64 whatever its dtype, so ``floor_columns`` counts the capped
-columns that ``native_altitudes`` made. ``level_altitudes`` chooses the levels from it, and
-``on_altitude_levels`` puts the columns on them; it refuses (when concrete) a
-level below altitude 0, where the native data end. Both use the same
+columns that ``native_altitudes`` made. ``level_altitudes`` chooses the levels
+from it, and ``on_altitude_levels`` puts the columns on them; it refuses (when
+concrete) a level below altitude 0, where the native data end. Both use the same
 hydrostatic routine as the forward code
 (:func:`striker.atmosphere.gcm.hydrostatic_columns` and
 :func:`striker.atmosphere.gcm.columns_on_levels`). Check
@@ -340,8 +341,8 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
 - Build it with the model's ``dtype`` (the default, float32, is the
   providers'; ``dtype=np.float64`` for a float64 provider). Both models look
   the clouds up in the provider's precision, so they refuse clouds in another
-  dtype, with an error that names both. The disc of ``Emission3D`` still solves in float64 with
-  clouds, whatever ``dtype``.
+  dtype, with an error that names both. The disc of ``Emission3D`` still solves
+  in float64 with clouds, whatever ``dtype``.
 - Build it once with the Mie table directory, the native pressures [Pa],
   ``molef`` (finite and non-negative, not all 0), the metallicity settings and
   the model's wavelengths. ``pad(lo, total)`` moves the tables to the device,

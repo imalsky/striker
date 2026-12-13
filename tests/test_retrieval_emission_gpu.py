@@ -272,10 +272,14 @@ def test_a_bad_temperature_range_is_refused(atm, opac):
 
 
 def test_a_nan_temperature_counts_as_outside_the_range():
-    """Checks that a NaN cell is counted: it compares False to both ends, and the row budget does not hold for it."""
-    temperature = jnp.asarray([[[1000.0, jnp.nan, 3000.0, 500.0]]], jnp.float32)
-    assert int(emission_kernels.temperature_outside_range(temperature, (600.0, 2300.0))) == 3
-    assert int(emission_kernels.temperature_outside_range(temperature, None)) == 0
+    """Checks that a NaN cell is counted: it compares False to both ends,
+    and the row budget does not hold for it."""
+    temperature = jnp.asarray([[[1000.0, jnp.nan, 3000.0, 500.0]]],
+                              jnp.float32)
+    assert int(emission_kernels.temperature_outside_range(
+        temperature, (600.0, 2300.0))) == 3
+    assert int(emission_kernels.temperature_outside_range(
+        temperature, None)) == 0
 
 
 def test_a_nan_cell_gives_nan_where_the_jax_path_does(models, atm):
