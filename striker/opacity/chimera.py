@@ -423,7 +423,7 @@ class CIA:
                 columns, or pressures is not ascending.
             KeyError: If a pair's species is not in chem.
         """
-        check_cia_pairs(cia_pairs)
+        cia_pairs = check_cia_pairs(cia_pairs)
         _check_ascending(pressures, 'CIA pressures')
         if npres != len(pressures):
             raise ValueError(f'npres={npres} but {len(pressures)} pressures '
@@ -567,7 +567,10 @@ def check_cia_pairs(cia_pairs):
     One string would be read as its characters.
 
     Args:
-        cia_pairs: The pairs, e.g. ('H2-H2', 'H2-He').
+        cia_pairs: The pairs, e.g. ('H2-H2', 'H2-He'); any iterable.
+
+    Returns:
+        The pairs as a list.
 
     Raises:
         ValueError: If it is a single string, or a pair is not 'A-B'.
@@ -577,11 +580,13 @@ def check_cia_pairs(cia_pairs):
             'cia_pairs must be a list of pairs such as '
             f"['H2-H2', 'H2-He'], not the one string {cia_pairs!r}: wrap it "
             'in a list')
+    cia_pairs = list(cia_pairs)
     for pair in cia_pairs:
         if not isinstance(pair, str) or pair.count('-') != 1:
             raise ValueError(
                 f"each CIA pair must be a string 'A-B' (e.g. 'H2-He'), not "
                 f'{pair!r}')
+    return cia_pairs
 
 
 def _cia_partner(chem, species, pair):

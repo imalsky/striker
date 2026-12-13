@@ -555,7 +555,7 @@ class OpacityTable:
         if not species or not isinstance(species, dict):
             raise ValueError('from_dat needs a dict of at least one species: '
                              "{'H2O': 'opacH2O.dat', ...}")
-        chimera.check_cia_pairs(cia_pairs)
+        cia_pairs = chimera.check_cia_pairs(cia_pairs)
         if n_lambda is not None:
             checks.check_positive_int('n_lambda', n_lambda)
         real = {}
@@ -636,7 +636,7 @@ class OpacityTable:
                           T.size,
                           P.size,
                           chem,
-                          list(cia_pairs),
+                          cia_pairs,
                           columns=cia_columns,
                           temperatures=T)
         if _same_wavelengths(cia.lambdas, lam_file):
@@ -653,7 +653,7 @@ class OpacityTable:
                     },
                     cia_file=paths.portable_path(cia_file),
                     chem_file=paths.portable_path(chem_file),
-                    cia_pairs=list(cia_pairs),
+                    cia_pairs=cia_pairs,
                     rayleigh=rayleigh)
         np.maximum(total, constants.TINY, out=total)
         return cls(T, P, lam, np.log10(total, out=total), meta)
