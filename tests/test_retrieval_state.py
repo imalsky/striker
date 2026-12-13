@@ -376,6 +376,20 @@ def test_check_state_reads_a_concrete_altitude_and_skips_a_traced_one():
     jax.vmap(lambda s: state_lib.check_state(s, shape, True, True))(batch)
 
 
+def test_check_state_says_the_winds_are_missing_with_doppler_shifts():
+    """Checks a state without winds, given to a Doppler model, gets a message
+    that names the winds (it said only 'shape ()')."""
+    shape = (2, 3, 4)
+    state = state_lib.AtmosphereState(
+        temperature=jnp.ones(shape), pressure_pa=jnp.ones(shape),
+        vel_ew=None, vel_ns=None, altitude=jnp.asarray([3.0, 2.0, 1.0, 0.0]),
+        r_planet=jnp.asarray(R_P))
+    state_lib.check_state(state, shape, False)
+    with pytest.raises(ValueError, match='Doppler shifts need the winds'):
+        state_lib.check_state(state, shape, True)
+
+
+
 def test_check_state_refuses_a_non_finite_concrete_temperature_or_pressure():
     """Checks check_state names a concrete NaN or inf temperature or
     pressure and its cell (the CUDA kernels' clips turned a NaN into a

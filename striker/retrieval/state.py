@@ -183,6 +183,11 @@ def check_state(state, shape, with_winds, bottom_at_zero=False):
         bottom_at_zero, does not end at 0 within 1 m).
     """
     shape = tuple(shape)
+    if with_winds and (state.vel_ew is None or state.vel_ns is None):
+        raise ValueError(
+            'Doppler shifts need the winds: state.vel_ew and state.vel_ns '
+            '[m/s], each (nlat, nlon, n_levels), are None; give them, or '
+            "build the model with DopplerSettings(mode='off')")
     for name in ('temperature', 'pressure_pa') + (('vel_ew', 'vel_ns')
                                                   if with_winds else ()):
         got = jnp.shape(getattr(state, name))
