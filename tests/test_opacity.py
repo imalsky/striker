@@ -131,16 +131,19 @@ def test_opacity_table_refuses_empty_non_real_and_huge_input(tmp_path):
         opacity.OpacityTable(np.array([]), P_GRID, LAM, np.zeros((0, 3, 6)))
     with pytest.raises(ValueError, match='lambdas is empty'):
         opacity.OpacityTable(T_GRID, P_GRID, np.array([]), np.zeros((3, 3, 0)))
-    for bad_grid in (np.array([True, True, True]), T_GRID + 0j):
+    # [True] was accepted (as 1 K); [True] * 3 was refused as not ascending,
+    # which says nothing about the dtype.
+    for bad_grid in (np.array([True]), T_GRID + 0j):
         with pytest.raises(ValueError, match='temperatures must be real'):
-            opacity.OpacityTable(bad_grid, P_GRID, LAM, k)
+            opacity.OpacityTable(bad_grid, P_GRID, LAM, k[:np.size(bad_grid)])
     with pytest.raises(ValueError, match='log10_kappa must be real'):
         opacity.OpacityTable(T_GRID, P_GRID, LAM, np.ones((3, 3, 6), bool))
     with pytest.raises(ValueError, match='above 100'):
         opacity.OpacityTable(T_GRID, P_GRID, LAM, np.full((3, 3, 6), 400.0))
-    for bad_grid in (np.array([True, True, True]), T_GRID + 0j):
+    for bad_grid in (np.array([False, True]), T_GRID + 0j):
         with pytest.raises(ValueError, match='T must be real'):
-            fast_transit.TableOpacity(k, bad_grid, np.log10(P_GRID))
+            fast_transit.TableOpacity(k[:np.size(bad_grid)], bad_grid,
+                                      np.log10(P_GRID))
     with pytest.raises(ValueError, match='above 100'):
         fast_transit.TableOpacity(k + 400.0, T_GRID, np.log10(P_GRID))
     path = str(tmp_path / 'table.npz')
