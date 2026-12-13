@@ -258,7 +258,12 @@ def delta_eddington_scale(dtau, w0, g0):
     gp = jnp.maximum(g0, 0.0)
     f = gp * gp
     wf = w0 * f
-    return ((1.0 - wf) * dtau, w0 * (1.0 - f) / (1.0 - wf),
+    # An infinite dtau stays infinite. Scaled as a product, its derivative
+    # -f inf in w0 and g0 met the clip's 0 in two_stream, and gave NaN.
+    infinite = jnp.isinf(dtau)
+    scaled = jnp.where(infinite, dtau,
+                       (1.0 - wf) * jnp.where(infinite, 1.0, dtau))
+    return (scaled, w0 * (1.0 - f) / (1.0 - wf),
             jnp.where(g0 > 0.0, gp / (1.0 + gp), g0))
 
 

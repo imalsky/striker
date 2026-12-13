@@ -10,8 +10,11 @@ Each test states what the scaling should do before checking it:
   - thick, nearly conservative clouds barely change (the similarity
     parameter sqrt((1 - w0) / (1 - w0 g)) is invariant under the scaling);
   - forward-scattering clouds become more transparent to thermal emission,
-    increasingly so with g.
+    increasingly so with g;
+  - an infinite layer has the gradients of a huge finite one, not NaN.
 """
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -67,6 +70,35 @@ def test_scaling_formulas():
     # Back-scattering has no forward peak: unscaled.
     assert [float(x) for x in two_stream.delta_eddington_scale(
         dtau, w0, -0.5)] == [dtau, w0, -0.5]
+
+
+@pytest.mark.parametrize('dtype, huge', [(np.float32, 3e38),
+                                         (np.float64, 1e300)])
+def test_the_gradient_at_an_infinite_layer_is_finite(dtype, huge):
+    """Checks the gradients of both outputs with an infinite layer against
+    those with a huge finite one: both clip to the same depths, so every
+    output is the same function of (dtau, w0, g0, T) and the gradients are
+    equal. (Scaling inf as a product made d/dw0 and d/dg0 NaN.)"""
+    temperature = jnp.asarray(np.linspace(800.0, 1600.0, 6), dtype)
+    w0 = jnp.full(6, 0.5, dtype)
+    g0 = jnp.full(6, 0.6, dtype)
+
+    def gradients(top):
+        dtau = jnp.asarray([top, 1.0, 2.0, 0.5, 4.0, 1.5], dtype)
+        out = []
+        for k in (0, 1):
+
+            def intensity(*args, k=k):
+                return two_stream.two_stream(*args, 2e-6, 150.0, 1.0, STAR,
+                                             RSTAR, ORBIT)[k][()]
+
+            out += jax.grad(intensity, argnums=(0, 1, 2, 3))(dtau, w0, g0,
+                                                             temperature)
+        return out
+
+    for at_inf, at_huge in zip(gradients(np.inf), gradients(huge)):
+        assert np.all(np.isfinite(at_inf))
+        np.testing.assert_array_equal(at_inf, at_huge)
 
 
 @pytest.mark.parametrize('w0, g0', [(0.0, 0.8), (0.9, 0.0)])
