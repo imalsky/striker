@@ -481,7 +481,8 @@ JAX, if NVRTC is available. A model with clouds, and a call with a gray deck
 why it cannot use the kernels, and runs the JAX path. The gradient of the
 kernel path is the JAX path's, recomputed in the backward pass, so only
 reverse mode works on it (``jax.jvp`` raises ``TypeError``), and it has the
-JAX path's memory use. ``model.uses_kernels`` says which path runs; set it to
+JAX path's memory use (about one wavelength chunk's, see Gradients).
+``model.uses_kernels`` says which path runs; set it to
 False to force the JAX path. Results agree with the JAX path to float32
 rounding (5e-7 relative at most on the test grid).
 
@@ -546,6 +547,19 @@ the clipped edges of the crossing layout. They use the double-where forms in
 ``striker.rt.geometry`` (``sqrt_pos``, ``arccos_le1``, ``arcsin_le1``). Their
 values are bitwise those of the clipped forms. Their gradient is 0 where the
 true one is infinite.
+
+Reverse mode recomputes each wavelength chunk in the backward pass
+(``jax.checkpoint`` on the bodies of the chunk loops of the disc, the limb and
+``Transmission3D``) instead of keeping every chunk's intermediates, so a
+gradient's memory is about one chunk's, flat in the number of wavelengths.
+On the HAT-P-32b production case (48 x 96 x 60 cells, 31783 wavelengths,
+float32, one phase, RTX 6000 Ada) the gradient of a chi-square with respect to
+the temperature field takes 8.7 s and 0.76 GB in ``Emission3D`` and 0.36 s and
+5.05 GB in ``Transmission3D``; keeping every chunk needed over 100 GB. The
+forward programs are unchanged. The ``Emission3D`` gradient differs from the
+one with every chunk kept at rounding level (1.9e-14 of the largest value in
+float64 on a small test model); the ``Transmission3D`` gradient with a
+``TableOpacity`` is bitwise the same.
 
 The test suite compares reverse-mode gradients of the disc and of the limb
 with central differences in float64 (``jax.test_util.check_grads``, order 1)

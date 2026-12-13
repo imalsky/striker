@@ -207,7 +207,10 @@ class Limb:
             # Without an opaque deck the core bounds the radius from below.
             return forward.tau_radius(tau, r_level, r_planet, band, r_planet)
 
-        out = lax.map(chunk_radius, jnp.arange(self.nchunk) * n)
+        # Recomputed in the backward pass, as Disc.flux's chunks are: the
+        # radius is differentiated (reflected light scales with its square).
+        out = lax.map(jax.checkpoint(chunk_radius),
+                      jnp.arange(self.nchunk) * n)
         return jnp.moveaxis(out, 0, 1).reshape(len(self.phases_deg), -1)[:, :nw]
 
     def _chord_tau(self, columns, idx, wts):

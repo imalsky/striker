@@ -3014,7 +3014,9 @@ def limb_sweep(kappa, starts, shared, nw, kern):
         return lax.map(lambda q: phase(lax.switch(q, branches)),
                        jnp.arange(len(phases)))
 
-    out = lax.map(one, starts)
+    # Reverse mode recomputes each chunk in the backward pass instead of
+    # keeping every chunk's intermediates (the forward is unchanged).
+    out = lax.map(jax.checkpoint(one), starts)
     if not kern['return_rays']:
         # (nchunk, q, n) -> (q, nw).
         return jnp.moveaxis(out, 0, 1).reshape(len(phases), -1)[:, :nw]

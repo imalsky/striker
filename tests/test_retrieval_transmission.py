@@ -131,6 +131,25 @@ def test_second_order_doppler_approaches_exact_shifts():
     assert error['first'] < 0.01
 
 
+def test_gradient_memory_does_not_grow_with_the_batches():
+    """The gradient's compiled temporaries are flat in the number of
+    wavelength batches: the backward pass recomputes each batch. They were
+    2.5 times larger at 8 batches than at 2 when every batch's optical
+    depths were kept."""
+    temps = []
+    for nchunk in (2, 8):
+        model = _model(_table(32 * nchunk), 24, [0.0], 'off', 32)
+        state = _state(24)
+
+        def loss(temperature, model=model, state=state):
+            sample = dataclasses.replace(state, temperature=temperature)
+            return jnp.sum(depth_ppm(model.model(sample))**2)
+
+        compiled = jax.jit(jax.grad(loss)).lower(state.temperature).compile()
+        temps.append(compiled.memory_analysis().temp_size_in_bytes)
+    assert temps[1] < 1.5 * temps[0]
+
+
 def test_wavelength_padding_stays_out_of_the_level_area_mean():
     """Checks the results do not depend on the batch size when the last
     batch is padded past the wavelength grid: 96 wavelengths in batches of
@@ -477,16 +496,18 @@ def test_vmax_just_above_the_largest_speed_changes_nothing(mode):
                                   big.model(state).sector_area)
 
 
+@pytest.mark.parametrize('p_top', [1e-43, 1e-20])
 @pytest.mark.parametrize('doppler', ['off', 'exact', 'first', 'second'])
 def test_a_float32_model_keeps_gradients_where_the_pressure_underflows(
-        doppler):
+        doppler, p_top):
     """A top level at 1e-43 Pa (a column cooled far below the table) is 0 in
     float32; the lookup's log(0) gave NaN gradients, and in 'first' and
-    'second' a NaN depth."""
+    'second' a NaN depth. At 1e-20 Pa, P k T is 0 in float32, and the
+    recomputed batches of the backward pass divided by it."""
     model, _ = _pca_model(np.float32, doppler)
     state = _state(12)
     p = np.array(state.pressure_pa)
-    p[:, :, 0] = 1e-43
+    p[:, :, 0] = p_top
 
     def total(ln_p):
         sample = dataclasses.replace(state, pressure_pa=jnp.exp(ln_p))

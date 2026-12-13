@@ -250,7 +250,11 @@ class Disc:
 
             return lax.map(phase_flux, per_phase)
 
-        out = lax.map(chunk_flux, jnp.arange(self.nchunk) * n)
+        # Reverse mode recomputes each chunk in the backward pass instead of
+        # keeping every chunk's intermediates: a gradient's memory is one
+        # chunk's, not proportional to nw.
+        out = lax.map(jax.checkpoint(chunk_flux),
+                      jnp.arange(self.nchunk) * n)
 
         def by_phase(x):
             # (nchunk, nphase, n) -> (nphase, nw); the last chunk's padding

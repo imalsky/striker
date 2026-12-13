@@ -6,6 +6,7 @@ gives each species' extinction on the sample's levels, and the forward code
 gets it as a BinnedCloud with the same Mie tables. The synthetic Mie tables
 are those of tests/data/rm_clouds_columns.npz.
 """
+import dataclasses
 import os
 
 import jax
@@ -382,6 +383,37 @@ def test_memory_estimate_bounds_the_cloudy_program(atm, opac, ref, mie_dir):
                 state, cloud_state=cloud_state).compile()
             temps.append(compiled.memory_analysis().temp_size_in_bytes)
         assert (temps[1] - temps[0]) / 2 <= model._memory_per_wavelength()
+
+
+def test_cloudy_gradient_memory_does_not_grow_with_the_chunks(ref, mie_dir):
+    """With clouds and reflected light the emitting radius is differentiated
+    too; its chunks are recomputed in the backward pass, so the gradient's
+    compiled temporaries are flat in the number of chunks. Kept, its
+    intermediates outgrow memory the program reuses only past about 8
+    chunks: 2.4 times larger at 64 chunks than at 2."""
+    temps = []
+    for nchunk in (2, 64):
+        nw = 2 * nchunk
+        opac = _table(np.geomspace(0.5e-6, 2e-6, nw),
+                      np.geomspace(1e-31, 1e-28, nw))
+        atm = ae.atmosphere(NLAT, NLON, NLEV, _hot, Z_TOP)
+        clouds = _clouds(ref, mie_dir, opac.wavelength_um)
+        model = _model(atm, opac, clouds, phases=[180.0], chunk=2,
+                       starlight=STAR)
+        model.uses_kernels = False
+        state = _state(atm)
+        cloud_state = _cloud_state(ref, clouds, state)
+
+        def loss(temperature, model=model, state=state,
+                 cloud_state=cloud_state):
+            sample = dataclasses.replace(state, temperature=temperature)
+            result = model.model(sample, cloud_state=cloud_state)
+            return jnp.sum(result.fp_fs_ppm**2)
+
+        compiled = jax.jit(jax.grad(loss)).lower(
+            jnp.asarray(state.temperature)).compile()
+        temps.append(compiled.memory_analysis().temp_size_in_bytes)
+    assert temps[1] < 1.5 * temps[0]
 
 
 def test_arguments_are_checked_and_a_clear_atmosphere_reflects_nothing(

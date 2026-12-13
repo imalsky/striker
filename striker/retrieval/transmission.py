@@ -320,7 +320,10 @@ class Transmission3D:
                                                   cloud_top_pa, cloud_state,
                                                   cloud_arrs)
         starts = jnp.arange(self.nchunk) * self.chunk
-        sector, level = lax.map(functools.partial(self._batch, call), starts)
+        # Reverse mode recomputes each batch in the backward pass instead of
+        # keeping every batch's optical depths.
+        sector, level = lax.map(
+            jax.checkpoint(functools.partial(self._batch, call)), starts)
         sector = jnp.moveaxis(sector, 0, 3).reshape(sector.shape[1:4] +
                                                     (-1,))[..., :self.nw]
         # The superset holds for r_top <= (1 + zmax_ratio) r_bottom: the

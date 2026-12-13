@@ -324,6 +324,30 @@ def test_memory_estimate_bounds_the_compiled_program(hot_atm, opac):
     assert slope <= model._memory_per_wavelength()
 
 
+def test_gradient_memory_does_not_grow_with_the_chunks(hot_atm):
+    """The gradient's compiled temporaries are flat in the number of
+    wavelength chunks: the backward pass recomputes each chunk. They were 3.1
+    times larger at 8 chunks than at 2 when every chunk's intermediates were
+    kept."""
+    temps = []
+    for nchunk in (2, 8):
+        nw = 4 * nchunk
+        opac = _table(np.geomspace(1e-31, 1e-28, nw),
+                      np.geomspace(2e-6, 8e-6, nw))
+        model = _model(hot_atm, opac, [180.0], dtype=np.float32, chunk=4)
+        # The plain-JAX path, whose gradient the kernel path's also is.
+        model.uses_kernels = False
+        state = _state(hot_atm, np.float32)
+
+        def loss(temperature, model=model, state=state):
+            sample = dataclasses.replace(state, temperature=temperature)
+            return jnp.sum(model.model(sample).fp_fs_ppm**2)
+
+        compiled = jax.jit(jax.grad(loss)).lower(state.temperature).compile()
+        temps.append(compiled.memory_analysis().temp_size_in_bytes)
+    assert temps[1] < 1.5 * temps[0]
+
+
 def test_construction_refuses_bad_input(hot_atm, opac):
     with pytest.raises(ValueError, match='not implemented in Emission3D yet'):
         _model(hot_atm, opac,

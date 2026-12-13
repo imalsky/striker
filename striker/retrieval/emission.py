@@ -82,10 +82,10 @@ class Emission3D:
     for the launcher, or a table-row budget that does not fit a block's
     shared memory), the model logs why once and runs the JAX path. The
     gradient of the kernel path is the JAX path's (jax.vjp of it,
-    recomputed in the backward pass), so only reverse mode (jax.grad,
-    jax.vjp, jax.jacrev) works on it, and only to first order. The kernels
-    run on the table's GPU: to call a model under jax.default_device(cpu),
-    set uses_kernels to False first.
+    recomputed in the backward pass one wavelength chunk at a time), so
+    only reverse mode (jax.grad, jax.vjp, jax.jacrev) works on it, and only
+    to first order. The kernels run on the table's GPU: to call a model
+    under jax.default_device(cpu), set uses_kernels to False first.
 
     A compiled kernel cannot read how many table rows a call uses before it
     sizes its shared memory, so it is sized for max_table_rows and every
