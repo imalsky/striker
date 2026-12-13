@@ -39,6 +39,26 @@ striker.retrieval.emission
 
 .. automodule:: striker.retrieval.emission
 
+striker.retrieval.emission_disc
+-------------------------------
+
+.. automodule:: striker.retrieval.emission_disc
+
+striker.retrieval.emission_limb
+-------------------------------
+
+.. automodule:: striker.retrieval.emission_limb
+
+striker.retrieval.emission_doppler
+----------------------------------
+
+.. automodule:: striker.retrieval.emission_doppler
+
+striker.retrieval.emission_kernels
+----------------------------------
+
+.. automodule:: striker.retrieval.emission_kernels
+
 striker.retrieval.clouds
 ------------------------
 

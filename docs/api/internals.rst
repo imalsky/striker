@@ -16,6 +16,11 @@ opacity lookups and file readers (striker.opacity). Most users do not need these
    flux
    geometry
    doppler
+   column_cuda
+   column_kernel
+   limb_cuda
+   _ffi
+   _cuda
    lookup
    chimera
    constants

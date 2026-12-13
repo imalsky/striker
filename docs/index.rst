@@ -5,9 +5,11 @@ Ray-striking radiative transfer for post-processing 3D GCMs. striker computes
 transmission and emission spectra of exoplanet atmospheres that account for
 the underlying 3D structure, including winds and rotation (Doppler shifts) and
 clouds, with `JAX <https://docs.jax.dev>`_ on CPUs and GPUs. It began as a
-port of the Kempton / Rauscher ray-strike C code, with a faster matrix
-formulation of the transmission geometry. For retrievals, ``striker.retrieval``
-has a pure-JAX 3D transmission model that you can jit and vmap over samples
+port of the Kempton / Rauscher ray-strike C code, with a faster formulation
+of the transmission geometry: the opacity is looked up once per column and
+level, and summed crossing by crossing along each ray. For retrievals,
+``striker.retrieval`` has pure-JAX 3D transmission and emission models
+(``Transmission3D`` and ``Emission3D``) that you can jit and vmap over samples
 (see :doc:`retrievals`).
 
 .. toctree::

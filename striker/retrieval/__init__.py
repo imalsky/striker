@@ -5,7 +5,8 @@
     clouds: RMClouds, the condensate clouds of each sample's temperature.
     geometry: the ray geometry rebuilt in every call.
     transmission: Transmission3D.
-    emission: Emission3D.
+    emission: Emission3D. Its parts are emission_disc, emission_limb,
+        emission_doppler and emission_kernels (the CUDA kernels).
     results: the result tuples and depth_ppm.
     settings: DopplerSettings, Starlight and the checks shared by the models.
 
