@@ -710,7 +710,8 @@ def two_stream(dtau,
     cm = (b0[..., :-1] - b1_cp * temp_gamma) * 2.0 * jnp.pi * MU_1_LONGWAVE
     # C+- at the layer's bottom add b1_cp times the layer's dtau, i.e. its
     # Delta B (damped the same at the bottom layer); b1_cp times the clipped
-    # dtau would fall short for an opaque layer.
+    # dtau would fall short for an opaque layer. The bottom boundary row
+    # below adds what the damping leaves out of the bottom layer's.
     delta_b = (b0[..., 1:] - b0[..., :-1]).at[..., -1].multiply(bottom_damping)
     cpb = cp + delta_b * 2.0 * jnp.pi * MU_1_LONGWAVE
     cmb = cm + delta_b * 2.0 * jnp.pi * MU_1_LONGWAVE
@@ -740,6 +741,17 @@ def two_stream(dtau,
     e2_lw_bottom = _gather(e2_lw, last_valid_idx)
     A, B, D, E = _apply_boundary_overrides(A, B, D, E, e1_lw_bottom,
                                            e2_lw_bottom, is_boundary, is_filler)
+    # The lower boundary emits what _bottom_seed does: the diffusion field of
+    # B at the bottom interface, F+ = pi (B_bottom + b1_cp / (y1 + y2)). The
+    # row is F+ - C+(bottom), and C+ at the bottom adds only the damped
+    # Delta B to B of the layer's top, so the row carries the rest: 0 for a
+    # thick bottom layer, the whole Delta B for a thin one. (With 0 here a
+    # thin bottom layer's fluxes saw B of its top, and the light scattered
+    # above it was too dim: 31 % in a test column against the same column on
+    # a black layer.)
+    delta_b_rest = (b0[..., -1] - b0[..., -2]) - delta_b[..., -1]
+    E = jnp.where(is_boundary,
+                  (delta_b_rest * 2.0 * jnp.pi * MU_1_LONGWAVE)[..., None], E)
 
     sw_extra, Y2 = None, None
     if reflected:
