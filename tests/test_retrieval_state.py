@@ -376,6 +376,31 @@ def test_check_state_reads_a_concrete_altitude_and_skips_a_traced_one():
     jax.vmap(lambda s: state_lib.check_state(s, shape, True, True))(batch)
 
 
+def test_a_list_of_traced_altitudes_works_under_jit():
+    """Checks check_state and on_altitude_levels take an altitude given as a
+    Python list of traced scalars (the concrete-value checks crashed on it)."""
+    shape = (2, 3, 4)
+    fields = dict(temperature=jnp.ones(shape), pressure_pa=jnp.ones(shape),
+                  vel_ew=jnp.zeros(shape), vel_ns=jnp.zeros(shape),
+                  r_planet=jnp.asarray(R_P))
+
+    def check(levels):
+        state = state_lib.AtmosphereState(altitude=list(levels), **fields)
+        state_lib.check_state(state, shape, True, True)
+        return levels.sum()
+
+    jax.jit(check)(jnp.asarray([3.0, 2.0, 1.0, 0.0]))
+    p_nat = np.logspace(1, -6, 20) * PA_PER_BAR
+    t_nat = 1200.0 * np.ones((2, 20))
+    levels = 2e6 * np.linspace(1.0, 0.0, 5)
+    want = state_lib.on_altitude_levels(t_nat, p_nat, levels, R_P, MASS, 2.3)
+    got = jax.jit(lambda z: state_lib.on_altitude_levels(
+        t_nat, p_nat, list(z), R_P, MASS, 2.3))(jnp.asarray(levels))
+    np.testing.assert_allclose(np.asarray(got[0]), np.asarray(want[0]),
+                               rtol=1e-12)
+
+
+
 def test_check_state_says_the_winds_are_missing_with_doppler_shifts():
     """Checks a state without winds, given to a Doppler model, gets a message
     that names the winds (it said only 'shape ()')."""

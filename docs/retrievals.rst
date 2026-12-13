@@ -125,12 +125,12 @@ Each call checks the state's shapes, and that ``r_planet`` is a scalar. The
 winds count only with Doppler shifts, and then a state without them is
 refused. It also checks the altitude's values when the altitude is a concrete
 array: finite and strictly descending, top level first. It cannot read a
-traced altitude (under ``jit`` or ``vmap`` over samples), so it skips it.
-Levels from ``level_altitudes`` always pass. ``Emission3D`` also needs the
-last level at 0 (to 1 m), because it scales the disc by ``r_planet ** 2``
-while its geometry uses ``r_planet + altitude``. ``Transmission3D`` takes the
-last level as the bottom of the opaque core, wherever it is: its result
-depends on ``r_planet + altitude`` only.
+traced altitude (under ``jit`` or ``vmap`` over samples), so it skips it; a
+list of traced scalars counts as traced. Levels from ``level_altitudes`` always
+pass. ``Emission3D`` also needs the last level at 0 (to 1 m), because it scales
+the disc by ``r_planet ** 2`` while its geometry uses ``r_planet + altitude``.
+``Transmission3D`` takes the last level as the bottom of the opaque core,
+wherever it is: its result depends on ``r_planet + altitude`` only.
 
 ``native_altitudes`` finds the altitudes of the native levels, and so the
 highest column top. The native pressures go deepest first: ``native_altitudes``

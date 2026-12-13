@@ -121,7 +121,9 @@ def from_atmosphere(atm, r_planet):
 
 
 def _is_traced(x):
-    return isinstance(x, jax.core.Tracer)
+    """Whether x is, or (as a list or tuple) contains, a tracer."""
+    return any(isinstance(leaf, jax.core.Tracer)
+               for leaf in jax.tree_util.tree_leaves(x))
 
 
 def _check_altitude(altitude, bottom_at_zero):
@@ -183,6 +185,10 @@ def check_state(state, shape, with_winds, bottom_at_zero=False):
         bottom_at_zero, does not end at 0 within 1 m).
     """
     shape = tuple(shape)
+    # A list of scalars (traced ones too) is an array here.
+    state = AtmosphereState(*(x if x is None or hasattr(x, 'shape') else
+                              jnp.asarray(x)
+                              for x in (getattr(state, f) for f in _FIELDS)))
     if with_winds and (state.vel_ew is None or state.vel_ns is None):
         raise ValueError(
             'Doppler shifts need the winds: state.vel_ew and state.vel_ns '
