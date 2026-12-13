@@ -238,12 +238,15 @@ def check_positive(name, value):
       value: The value to check.
 
     Raises:
-      ValueError: If value is not a finite number above 0.
+      ValueError: If value is not a finite number above 0, or is an array
+        with a shape (pass a scalar, e.g. value.item()).
     """
+    if np.ndim(value) > 0:
+        raise ValueError(f'{name} must be finite and positive: pass a scalar '
+                         f'(for one element, its .item()), not an array of '
+                         f'shape {np.shape(value)}')
     try:
-        # A string or a bool is not a number here, though float() takes it.
-        number = (np.nan if isinstance(value, (str, bytes, bool, np.bool_))
-                  else float(value))
+        number = np.nan if isinstance(value, _NOT_A_NUMBER) else float(value)
     except (TypeError, ValueError):
         number = np.nan
     if not (np.isfinite(number) and number > 0):
