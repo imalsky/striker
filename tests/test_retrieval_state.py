@@ -498,6 +498,10 @@ def test_count_and_positive_checks_take_numbers_only():
     for bad in ('7.6e8', True, np.bool_(True), 0.0, np.nan):
         with pytest.raises(ValueError, match='finite and positive'):
             settings.check_positive('r_star [m]', bad)
+    # The same refusal where a Starlight takes the distance.
+    for bad in ('1e9', True):
+        with pytest.raises(ValueError, match='orbital_distance'):
+            settings.Starlight(bad)
 
 
 def test_gray_deck_with_a_nan_top_is_nan():

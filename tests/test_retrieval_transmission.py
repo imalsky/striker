@@ -318,6 +318,8 @@ def test_wavelength_count_and_provider_members_are_checked():
     (dict(rotation_period_days=-2.0), 'finite, positive'),
     (dict(vmax=np.inf), 'speeds reach'),
     (dict(vmax=0.0), 'vmax .* must be positive'),
+    (dict(vmax=True), 'vmax .* must be positive'),
+    (dict(vmax='3e4'), 'vmax .* must be positive'),
     (dict(vmax=0.02 * 299792458.0), 'speeds reach'),
     (dict(ref_phases_deg=()), 'ref_phases_deg'),
 ])

@@ -26,6 +26,8 @@ DEFAULT_VMAX_M_S = 30e3  # fastest line-of-sight speed of hot-Jupiter winds
 STELLAR_ANGLES = ('local', 'phase')
 _PROVIDER_MEMBERS = ('dtype', 'nw', 'pad')
 _PROVIDER_DTYPES = (np.float32, np.float64)
+# float() takes these, but they are not a number where a setting wants one.
+_NOT_A_NUMBER = (str, bytes, bool, np.bool_)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -66,8 +68,9 @@ class DopplerSettings:
             raise ValueError('the rotation term needs rotation_period_days '
                              "[days]; pass it, or rotation=False, or "
                              "mode='off'")
-        if not self.vmax > 0:
-            raise ValueError(f'vmax [m/s] must be positive, not {self.vmax!r}')
+        if isinstance(self.vmax, _NOT_A_NUMBER) or not self.vmax > 0:
+            raise ValueError('vmax [m/s] must be positive (a number, not a '
+                             f'string or bool), not {self.vmax!r}')
         doppler_lib.check_line_of_sight_speed(self.vmax, warn=False)
         phases = np.asarray(self.ref_phases_deg, float)
         if phases.ndim > 1 or phases.size == 0 or not np.all(
@@ -99,10 +102,8 @@ class Starlight:
     stellar_angle: str = 'local'
 
     def __post_init__(self):
+        check_positive('orbital_distance [m]', self.orbital_distance)
         distance = float(self.orbital_distance)
-        if not (np.isfinite(distance) and distance > 0):
-            raise ValueError('orbital_distance [m] must be finite and '
-                             f'positive, not {self.orbital_distance!r}')
         frac = np.array(self.incident_frac, float)
         if not np.all((frac >= 0) & (frac <= 1)):
             raise ValueError('incident_frac must be in [0, 1] (a fraction, '
