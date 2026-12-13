@@ -104,6 +104,27 @@ def low_pressure_log10_shift(pressures_log10, log_pressure):
         0.0)
 
 
+def check_real_dtype(name, values):
+    """Raises ValueError unless values holds real numbers (not bool, complex,
+    string or object).
+
+    float() would turn True into 1.0 and drop a complex part, so a grid or a
+    table of them would pass as a different one.
+
+    Args:
+        name: What the values are, for the message.
+        values: Array or sequence.
+
+    Raises:
+        ValueError: If the dtype is not integer or floating.
+    """
+    kind = np.asarray(values).dtype.kind
+    if kind not in 'iuf':
+        raise ValueError(f'{name} must be real numbers, not dtype '
+                         f'{np.asarray(values).dtype} (bool and complex '
+                         'values would be changed silently)')
+
+
 def check_ascending(name, values, size=None):
     """Raises ValueError unless values is a finite, strictly ascending 1-D axis
     of at least 2 values.
@@ -118,10 +139,11 @@ def check_ascending(name, values, size=None):
         size: Required length, or None for any.
 
     Raises:
-        ValueError: If the axis is not 1-D, has another length than size or
-            fewer than 2 values, has a non-finite value, or does not strictly
-            ascend.
+        ValueError: If the axis is not real numbers, not 1-D, has another
+            length than size or fewer than 2 values, has a non-finite value,
+            or does not strictly ascend.
     """
+    check_real_dtype(name, values)
     x = np.asarray(values, float)
     if x.ndim != 1 or (size is not None and x.size != size):
         want = '' if size is None else f' with {size} values'
@@ -143,7 +165,8 @@ def check_ascending(name, values, size=None):
 
 
 def floor_log10_kappa(log10_kappa):
-    """Refuses a log10 kappa table holding NaN or +inf, and floors -inf.
+    """Refuses a log10 kappa table holding NaN, +inf or a value above
+    constants.LOG10_KAPPA_MAX, and floors -inf.
 
     -inf (kappa = 0, e.g. np.log10 of a table with zeros) becomes
     constants.LOG10_TINY: the lookups weight neighbouring nodes by 0, and
@@ -157,16 +180,24 @@ def floor_log10_kappa(log10_kappa):
         log10_kappa itself if it holds no -inf, else a floored copy.
 
     Raises:
-        ValueError: If the table holds NaN or +inf.
+        ValueError: If the table is not real numbers, or holds NaN, +inf or a
+            value above constants.LOG10_KAPPA_MAX.
     """
     neg_inf = False
     for row in log10_kappa:
         row = np.asarray(row)
+        check_real_dtype('log10_kappa', row)
         if np.isnan(row).any() or np.isposinf(row).any():
             raise ValueError(
                 'log10_kappa holds NaN or +inf: an opacity must be finite '
                 '(kappa = 0 is fine; it is floored at '
                 f'{constants.LOG10_TINY:g})')
+        if row.size and row.max() > constants.LOG10_KAPPA_MAX:
+            raise ValueError(
+                f'log10_kappa reaches {row.max():g}, above '
+                f'{constants.LOG10_KAPPA_MAX:g} (kappa = '
+                f'1e{constants.LOG10_KAPPA_MAX:g} 1/m): is it kappa itself, '
+                'or in other units, rather than log10 kappa [1/m]?')
         neg_inf = neg_inf or bool(np.isneginf(row).any())
     if neg_inf:
         return np.maximum(np.asarray(log10_kappa), constants.LOG10_TINY)

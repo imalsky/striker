@@ -7,6 +7,7 @@ import pytest
 
 from striker import opacity
 from striker.opacity import chimera
+from striker.rt import fast_transit
 
 T_GRID = np.array([500.0, 1000.0, 1500.0])
 P_GRID = np.array([1e3, 1e4, 1e5])  # Pa
@@ -118,6 +119,34 @@ def test_opacity_table_checks_its_grids():
         opacity.OpacityTable(T_GRID, P_GRID, LAM[::-1], k)
     with pytest.raises(ValueError, match='shape'):
         opacity.OpacityTable(T_GRID, P_GRID, LAM, k[:2])
+
+
+def test_opacity_table_refuses_empty_non_real_and_huge_input(tmp_path):
+    """Checks an empty grid, a bool or complex grid, a bool log10_kappa and a
+    log10_kappa of 400 (kappa = 1e400, past float64) are refused with a
+    message that names the problem, by OpacityTable and TableOpacity alike,
+    and that load takes a bool stride no better than a number."""
+    k = np.zeros((3, 3, 6))
+    with pytest.raises(ValueError, match='temperatures is empty'):
+        opacity.OpacityTable(np.array([]), P_GRID, LAM, np.zeros((0, 3, 6)))
+    with pytest.raises(ValueError, match='lambdas is empty'):
+        opacity.OpacityTable(T_GRID, P_GRID, np.array([]), np.zeros((3, 3, 0)))
+    for bad_grid in (np.array([True, True, True]), T_GRID + 0j):
+        with pytest.raises(ValueError, match='temperatures must be real'):
+            opacity.OpacityTable(bad_grid, P_GRID, LAM, k)
+    with pytest.raises(ValueError, match='log10_kappa must be real'):
+        opacity.OpacityTable(T_GRID, P_GRID, LAM, np.ones((3, 3, 6), bool))
+    with pytest.raises(ValueError, match='above 100'):
+        opacity.OpacityTable(T_GRID, P_GRID, LAM, np.full((3, 3, 6), 400.0))
+    for bad_grid in (np.array([True, True, True]), T_GRID + 0j):
+        with pytest.raises(ValueError, match='T must be real'):
+            fast_transit.TableOpacity(k, bad_grid, np.log10(P_GRID))
+    with pytest.raises(ValueError, match='above 100'):
+        fast_transit.TableOpacity(k + 400.0, T_GRID, np.log10(P_GRID))
+    path = str(tmp_path / 'table.npz')
+    opacity.OpacityTable(T_GRID, P_GRID, LAM, k).save(path)
+    with pytest.raises(ValueError, match='stride must be a positive integer'):
+        opacity.OpacityTable.load(path, stride=True)
 
 
 def test_subset_outside_the_table_raises():

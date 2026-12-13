@@ -82,15 +82,22 @@ class OpacityTable:
         neighbouring nodes by 0, and 0 x -inf would give NaN.
 
         Raises:
-            ValueError: If a grid is not strictly ascending, or not finite;
+            ValueError: If a grid is empty, not real numbers (bool and
+                complex are refused), not strictly ascending, or not finite;
                 a temperature or pressure is not positive; a wavelength is
                 not in (0, 1 cm) (metres: a grid in um or nm is caught);
                 log10_kappa's shape is not (nT, nP, nw); log10_kappa holds
-                NaN or +inf; or it is float16 (too coarse for log10 kappa).
+                NaN, +inf, a value above constants.LOG10_KAPPA_MAX or
+                non-real numbers; or it is float16 (too coarse for log10
+                kappa).
         """
         for name in ('temperatures', 'pressures', 'lambdas'):
             g = np.asarray(getattr(self, name))
             setattr(self, name, g)  # lists work as arrays from here on
+            if g.size == 0:
+                raise ValueError(f'OpacityTable.{name} is empty: it needs at '
+                                 'least one value')
+            lookup.check_real_dtype(f'OpacityTable.{name}', g)
             if g.ndim != 1 or np.any(np.diff(g) <= 0) or not np.all(
                     np.isfinite(g)):
                 raise ValueError(
@@ -454,6 +461,7 @@ class OpacityTable:
                 file is not an OpacityTable (a file without meta loads with
                 an empty one).
         """
+        _check_sampling(stride, None)
         if not _is_hdf5(path):
             with np.load(path) as f:
                 _check_table_file(path, f.files)
@@ -466,7 +474,6 @@ class OpacityTable:
             if wl_range_um is None and stride == 1:
                 return table
             return table.subset(wl_range_um, stride)
-        _check_sampling(stride, None)
         with h5py.File(path, 'r') as f:
             _check_table_file(path, f.keys())
             lam = np.asarray(f['lambdas'][()], float)

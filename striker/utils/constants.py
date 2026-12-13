@@ -24,3 +24,8 @@ PA_PER_BAR = np.float64(1e5)  # pascals per bar
 # Floor before log10 of an opacity / abundance (log10 -> -300, not -inf).
 TINY = 1e-300
 LOG10_TINY = -300.0
+# Largest log10 of an opacity [1/m] a table may hold. A cross section of
+# 1e-10 m^2 (a 10 um grain) at 1e12 Pa and 300 K is 1e26 / m; 1e100 / m is
+# beyond any gas, so a larger value is a slip (kappa given as log10 kappa
+# twice, or in other units).
+LOG10_KAPPA_MAX = 100.0
