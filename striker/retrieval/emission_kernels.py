@@ -67,7 +67,8 @@ def temperature_outside_range(temperature, temperature_range):
     """Counts the cells whose temperature is outside the range.
 
     Args:
-      temperature: (nlat, nlon, nlev) [K], float32.
+      temperature: (nlat, nlon, nlev) [K], float32 or float64; the range is
+        compared in its dtype.
       temperature_range: (t_min, t_max) [K], or None for no range.
 
     Returns:
@@ -77,7 +78,7 @@ def temperature_outside_range(temperature, temperature_range):
     """
     if temperature_range is None:
         return jnp.zeros((), jnp.int32)
-    low, high = (jnp.float32(t) for t in temperature_range)
+    low, high = (jnp.asarray(t, temperature.dtype) for t in temperature_range)
     # Not (T < low) | (T > high): both are False for a NaN, which would count
     # as inside.
     return jnp.sum(~((temperature >= low) & (temperature <= high)),

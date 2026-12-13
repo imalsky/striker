@@ -370,6 +370,24 @@ def test_a_concrete_altitude_must_descend_finite_to_zero(f64, bad):
                                clear.disc_ppm, rtol=1e-12)
 
 
+def test_a_float64_model_compares_the_temperature_range_in_float64(hot_atm,
+                                                                    opac):
+    """Checks cells exactly on the bounds of temperature_range are inside for
+    a float64 model (the range was rounded to float32, so the upper bound,
+    1400.1 in float64, counted as outside), and a cell above it is outside."""
+    low, high = 1300.1, 1400.1
+    model = _model(hot_atm, opac, temperature_range=(low, high))
+    state = _state(hot_atm)
+    shape = state.temperature.shape
+    edge = dataclasses.replace(
+        state, temperature=jnp.where(jnp.arange(shape[-1]) % 2 == 0, low,
+                                     high) * jnp.ones(shape))
+    assert int(model.temperature_outside_range(edge)) == 0
+    over = dataclasses.replace(
+        state, temperature=edge.temperature.at[0, 0, 0].set(high + 1e-6))
+    assert int(model.temperature_outside_range(over)) == 1
+
+
 @pytest.mark.parametrize('chunk', [True, float('inf'), '64', 0, 1.5, -3])
 def test_chunk_must_be_none_or_a_positive_integer(hot_atm, opac, chunk):
     """Checks the chunk is refused with a ValueError that names it: inf
