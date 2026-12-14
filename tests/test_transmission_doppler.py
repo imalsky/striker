@@ -1,19 +1,69 @@
-"""Round-11 red-team regressions: transmission / emission (rt/)."""
+"""Tests of the Doppler shifts in transmission and in the limb emission."""
+import dataclasses
 import logging
+import types
 
+import jax
 import numpy as np
 import pytest
 
-from striker import gcm, opacity, spectra
+from striker import gcm
+from striker import opacity
+from striker import spectra
 from striker.atmosphere import clouds
+from striker.rt import emission
 from striker.rt import fast_transit as ft
 from striker.rt import transmission as tr
 from striker.utils import log
 
+import conftest
+
+
+def test_raystrike_doppler_without_velocities_runs(atm, high):
+    """Checks raystrike with doppler on but no wind or rotation term."""
+    s = spectra.transmission(atm,
+                             high,
+                             conftest.R_STAR,
+                             backend='raystrike',
+                             doppler=True,
+                             wind=False,
+                             rotation=False,
+                             verbose=False)
+    assert np.all(np.isfinite(s.depth_ppm))
+
+
+def test_unresolved_shear_warns(atm, high, caplog):
+    """Checks winds reversing every level warn; the GCM's own don't."""
+    with caplog.at_level(logging.WARNING, logger='striker'):
+        spectra.transmission(atm,
+                             high,
+                             conftest.R_STAR,
+                             doppler=True,
+                             verbose=False)
+        assert 'jumps by more than' not in caplog.text
+        u = np.array(atm.vel_ew)
+        u[..., 1::2] *= -1
+        spectra.transmission(dataclasses.replace(atm, vel_ew=u),
+                             high,
+                             conftest.R_STAR,
+                             doppler=True,
+                             vmax=12e3,
+                             verbose=False)
+    assert 'jumps by more than' in caplog.text
+
+
 K_B, M_H, C = 1.380649e-23, 1.6735575e-27, 299792458.0
+
+
 R0, G, MU, PB = 6.5e7, 6.0, 2.3, 1e6
+
+
 RGAS = K_B / (MU * M_H)
+
+
 R_STAR = 0.701 * 6.957e8
+
+
 DLN = 2e-6
 
 
@@ -65,9 +115,6 @@ def _limbs(s):
 @pytest.fixture(scope='module')
 def line():
     return _line_table()
-
-
-# ---------------- PH-1 / PH-2: per-crossing projection ----------------
 
 
 @pytest.mark.parametrize('kw', [dict(wind=False, rotation_period_days=
@@ -194,9 +241,6 @@ def test_velocity_range_is_per_crossing():
     assert hi == pytest.approx(1500.0, rel=1e-3)
 
 
-# ---------------- PH-3 / PH-4 ----------------
-
-
 def _records(fn):
     log.reset_once()
     with log.at_level('WARNING'):
@@ -247,9 +291,6 @@ def test_no_motion_trims_no_edge_pixels(line):
     assert s.wavelength_um.size == line.lambdas.size
 
 
-# ---------------- R-3 / R-4: thick-top key ----------------
-
-
 def test_thick_top_rewarns_for_a_much_thicker_top():
     """R-4: once every wavelength is flagged, a 1e6x thicker top warns again
     (the key follows the top rays' optical depth, not just the count)."""
@@ -274,9 +315,6 @@ def test_thick_top_rewarns_for_a_much_thicker_top():
     assert all('9 of 9' in m for m in thick)
 
 
-# ---------------- TU-4: budget warning ----------------
-
-
 def test_budget_warning_names_the_padding(line, caplog):
     """TU-4: the over-budget warning says what costs the memory (the
     Doppler padding per batch) and what budget would do."""
@@ -293,9 +331,6 @@ def test_budget_warning_names_the_padding(line, caplog):
     text = caplog.text
     assert 'padding pixels' in text and 'max_memory_gb >= ~' in text
     assert text.count('max_memory_gb=') == 1
-
-
-# ---------------- TU-6: the atmosphere's own clouds ----------------
 
 
 def test_clouds_none_uses_the_atmospheres_own(line):
@@ -331,3 +366,161 @@ def test_resolve_clouds():
     assert tr.resolve_clouds(atm, []) == []
     haze = clouds.power_law_haze(1e-30)
     assert tr.resolve_clouds(atm, haze) == [haze]
+
+
+def test_doppler_pad_holds_a_redshift_of_vmax():
+    """A redshift of vmax is farther in ln(lambda) than a blueshift: at
+    R = 1e5 and vmax = 2000 km/s the old padding was 3 pixels short, and the
+    depths were NaN for speeds within vmax."""
+    dln, vmax = 1e-5, 2000e3
+    pad = ft.doppler_pad(vmax, dln)
+    assert pad - ft.DOPPLER_PAD_MARGIN >= -np.log1p(-vmax / C) / dln
+    nw = 300
+    lam = 1e-6 * np.exp(dln * (np.arange(nw) - nw // 2))
+    tab_t, tab_p = np.arange(300.0, 3001.0, 100.0), np.logspace(-30, 8, 39)
+    log_k = (-29.0 + np.log10(tab_p)[None, :, None] -
+             np.log10(K_B * tab_t)[:, None, None] + 0 * lam)
+    table = opacity.OpacityTable(tab_t, tab_p, lam, log_k)
+    atm = _atm(np.arange(8) * 45.0, nz=12)
+    model = spectra.TransmissionModel(atm, table, R_STAR, doppler=True,
+                                      rotation=False, vmax=vmax,
+                                      dtype=np.float64).model
+    for sign in (1.0, -1.0):
+        wind = np.full_like(atm.vel_ew, sign * vmax)
+        depth = model.depth(atm.temperature, atm.pressure, wind, atm.vel_ns)
+        assert np.isfinite(np.asarray(depth)).all(), sign
+
+
+def test_sky_transmittance_flags_a_speed_beyond_the_padding_when_traced():
+    """depth() gives NaN when a traced speed overruns vmax; sky_transmittance
+    returned clamped values instead."""
+    atm = _atm(np.arange(8) * 45.0, nz=12)
+    model = spectra.TransmissionModel(atm, _line_table(nw=40), R_STAR,
+                                      doppler=True, rotation=False,
+                                      vmax=1000.0, dtype=np.float64).model
+    wind = np.full_like(atm.vel_ew, 5000.0)
+    sky = jax.jit(model.sky_transmittance)(atm.temperature, atm.pressure,
+                                           wind, atm.vel_ns)
+    assert np.isnan(np.asarray(sky)).all()
+    ok = jax.jit(model.sky_transmittance)(atm.temperature, atm.pressure,
+                                          0.0 * wind, atm.vel_ns)
+    assert np.isfinite(np.asarray(ok)).all()
+
+
+@pytest.mark.parametrize('bad', ['descending', 'constant', 'nan', 'zero'])
+def test_doppler_refuses_wavelengths_it_cannot_shift(bad):
+    """Descending or constant wavelengths gave a negative padding or a
+    ZeroDivisionError; NaN and 0 passed unnoticed."""
+    atm = _atm(np.arange(8) * 45.0, nz=12)
+    tab = _line_table(nw=40)
+    model = spectra.TransmissionModel(atm, tab, R_STAR, doppler=True,
+                                      rotation=False).model
+    wl = model.wl.copy()
+    wl = {'descending': wl[::-1], 'constant': np.full(5, 1.0),
+          'nan': np.r_[wl[:3], np.nan, wl[4:]],
+          'zero': np.r_[0.0, wl[1:]]}[bad]
+    with pytest.raises(ValueError, match='finite, positive and strictly'):
+        ft.Transit3D(atm.lat, atm.lon, atm.z, R0, R_STAR, [0.0], wl,
+                     model.opacity, doppler=True, rotation=False)
+
+
+def test_doppler_model_without_winds_says_so():
+    atm = _atm(np.arange(8) * 45.0, nz=12)
+    model = spectra.TransmissionModel(atm, _line_table(nw=40), R_STAR,
+                                      doppler=True, rotation=False).model
+    with pytest.raises(ValueError, match='wind=False'):
+        model.depth(atm.temperature, atm.pressure)
+
+
+@pytest.mark.parametrize('shell', ['c', 'mid'])
+def test_rotation_speed_bound_holds_for_a_thick_top_shell(shell):
+    """In the observer convention (the default) the line-of-sight speed is
+    omega times the impact parameter, at most omega (r_planet + z.max()):
+    the default vmax needs no larger radius (a claimed crash for z = 3e7,
+    1.5e7, 0 and a one-day rotation). The C convention needs the top
+    shell's outer radius (test_c_shell_speed_bound_holds_away_from_phase_0).
+    """
+    atm = _atm([0.0, 90.0, 180.0, 270.0], nlat=1, nz=3, ztop=3e7)
+    z = atm.z
+    tab = _line_table(nw=121)
+    omega = 2 * np.pi / 86400.0
+    model = spectra.TransmissionModel(atm, tab, 7e8, r_planet=R0,
+                                      shell=shell, doppler=True,
+                                      rotation_period_days=1.0,
+                                      dtype=np.float64)
+    assert model.vmax < omega * (R0 + ft.ds_from_alt(z).sum())
+    v_los = max(abs(float(x)) for x in model.model.velocity_range(
+        atm.vel_ew, atm.vel_ns))
+    assert v_los < omega * (R0 + z.max()) * (1 + 1e-6)
+    assert v_los < model.vmax
+    assert np.isfinite(model(atm).depth_ppm).all()
+
+
+def _fine_line_table(nw=400, resolution=1e6):
+    """A table fine enough that a few hundred m/s is a pixel."""
+    lam = 2e-6 * np.exp(np.arange(nw) / resolution)
+    Tg = np.arange(300.0, 3001.0, 100.0)
+    Pg = np.logspace(-30, 8, 39)
+    lk = (np.log10(1e-32) + np.log10(Pg)[None, :, None] -
+          np.log10(K_B * Tg)[:, None, None] + np.zeros(nw))
+    return opacity.OpacityTable(Tg, Pg, lam, lk)
+
+
+@pytest.mark.parametrize('shell', ['c', 'mid'])
+def test_c_shell_speed_bound_holds_away_from_phase_0(shell):
+    """In the C velocity convention the line-of-sight speed reaches omega
+    (r_planet + sum(ds)) near phase arccos(b0 / (b0 + ds[0])). The bound
+    stopped at the top level: 21.7 % short at phase 34.8 for z = 5e7, 3
+    levels, so the fast backend refused valid input with its default vmax
+    and raystrike left 6 edge pixels per side untrimmed."""
+    atm = _atm(np.arange(0.0, 360.0, 15.0), nlat=5, nz=3, ztop=5e7)
+    tab = _fine_line_table()
+    b0 = R0 + atm.z.max()
+    r_top = R0 + ft.ds_from_alt(atm.z).sum()
+    phase = np.degrees(np.arccos(b0 / r_top))
+    assert 20.0 < phase < 35.0
+    v_true = 2 * np.pi * r_top / 86400.0
+    kw = dict(shell=shell, doppler=True, wind=False, rotation_period_days=1.0,
+              verbose=False, dtype=np.float64, phase=phase)
+    fast = spectra.transmission(atm, tab, R_STAR, backend='fast',
+                                convention='c', **kw)
+    assert fast.meta['vmax'] >= v_true
+    ray = spectra.transmission(atm, tab, R_STAR, backend='raystrike',
+                               **kw)
+    _, (n_low, n_high) = tr._doppler_trim(tab.wavelength_um, v_true)
+    assert ray.meta['doppler_edge_pixels_trimmed'] == [n_low, n_high]
+
+
+def test_speed_bound_grows_only_where_the_speed_does():
+    """Shell 'linear' ends at the top level, and the observer convention
+    stays within it: only shells 'c' and 'mid' in the C convention (and
+    raystrike) take the top shell's outer radius."""
+    z = np.array([5e7, 2.5e7, 0.0])
+    u = np.zeros(3)
+    for shell, radius in (('linear', R0 + z.max()),
+                          ('c', R0 + ft.ds_from_alt(z).sum()),
+                          ('mid', R0 + ft.ds_from_alt(z).sum())):
+        assert ft.top_radius(R0, z, shell) == radius
+    assert ft.top_radius(R0, z[:1], 'c') == R0 + z[0]
+    outer = R0 + ft.ds_from_alt(z).sum()
+    for backend, convention, radius in (('fast', 'obs', R0 + z.max()),
+                                        ('fast', 'c', outer),
+                                        ('raystrike', 'obs', outer)):
+        assert tr._speed_radius(R0, z, 'c', backend,
+                                          convention) == radius
+    assert tr._speed_bound(u, u, R0 + z.max(), 1.0, False,
+                                     True) == (2 * np.pi *
+                                               (R0 + z.max()) / 86400.0)
+
+
+def test_emission_doppler_edge_holds_a_shift_of_v_max():
+    """The emission edge trim took ln(1 + v_max / c), the redshift's: a
+    lookup at lambda (1 - v_max / c) from the first kept pixel fell off the
+    table (4 pixels short at R = 1e5 and 2000 km/s)."""
+    dln, v_max = 1e-5, 2000e3
+    lam = 1e-6 * np.exp(dln * np.arange(3000))
+    table = types.SimpleNamespace(lambdas=lam)
+    lo, hi = emission._doppler_edge(table, np.array([v_max]), np.zeros(1),
+                                    R0, 1.0, True, True, False)
+    assert lam[lo] * (1 - v_max / C) >= lam[0]
+    assert lam[-1 - hi] * (1 + v_max / C) <= lam[-1]
