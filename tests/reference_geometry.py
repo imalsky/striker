@@ -108,3 +108,18 @@ def path_weights_levels(alt, r_planet, lat, lon, phase, latitude_drift=False):
     return _spread_over_columns(
         *fast_transit.level_geometry(alt, r_planet, lat), lon, phase, lat,
         lat_cross)
+
+
+def kappa_on_pairs(model, pre, arrs, start):
+    """kappa [1/m] on a Transit3D's used pairs for one wavelength batch.
+
+    The gas and the clouds, unshifted, as the model's own batches build them
+    (Transit3D._kappa_parts). Returns (nlat, npair, chunk).
+    """
+    # pylint: disable-next=protected-access
+    lnk, klin = model._kappa_parts(pre, arrs, start, None, gas=True)
+    lnk = lnk[0, :, model.pad:model.pad + model.chunk]
+    kappa = jnp.exp(lnk)
+    if klin is not None:
+        kappa = kappa + klin
+    return kappa.reshape(model.nlat, model.npair, -1)

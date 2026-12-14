@@ -179,17 +179,6 @@ class Atmosphere:
             return None
         return mask
 
-    def with_rotation_only(self):
-        """Returns the same atmosphere with the winds set to zero.
-
-        Doppler shifts then come from planetary rotation only.
-        """
-        return dataclasses.replace(self,
-                                   vel_ew=np.zeros_like(self.vel_ew),
-                                   vel_ns=np.zeros_like(self.vel_ns),
-                                   meta=dict(self.meta),
-                                   clouds=list(self.clouds))
-
     def extend_top(self, scale_heights=5.0, kind='isothermal'):
         """Returns the atmosphere with levels added above its top.
 

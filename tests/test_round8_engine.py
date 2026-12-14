@@ -104,15 +104,3 @@ def test_leave_one_out_shares_add_up(blend, by):
 def test_unknown_kappa_blend_raises(coarse):
     with pytest.raises(ValueError, match='kappa_blend'):
         _depth(coarse, a3.opacity_table(), kappa_blend='geometric')
-
-
-def test_crossing_layout_is_small_and_level_squared():
-    """The layout is independent of the longitude grid, ~ nlat x ntau^2."""
-    est = [
-        ft.estimate_memory(np.linspace(-80, 80, 8), np.arange(nlon) * 360.0 /
-                           nlon, np.linspace(1e7, 0, nt), 7e7, [0.0])
-        for nlon, nt in ((32, 30), (128, 30), (32, 60))
-    ]
-    assert est[0]['xing_gb'] == est[1]['xing_gb']
-    assert est[2]['xing_gb'] / est[0]['xing_gb'] == pytest.approx(
-        (30 * 61) / (15 * 31), rel=1e-12)

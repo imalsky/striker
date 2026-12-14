@@ -202,7 +202,7 @@ def test_disc_and_limb_match_forward_with_clouds_and_reflected_light(
     reflected light is the same solve spread over the tau = 2/3 radius of
     the limb's chords: it is the difference between the models with and
     without starlight, against the forward reflected flux times
-    emitting_radii (the forward radii with the limb kernel's gas blend: the
+    the forward tau = 2/3 radii (with the limb kernel's gas blend: the
     default 'state' blend moves the reflected light by 5e-7 to 2e-6). The limb to
     1e-7 of the peak (float32 kernel). The cases use both weightings of the
     asymmetry, and the other options of the starlight.
@@ -234,11 +234,10 @@ def test_disc_and_limb_match_forward_with_clouds_and_reflected_light(
                        orbital_distance=ae.ORBIT,
                        asymmetry_weighting=weighting,
                        **fwd_kw)
-        radius = forward_emission.emitting_radii(atm,
-                                                 opac,
-                                                 ae.R_STAR,
-                                                 ae.R0, [phase],
-                                                 clouds=forward_clouds)[0]
+        # pylint: disable-next=protected-access
+        radius = forward_emission._emitting_geometry(
+            atm, opac, ae.R_STAR, ae.R0, [phase], forward_clouds, 'tau=2/3',
+            need_radii=True)[0][0]
         thermal = 1e6 * fwd.thermal_flux * (ae.R0 / ae.R_STAR)**2 / f_star
         reflected = (1e6 * fwd.reflected_flux * (radius / ae.R_STAR)**2 /
                      f_star)

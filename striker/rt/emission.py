@@ -251,26 +251,6 @@ def stellar_mu(lat, lon, phase, stellar_angle):
 LIMB_MEMORY_GB = 2.0
 
 
-def emitting_radii(atmosphere,
-                   opacity,
-                   r_star,
-                   r_planet,
-                   phases,
-                   clouds=None,
-                   method='tau=2/3',
-                   max_memory_gb=None):
-    """Returns (nphase, nw) emitting radii [m]; see _emitting_geometry."""
-    return _emitting_geometry(atmosphere,
-                              opacity,
-                              r_star,
-                              r_planet,
-                              phases,
-                              clouds,
-                              method,
-                              max_memory_gb,
-                              need_radii=True)[0]
-
-
 def _limb_doppler(opacity, doppler_kw):
     """The limb model's Doppler keywords: {} unless they can be used.
 
@@ -304,13 +284,13 @@ def _phase_groups(atmosphere,
                   doppler=False):
     """Splits phases into consecutive groups whose models fit the budget.
 
-    Estimated before anything is built (as fast_transit.estimate_memory):
-    each group's crossing layout (exact; it serves both the optical depths
-    and the limb rays), building one phase's layout and a batch of
-    wavelengths (on at most every column's pairs), within budget, with a
-    quarter of it left for the limb kernel (if limb). radii (whether the
-    optical depths are needed too) doesn't change it. doppler: the layout
-    then also holds each crossing's longitude.
+    Estimated before anything is built: each group's crossing layout
+    (exact; it serves both the optical depths and the limb rays), building
+    one phase's layout and a batch of wavelengths (on at most every
+    column's pairs), within budget, with a quarter of it left for the limb
+    kernel (if limb). radii (whether the optical depths are needed too)
+    doesn't change it. doppler: the layout then also holds each crossing's
+    longitude.
 
     Returns:
         A list of index arrays.

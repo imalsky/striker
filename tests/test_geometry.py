@@ -54,8 +54,8 @@ def test_crossings_match_the_dense_path_matrix(atm, low, shell, phases,
     T = jnp.asarray(rng.uniform(800.0, 1500.0, shape))
     P = jnp.asarray(10.0**rng.uniform(-2.0, 5.0, shape))
     tau = np.asarray(m.tau(T, P))
-    # pylint: disable-next=protected-access
-    K = np.asarray(m._kappa_batch(m.prepare(T, P), m.arrs, 0))
+    K = np.asarray(
+        reference_geometry.kappa_on_pairs(m, m.prepare(T, P), m.arrs, 0))
     full = np.zeros(shape + K.shape[-1:])
     full[:, m.pm, m.pk] = K
     for q, phase in enumerate(m.phases):

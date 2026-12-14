@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 import analytic_emission as ae
+import reference_geometry
 from striker import spectra
 from striker.atmosphere import clouds as clouds_lib
 from striker.opacity import table
@@ -140,7 +141,7 @@ def _kernel_brute_geometric(m, T, P):
     """The limb's crossing optical depths blended in log kappa, by hand."""
     # pylint: disable=protected-access
     pre = m.prepare(jnp.asarray(T), jnp.asarray(P))
-    K = np.asarray(m._kappa_batch(pre, m.arrs, 0), float)
+    K = np.asarray(reference_geometry.kappa_on_pairs(m, pre, m.arrs, 0), float)
     K = K.reshape(-1, K.shape[-1])[:, :m.nw]
     idx, wts = m._crossing_rows(0)
     wts = np.asarray(wts, float)

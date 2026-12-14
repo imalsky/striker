@@ -647,54 +647,6 @@ def _geometry_of(alt, r_planet, lat, shell, latitude_drift):
     return np.asarray(w), np.asarray(phi), lat_cross
 
 
-def estimate_memory(lat,
-                    lon,
-                    alt,
-                    r_planet,
-                    phases,
-                    dtype=np.float32,
-                    latitude_drift=True,
-                    shell='linear',
-                    bands=None,
-                    doppler=False):
-    """Estimates a Transit3D's memory without building it.
-
-    For splitting many phases into groups that fit a memory budget before
-    any model is built. The crossing layout's size is exact.
-
-    Args:
-      lat: Latitudes [deg].
-      lon: Longitude columns [deg].
-      alt: Level altitudes [m], descending, last 0.
-      r_planet: Planet radius [m].
-      phases: Orbital phase(s) [deg].
-      dtype: Precision of the model.
-      latitude_drift: As Transit3D.
-      shell: As Transit3D.
-      bands: Ignored (the former path matrix's layout).
-      doppler: As Transit3D (the layout then also holds each crossing's
-        longitude).
-
-    Returns:
-      A dict: xing_gb (the stored crossing layout), build_gb (fixed
-      overhead plus building one phase's layout), npair (used (column,
-      level) pairs), rows and width (crossing_layout_shape).
-    """
-    del bands
-    lat, lon, alt = (np.asarray(x, float) for x in (lat, lon, alt))
-    phases = np.atleast_1d(np.asarray(phases, float))
-    rows, width = crossing_layout_shape(lat.size, alt.size, latitude_drift)
-    per_phase = _layout_bytes(rows, width, np.dtype(dtype).itemsize,
-                              doppler) / 1e9
-    w, phi, lat_cross = _geometry_of(alt, r_planet, lat, shell, latitude_drift)
-    npair = int(_used_pairs(w, phi, lon, phases, lat_cross, lat).sum())
-    return dict(xing_gb=phases.size * per_phase,
-                build_gb=_FIXED_GB + _BUILD_COPIES * per_phase,
-                npair=npair,
-                rows=rows,
-                width=width)
-
-
 def _layout_bytes(rows, width, itemsize, doppler):
     """One phase's crossing layout [bytes]: an int32 index and a weight per
     crossing cell, and with Doppler each crossing's float32 longitude."""
@@ -1766,19 +1718,6 @@ class Transit3D:
         else:
             lnk = lnk[:, pad:pad + n]
         return wsum[:, None] * jnp.exp(lnk.astype(dt))
-
-    def _kappa_batch(self, pre, arrs, start, cpairs=None):
-        """kappa on the used pairs for one batch (gas + clouds).
-
-        (nlat, A, chunk), unshifted (with Doppler each crossing cell reads
-        its own shift: _cell_shifts).
-        """
-        lnk, klin = self._kappa_parts(pre, arrs, start, cpairs, gas=True)
-        lnk = lnk[0, :, self.pad:self.pad + self.chunk]
-        K = jnp.exp(lnk)
-        if klin is not None:
-            K = K + klin
-        return K.reshape(self.nlat, self.npair, -1)
 
     def _cell_velocities(self, pre, idx, xlon, q):
         """Each crossing cell's line-of-sight velocity (n_rows, width) [m/s]

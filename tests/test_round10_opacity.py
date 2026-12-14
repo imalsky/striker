@@ -211,7 +211,7 @@ def test_to_ln_uniform_interpolates_in_ln_lambda():
     tab = opacity.OpacityTable(np.array([500.0, 1000.0]),
                                np.array([1.0, 10.0]), lam, k)
     u = tab.to_ln_uniform(9)
-    assert u.is_ln_uniform()
+    assert u.ln_uniform_deviation() <= 0.01
     np.testing.assert_allclose(u.log10_kappa[0, 0],
                                np.log10((u.lambdas / 1e-6)**-3), atol=1e-12)
     for n in (0, 1, -3, 2.5, True):

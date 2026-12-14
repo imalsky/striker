@@ -158,7 +158,7 @@ def test_bad_resolution_raises(resolution):
 def test_one_wavelength_table():
     tab = _table(nw=1)
     assert tab.resolution == np.inf
-    assert tab.is_ln_uniform()
+    assert tab.ln_uniform_deviation() <= 0.01
 
 
 def test_from_dat_list_raises(tmp_path):

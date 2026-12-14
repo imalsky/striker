@@ -219,15 +219,6 @@ def test_binned_cloud_needs_ascending_table_wavelengths():
 
 
 # ------------------------------------------- A7, A8: copies and equality
-def test_with_rotation_only_does_not_share_meta_or_clouds():
-    """Checks editing the copy's meta or clouds leaves the original alone."""
-    atm = gcm.read_tp_table(_table_rows(), R_PLANET, gravity=10.0)
-    still = atm.with_rotation_only()
-    still.meta['x'] = 1
-    still.clouds.append(clouds.gray_deck(1.0))
-    assert 'x' not in atm.meta and not atm.clouds
-
-
 def test_result_classes_compare_by_identity_and_hash():
     """Checks == doesn't raise on numpy fields, and objects are hashable."""
     a = results.Spectrum(np.arange(3.0), np.arange(3.0))

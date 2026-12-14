@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import analytic_emission as ae
+import reference_geometry
 from striker import spectra
 from striker.rt import emission as emission_lib
 from striker.rt import fast_transit
@@ -43,7 +44,7 @@ def _brute_limb(m, T, P):
     """Transit3D.limb_emission as a float64 loop over every ray."""
     pre = m.prepare(jnp.asarray(T), jnp.asarray(P))
     # pylint: disable=protected-access
-    K = np.asarray(m._kappa_batch(pre, m.arrs, 0), float)
+    K = np.asarray(reference_geometry.kappa_on_pairs(m, pre, m.arrs, 0), float)
     K = K.reshape(-1, K.shape[-1])[:, :m.nw]
     tav = np.asarray(pre['tav'], float).reshape(-1)
     nl, nt = m.nlat, m.ntau
@@ -134,20 +135,6 @@ def test_limb_sums_do_not_depend_on_the_kernel_budget(small):
     a = m.limb_emission(T, P, max_memory_gb=1e-6)
     b = m.limb_emission(T, P, max_memory_gb=10.0)
     np.testing.assert_allclose(a, b, rtol=1e-6)
-
-
-@pytest.mark.parametrize('phases', [[180.0], [0.0, 15.0, 30.0, 45.0],
-                                    list(np.arange(0.0, 360.0, 45.0))])
-def test_memory_estimate_is_the_crossing_layout(small, phases):
-    """estimate_memory, made before building, is the model's layout."""
-    atm, opac = small
-    m = _model(atm, opac, phases, max_memory_gb=50.0).model
-    est = fast_transit.estimate_memory(atm.lat, atm.lon, atm.z,
-                                       atm.meta['r_bottom'], phases,
-                                       np.float64)
-    assert est['xing_gb'] == pytest.approx(m.xing_gb, rel=1e-12)
-    assert est['npair'] == m.npair
-    assert (est['rows'], est['width']) == (m.n_rows, m.width)
 
 
 def test_phase_groups_give_the_same_phase_curve(small):

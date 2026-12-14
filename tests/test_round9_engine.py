@@ -254,15 +254,6 @@ def test_state_blend_with_doppler_is_close_to_log():
     assert np.abs(sig_state - sig_log).max() < 0.1 * np.abs(sig_log).max()
 
 
-def test_estimate_memory_checks_the_shell():
-    with pytest.raises(ValueError, match='shell'):
-        ft.estimate_memory(np.linspace(-80, 80, 4),
-                           np.arange(8) * 45.0,
-                           np.linspace(1e7, 0, 10),
-                           7e7, [0.0],
-                           shell='lin')
-
-
 def test_state_memory_estimate_counts_the_crossings():
     """'state' looks up on one phase's crossings, not on every pair."""
     per = {

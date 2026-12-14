@@ -252,10 +252,6 @@ class OpacityTable:
         return float(
             np.abs(ln - ln[0] - step * np.arange(ln.size)).max() / step)
 
-    def is_ln_uniform(self, tol_pixels=0.01):
-        """Returns whether the grid is ln-uniform to within tol_pixels."""
-        return self.ln_uniform_deviation() <= tol_pixels
-
     def check_covers(self, temperature, pressure, mask=None, verbose=True):
         """Logs a warning if an atmosphere goes outside the table.
 
