@@ -24,8 +24,8 @@ Environment variables
 ---------------------
 
 ``STRIKER_COMPILATION_CACHE``
-   ``0``, ``false``, ``off``, ``no``, ``none``, ``disable`` or empty turns the
-   compilation cache off.
+   ``0``, ``false``, ``off``, ``no``, ``none``, ``disable``, ``disabled`` or
+   empty turns the compilation cache off (any case).
 ``STRIKER_COMPILATION_CACHE_DIR``
    Moves the compilation cache.
 ``STRIKER_FFI_CACHE_DIR``

@@ -92,7 +92,7 @@ gas opacity up there (`kappa_blend='state'`, default), as the C code's ray strik
 planet with a 700 K day-night contrast (phase 0), against a brute force through the same gridded field, the depth
 error is +5.9 / +4.9 / +4.4 / +4.3 ppm at 32 / 64 / 128 / 256 longitudes, almost all of it the level spacing (+5.15
 ppm for an isothermal planet on those levels; about a quarter of that at 120 levels). Blending κ linearly
-(`kappa_blend='linear'`, the backend's former scheme) gives +23 / +11 / +9 / +8.5 ppm, because it overweights the
+(`kappa_blend='linear'`) gives +23 / +11 / +9 / +8.5 ppm, because it overweights the
 denser column. Blending ln κ (`kappa_blend='log'`) is as accurate on smooth fields but collapses toward the lower
 cell where κ drops steeply between neighbours (a condensation front): −43 to −183 ppm on synthetic fronts at 16
 latitudes, against −6 to −11 ppm for `'state'`. On the tutorial GCM `'state'` and `'log'` differ by a median 0.03
@@ -136,7 +136,7 @@ Transmission and emission run in float32 by default (`dtype=np.float64` for a re
 solve included when there are no clouds. That changes transit depths by ~0.01 ppm (more with more rays) and clear-sky
 emission by ~1e-6 relative (measured on a GCM grid). With clouds the emission solve always runs in float64: the
 scattering solve in float32 lost 2-5% on some toy columns. Measured on the tutorial grid (48 × 96 × 60), R = 10⁶
-window (2,598 wavelengths), against the original C codes (before the clear-sky solve moved to float32):
+window (2,598 wavelengths), against the original C codes (striker timed with a float64 clear-sky solve):
 
 | | C code (-O2, 1 core) | striker, M1 Pro CPU | striker, H200 GPU |
 |---|---|---|---|
@@ -145,7 +145,7 @@ window (2,598 wavelengths), against the original C codes (before the clear-sky s
 | emission (two-stream, clear) | 49.8 s | 2.8 s (9.5 core-s) | 0.30 s |
 | emission + Doppler | 60.0 s | 5.7 s (22.9 core-s) | 0.23 s |
 
-The transmission rows predate the per-crossing engine and the `'state'` blend; a recent
+The transmission rows were timed with an older transmission engine and a linear κ blend; a
 CPU check gave ~1.1–1.5 s for the first two rows on a busy machine, and the GPU rows have not been re-measured.
 Transmission times are calls of a `TransmissionModel` with its geometry reused. A one-off `spectra.transmission`
 call also builds the geometry and compiles: ~0.8–1.8 s on either device, ~0.25 s on the GPU once JAX's compilation
@@ -168,7 +168,7 @@ fixed `chunk` on a full GCM grid at high resolution: each wavelength costs ~2 MB
   yourself, striker leaves it alone, and it keeps any cache size or minimum compile time you have set (it can only
   tell from the value: a minimum compile time set to exactly JAX's default, 1.0 s, is still changed to 0.1 s; set it
   after importing striker to keep it). `STRIKER_COMPILATION_CACHE=0` (or `false`, `off`, `no`, `none`, `disable`,
-  or empty) turns the cache off, and `STRIKER_COMPILATION_CACHE_DIR` moves it; `striker.set_log_level('DEBUG')`
+  `disabled`, or empty) turns the cache off, and `STRIKER_COMPILATION_CACHE_DIR` moves it; `striker.set_log_level('DEBUG')`
   shows what was set. Float64 mode is turned on even if you set `JAX_ENABLE_X64=0`.
 - **Longitude 0 is the substellar point.** The readers check this (`gcm.check_substellar` warns if the hot spot is
   more than 90° away), and so do the spectra functions and the maps. All the spectra functions check the atmosphere

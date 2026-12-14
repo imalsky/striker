@@ -18,16 +18,19 @@ solve, and ``phase_curve`` adds a third:
    64 wavelengths, and the solve is ``thermal_pure_absorption``. On a GPU in
    float32, CUDA kernels run over every wavelength instead
    (``striker.rt.column_cuda``). Without NVRTC, the Pallas kernel
-   ``striker.rt.column_kernel`` runs. Both differ from the XLA path at float32
-   rounding, about 3e-7 relative.
+   ``striker.rt.column_kernel`` runs. The CUDA kernels' spectra differ from
+   the other paths at float32 rounding, up to about 4e-7 relative; the Pallas
+   kernel follows the XLA path's order of operations (below).
 ``'point'``
    When: anything else: clouds, Doppler, ``full_solve``, or a subset of the
    wavelengths. How: the opacity is looked up per wavelength, and shifted per
    cell with Doppler. The solve is ``thermal_pure_absorption`` without
    clouds, and the full ``two_stream`` with clouds or ``full_solve``.
 ``'phases'``
-   When: ``phase_curve`` without clouds or Doppler. How: the ``'block'``
-   lookup and the Planck functions, shared by every phase.
+   When: ``phase_curve`` with ``slant_sampling=False`` and no clouds,
+   Doppler, ``full_solve`` or ``return_columns`` (``slant_sampling`` is on by
+   default). How: the ``'block'`` lookup and the Planck functions, shared by
+   every phase.
 
 The Pallas kernel walks one column up its layers for a block of wavelengths,
 in registers. Its table lookup is the ``'block'`` path's, and its layer terms
@@ -43,8 +46,9 @@ holds every column's intensity at once: about 1.5 GB with the float64 disc
 sum on the production grid. The CPU keeps the XLA path.
 
 The limb of forward emission is summed by ``Transit3D.limb_emission``. On a
-GPU in float32, with the log blend and no clouds, deck or Doppler, it runs as
-CUDA kernels (``striker.rt.limb_cuda``).
+GPU in float32, with any ``kappa_blend`` but ``'linear'``, no clouds, deck or
+Doppler, no returned rays and NVRTC available, it runs as CUDA kernels
+(``striker.rt.limb_cuda``).
 
 Retrieval models
 ----------------
