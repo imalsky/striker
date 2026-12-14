@@ -69,6 +69,7 @@ import numpy as np
 import tqdm
 
 from striker.atmosphere import clouds as clouds_lib
+from striker.utils import checks
 from striker.utils import constants
 from striker.rt import column_cuda
 from striker.rt import column_kernel
@@ -1454,7 +1455,8 @@ def setup(atmosphere,
             'after importing striker')
     _check_scalar_phase(phase)
     phase = float(phase)
-    _check_positive_int('wavelength_batch', wavelength_batch, allow_none=True)
+    if wavelength_batch is not None:
+        checks.check_positive_int('wavelength_batch', wavelength_batch)
     if asymmetry_weighting not in ('scattering', 'extinction'):
         raise ValueError(
             "asymmetry_weighting must be 'scattering' or 'extinction', "
@@ -1706,15 +1708,6 @@ def padded_visible(weight):
         raise ValueError('no longitude column is visible at this phase')
     size = max(visible_size(weight.shape[1]), vis.size)
     return np.concatenate([vis, np.repeat(vis[-1:], size - vis.size)]), vis.size
-
-
-def _check_positive_int(name, value, allow_none=False):
-    """Raises ValueError unless value is a positive integer (or None)."""
-    if value is None and allow_none:
-        return
-    if (isinstance(value, bool) or not isinstance(value, (int, np.integer)) or
-            value <= 0):
-        raise ValueError(f'{name} must be a positive integer, not {value!r}')
 
 
 def _as_number(name, value, allow_none=False):
@@ -2447,7 +2440,7 @@ def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
         (len(idx),) fluxes, and with by the (ngroup, len(idx)) shares of
         each (None without by).
     """
-    _check_positive_int('batch', batch)
+    checks.check_positive_int('batch', batch)
     dl = st.dl if dl is None else dl
     idx = np.asarray(idx)
     nw = st.wl.size
@@ -2839,7 +2832,7 @@ def _emission(atmosphere,
     """emission() with all of its keywords in kw; tab and table_key as
     setup()'s; early an EmissionModel's _Early."""
     t0 = time.time()
-    _check_positive_int('batch', kw['batch'])
+    checks.check_positive_int('batch', kw['batch'])
     st = setup(atmosphere,
                opacity,
                r_star,
@@ -3106,7 +3099,7 @@ def phase_curve(atmosphere,
         raise TypeError('phase_curve takes phases=[...] (a list of phases), '
                         'not phase=')
     _check_keywords('phase_curve', emission_kw)
-    _check_positive_int('batch', emission_kw.get('batch', 500))
+    checks.check_positive_int('batch', emission_kw.get('batch', 500))
     r_star = _as_number('r_star', r_star)
     t_star = _as_number('t_star', t_star)
     _check_memory(emission_kw.get('max_memory_gb'))
@@ -3296,7 +3289,7 @@ def _phase_curve_shared(atmosphere,
     it is not passed on to setup(); the 'phases' kernel always handles BLOCK
     wavelengths per call (it is still validated).
     """
-    _check_positive_int('batch', batch)
+    checks.check_positive_int('batch', batch)
     # One device copy of the opacity table, shared by every phase.
     st0 = setup(atmosphere,
                 opacity,
@@ -3472,8 +3465,8 @@ def emission_contribution(atmosphere,
     """
     if by not in ('level', 'lat', 'lon'):
         raise ValueError(f"by must be 'level', 'lat' or 'lon', not {by!r}")
-    _check_positive_int('wavelength_stride', wavelength_stride)
-    _check_positive_int('batch', batch)
+    checks.check_positive_int('wavelength_stride', wavelength_stride)
+    checks.check_positive_int('batch', batch)
     _check_keywords('emission_contribution', kw, exclude=('return_columns',))
     t0 = time.time()
     st = setup(atmosphere, opacity, r_star, t_star, phase, verbose=verbose,
