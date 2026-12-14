@@ -1322,16 +1322,16 @@ class Transit3D:
                     deck=self._deck_geometry)
 
     def _fold_static(self):
-        """The folded layout's static masks: (in_a (nf, nt + 1), nf)."""
+        """The folded layout's static mask in_a: (nf, nt + 1) float32."""
         _, first, _, _, _ = self._limb_fold()
-        return first.astype(np.float32), first.shape[0]
+        return first.astype(np.float32)
 
     def _ray_sums(self, dtau):
         """Sums each ray's crossings: (n_rows, n) -> (nlat, 2 ntau, n).
 
         Rows [east levels, west levels], rays from the top down.
         """
-        return ray_sums(dtau, self._fold_static()[0], self.nlat,
+        return ray_sums(dtau, self._fold_static(), self.nlat,
                         self.precision)
 
     def _kappa_parts(self, pre, arrs, start, cpairs=None, gas=None):
