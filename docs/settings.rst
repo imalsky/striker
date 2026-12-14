@@ -14,11 +14,16 @@ on even if ``JAX_ENABLE_X64=0`` is set.
 Importing striker also turns on JAX's on-disk compilation cache, in
 ``~/.cache/striker_jax``. The cache is capped at 2 GB, and holds only
 programs that take over 0.1 s to compile. It also applies to other JAX code in
-the same process. striker leaves alone a cache directory you have already set
-for JAX, and a cache size or minimum compile time you have set. striker can
-only tell from the value: a minimum compile time set to exactly JAX's
-default, 1.0 s, is still changed to 0.1 s. Set it after importing striker to
-keep it.
+the same process. If striker cannot create the cache directory, it runs
+without the cache.
+
+striker leaves alone a cache directory you have already set for JAX. When it
+turns the cache on, it also leaves alone a cache size or minimum compile time
+you have set. It can only tell from the value: a minimum compile time set to
+exactly JAX's default, 1.0 s, is still changed to 0.1 s. Set it after
+importing striker to keep it. ``striker.enable_compilation_cache(cache_dir)``
+turns the cache on later, in ``cache_dir`` (default
+``~/.cache/striker_jax``).
 
 Environment variables
 ---------------------
@@ -27,14 +32,17 @@ Environment variables
    ``0``, ``false``, ``off``, ``no``, ``none``, ``disable``, ``disabled`` or
    empty turns the compilation cache off (any case).
 ``STRIKER_COMPILATION_CACHE_DIR``
-   Moves the compilation cache.
+   The directory of the compilation cache that striker turns on at import
+   (default ``~/.cache/striker_jax``). ``enable_compilation_cache`` does not
+   read it.
 ``STRIKER_FFI_CACHE_DIR``
-   Moves the cache of the compiled FFI launcher (default
+   The cache of the compiled FFI launcher (default
    ``~/.cache/striker_ffi``; see :doc:`gpu`).
 ``STRIKER_CLOUD_DATA``
    The directory of the Mie tables that ``read_rm`` reads for condensate
    clouds, when ``cloud_data_dir`` is not given. Without either, it is
-   ``cloud_scattering_data`` beside the run directory.
+   ``cloud_scattering_data`` beside the run directory. ``read_rm`` reads
+   the directory only when ``clouds`` is not ``False`` and the run has clouds.
 ``STRIKER_MPLSTYLE``
    A matplotlib style, as a path or a style name, for striker's plots. A style
    given to ``plotting.set_style`` comes first; the default is the shipped
@@ -50,12 +58,12 @@ striker reports through Python's standard ``logging`` module, on the logger
 named ``'striker'``. Each module logs on a child of it, for example
 ``'striker.rt.emission'``. Out of the box the messages go to stderr as::
 
-    [striker] JAX compilation cache on, at ...
+    [striker] transmission (fast backend): ... wavelengths x 1 phase(s), ...
     [striker] warning: atmosphere outside the opacity table (...)
 
-Warnings always show. The informational messages show when the function that
-writes them is called with ``verbose=True``, the default where there is a
-``verbose`` argument. Progress bars (tqdm) are not log messages;
+At the default level, warnings show. The informational messages show when the
+function that writes them is called with ``verbose=True``, the default where
+there is a ``verbose`` argument. Progress bars (tqdm) are not log messages;
 ``verbose=False`` turns them off.
 
 To change how much is shown::
@@ -92,12 +100,12 @@ With an application's own logging setup:
   not others. Name ``'striker'`` in the config, or pass
   ``disable_existing_loggers=False``, to keep its messages.
 
-Some warnings that the spectra functions would repeat on every call are shown
-once per message per session (``warn_once``): the atmosphere outside the
-opacity table, the substellar-point check, and cloud tables that do not cover
-the wavelengths. ``reset_once()`` shows them again. A warning hidden by the
-level (or ``at_level``, or ``quiet``) is not used up. One hidden only by a
-handler's own level is used up, because the logger cannot know.
+Warnings that would repeat on every call are shown once per message per
+session (``warn_once``). Examples are the atmosphere outside the opacity
+table, the substellar-point check, and cloud tables that do not cover the
+wavelengths. ``striker.log.reset_once()`` shows them again. A warning hidden
+by the level (or ``at_level``, or ``quiet``) is not used up. One hidden only
+by a handler's own level is used up, because the logger cannot know.
 
 Errors are raised as exceptions, not logged.
 
@@ -108,7 +116,8 @@ Memory budgets and caches
    Both transmission backends keep to it (default 2 GB). In the fast backend
    it covers the ray crossings' layout and one wavelength batch. In
    ``emission()`` it is the budget of each group of phases' transmission
-   model and of the limb kernel (default ``LIMB_MEMORY_GB``, 2 GB).
+   model and of the limb kernel (default ``LIMB_MEMORY_GB``, 2 GB). On a GPU it
+   also sizes ``wavelength_batch``, using 8 GB when it is not given.
 ``striker.rt.emission.MODEL_CACHE_SIZE``
    ``emission()`` keeps its internal transmission models between calls with
    the same grid, opacity, phases and options: their construction, crossing
