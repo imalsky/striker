@@ -31,7 +31,8 @@ def low_pressure_log10_shift(pressures_log10, log_pressure):
     grid's by an ulp, still returns the node's value exactly; continuous.)
 
     Args:
-        pressures_log10: Ascending log10 pressure grid of the table.
+        pressures_log10: Ascending log10 pressure grid of the table (log10 of
+            the table's pressure unit, Pa for an OpacityTable).
         log_pressure: log10 of the query pressures, in the grid's units.
 
     Returns:
@@ -261,12 +262,15 @@ def query_indices_weights(temperatures,
     gather-and-blend in apply_lookup, which genuinely differs per table.
 
     Args:
-        temperatures: (ntemp,) ascending temperature grid.
-        pressures_log10: (npressure,) ascending log10(pressure) grid.
-        lambdas: (nlambda,) ascending wavelength grid.
-        temperature: Query temperatures.
-        pressure: Query pressures, linear (log10'd internally).
-        wavelength: Query wavelengths.
+        temperatures: (ntemp,) ascending temperature grid [K].
+        pressures_log10: (npressure,) ascending log10(pressure) grid, in
+            the table's units (Pa for an OpacityTable).
+        lambdas: (nlambda,) ascending wavelength grid, in the table's
+            units (m for an OpacityTable).
+        temperature: Query temperatures [K].
+        pressure: Query pressures, linear (log10'd internally), in the
+            table's units.
+        wavelength: Query wavelengths, in the table's units.
         ln_uniform: If True, lambdas is uniform in ln(lambda) and the
             wavelength bracket is found arithmetically (_bracket_ln_uniform)
             instead of by binary search.
@@ -317,7 +321,8 @@ def apply_lookup(log10_kappa_table, m, n, i, wt, wp, wl):
         wl: Wavelength weights.
 
     Returns:
-        The interpolated kappa in linear space (10**...), clamped at every
+        The interpolated kappa in linear space (10**...), in the table's
+        units (1/m for an OpacityTable), clamped at every
         table edge: lookup_kappa also applies low_pressure_log10_shift, which
         callers of this function must add themselves.
     """
@@ -359,22 +364,26 @@ def lookup_kappa(temperatures,
     table.
 
     Args:
-        temperatures: (ntemp,) ascending temperature grid.
+        temperatures: (ntemp,) ascending temperature grid [K].
         pressures_log10: (npressure,) ascending log10(pressure) grid,
-            matching opac.Plog10 in the C code.
-        lambdas: (nlambda,) ascending wavelength grid.
+            matching opac.Plog10 in the C code, in the table's units (Pa
+            for an OpacityTable).
+        lambdas: (nlambda,) ascending wavelength grid, in the table's
+            units (m for an OpacityTable).
         log10_kappa_table: (ntemp, npressure, nlambda) table in log10 space.
-        temperature: Broadcastable query temperatures.
-        pressure: Broadcastable query pressures. These are linear (log10'd
+        temperature: Broadcastable query temperatures [K].
+        pressure: Broadcastable query pressures, in the table's units.
+            These are linear (log10'd
             internally), matching how rt_transmission_doppler.c passes
             already-log10'd pressures into Locate/lint3D but linear
             pressures everywhere else.
-        wavelength: Broadcastable query wavelengths.
+        wavelength: Broadcastable query wavelengths, in the table's units.
         ln_uniform: If True, lambdas is uniform in ln(lambda) (see
             query_indices_weights).
 
     Returns:
-        The interpolated kappa, in linear space: clamped outside the table
+        The interpolated kappa, in linear space and the table's units (1/m
+        for an OpacityTable): clamped outside the table
         in T, wavelength and above its highest pressure, and falling as P
         below its lowest one (low_pressure_log10_shift).
     """

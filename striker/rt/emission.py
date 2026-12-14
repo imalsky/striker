@@ -491,7 +491,7 @@ def _device_table(opacity, dtype, table):
         for x in (snap.temperatures, np.log10(snap.pressures), snap.lambdas,
                   snap.log10_kappa)
     ]
-    # As in _cached_model (NC-2): not cached if the table changed before
+    # As in _cached_model: not cached if the table changed before
     # the snapshot.
     if MODEL_CACHE_SIZE > 0 and _table_fingerprint(snap) == table:
         with _MODEL_CACHE_LOCK:
@@ -759,7 +759,7 @@ def _cached_model(atmosphere,
             **tkw)
     # If the table changed while the model was built (another thread, or a
     # callback), the model may hold either version: don't cache it under
-    # the key's (NC-2).
+    # the key's.
     if MODEL_CACHE_SIZE > 0 and _table_fingerprint(opacity) != key[1]:
         return model
     if MODEL_CACHE_SIZE > 0:

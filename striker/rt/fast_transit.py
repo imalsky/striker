@@ -2968,7 +2968,7 @@ def _limb_kernel(lnk,
         the ray between the crossing above and this one, at the distance
         the deck lies at. Without it the deck sits at the first crossing
         below it, up to a level too deep: first order in the level spacing
-        (+17% / +6% on one ray set at 30 / 90 levels, red-team LM-3). The
+        (+17% / +6% on one ray set at 30 / 90 levels). The
         far side, behind an opaque near side unless the deck rises faster
         than the ray, keeps the crossing's own T.
       shift: None, or with Doppler (n_rows, width) float32 each crossing

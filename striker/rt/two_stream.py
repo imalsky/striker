@@ -327,9 +327,10 @@ def _bottom_seed(b0_bottom, b1_bottom, dtau_bottom, mu):
     b1_bottom = jnp.where(dtau_bottom <= DTAU_MIN, 0.0, b1_bottom)
     # The gradient term mu dB/dtau = mu Delta B / dtau is damped by
     # (1 - exp(-dtau))^2: unchanged (to ~2 exp(-dtau)) for an optically thick
-    # bottom layer, and going smoothly to 0 as it thins, where it used to
-    # diverge (T_b of millions of K). A thin bottom layer then emits B of its
-    # bottom, as an opaque surface would, continuous with the DTAU_MIN case.
+    # bottom layer, and going smoothly to 0 as it thins, where the undamped
+    # term diverges (T_b of millions of K). A thin bottom layer then emits B
+    # of its bottom, as an opaque surface would, continuous with the DTAU_MIN
+    # case.
     b1_bottom = b1_bottom * jnp.expm1(-dtau_bottom)**2
     return 2.0 * jnp.pi * (b1_bottom + b0_bottom * mu)
 

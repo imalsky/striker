@@ -269,7 +269,7 @@ class OpacityTable:
                (temperature <= 0) | (pressure <= 0))
         # warn_once keys: which bound, and how far out (an order-of-
         # magnitude bucket), not the per-call counts, so a retrieval loop
-        # warns once and a much worse atmosphere warns again (round 11).
+        # warns once and a much worse atmosphere warns again.
         keys = []
         if bad.any():
             keys.append(('outside table', 'non-finite'))

@@ -2302,8 +2302,8 @@ def rebuild_hydrostatic(atm,
     level's T (with an INFO note).
 
     The reference pressure is a modelling choice: on the tutorial run,
-    anchoring at 10 instead of 1 bar (the old behaviour, with the grid's
-    bottom pinned) moves a T + 300 K transit depth by ~230 ppm. In a
+    anchoring at 10 instead of 1 bar (with the grid's bottom pinned)
+    moves a T + 300 K transit depth by ~230 ppm. In a
     retrieval, fix p_ref_bar and fit r_ref (they are degenerate). This
     function is NumPy, not JAX: r_ref is not differentiable here (with
     constant g it only shifts meta['r_bottom'], which the spectra take as a

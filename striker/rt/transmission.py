@@ -166,7 +166,7 @@ def transmission(atmosphere,
         cells' opacities, which follows the exponential change of pressure
         between columns at a fixed altitude, but is biased low where the
         opacity drops steeply (or to 0) between neighbouring cells, e.g.
-        across a condensation front. 'linear': the backend's former scheme,
+        across a condensation front. 'linear': blends kappa itself,
         biased high on coarse longitude grids. 'state': blends T and ln P
         and looks the opacity up there, as the C code's ray strike does
         (see fast_transit.Transit3D). Clouds are always blended linearly.
@@ -401,8 +401,8 @@ def _require_x64():
 
 
 # Line-of-sight speed jumps between adjacent levels [pixels] above which
-# the opacity becomes a mixture of two shifted profiles (W3, red team
-# round 6), and the share of crossed cells that must exceed it to warn.
+# the opacity becomes a mixture of two shifted profiles, and the share of
+# crossed cells that must exceed it to warn.
 _SHEAR_PIXELS = 3.0
 _SHEAR_FRACTION = 0.05
 
@@ -442,7 +442,7 @@ def _warn_shear(vel, model):
 
 # Away from mid-transit by more than this [deg], the C convention's
 # velocity projection (sin(lon) rather than sin(lon + phase)) biases line
-# shapes (red-team PH-3: ~285 ppm in line cores at phase 30).
+# shapes (~285 ppm in line cores at phase 30).
 _C_CONVENTION_PHASE_DEG = 1.0
 
 
