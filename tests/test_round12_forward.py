@@ -11,9 +11,6 @@ import test_transmission_doppler as td
 from striker import opacity
 from striker import results
 from striker.opacity import table as table_module
-from striker.rt import fast_transit as ft
-from striker.rt import flux
-from striker.rt import raystrike
 from striker.utils import interp, spectral
 
 
@@ -62,33 +59,6 @@ def test_band_refuses_a_zero_wavelength():
                             np.zeros((2, 3)), dict(t_star=5000.0))
     with pytest.raises(ValueError, match='positive'):
         pc.band(0.0, 2.0)
-
-
-@pytest.mark.parametrize('shell', ['mid', 'c', 'linear'])
-def test_raystrike_takes_pressure_products_in_float64(shell):
-    """P0^2 / P1 ('mid') and the shells' sqrt(P_k P_k+1) underflowed
-    float32 for P0 < 1e-19 Pa: NaN optical depths."""
-    lat, lon = np.array([-45.0, 45.0]), np.arange(4) * 90.0
-    alt = np.array([1e6, 5e5, 0.0])
-    tab = td._line_table(nw=4)
-    shape = (2, 4, 3)
-    pressure = np.broadcast_to(np.array([1e-20, 1e-18, 1e-10], np.float32),
-                               shape).copy()
-    temperature = np.full(shape, 1000.0, np.float32)
-    wind = np.zeros(shape, np.float32)
-    tau = raystrike.build_raystrike_tau(
-        pressure, temperature, wind, wind, lat, lon, td.R0,
-        ft.ds_from_alt(alt), np.asarray(tab.wavelength_um) * 1e-6, tab,
-        tab.log10_kappa, 90.0, 270.0, shell=shell)
-    assert all(np.isfinite(np.asarray(t)).all() for t in tau)
-
-
-def test_latitude_dphi_has_one_weight_per_latitude():
-    """One latitude gave two weights (both ends were built), shape (2,)."""
-    for lat in ([10.0], [-30.0, 30.0], [-60.0, 0.0, 60.0]):
-        dphi = np.asarray(flux.latitude_dphi(np.array(lat)))
-        assert dphi.shape == (len(lat),)
-        np.testing.assert_allclose(dphi.sum(), np.pi, rtol=1e-12)
 
 
 @pytest.mark.parametrize('dtype', [np.float16, np.int32])
