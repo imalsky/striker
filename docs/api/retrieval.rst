@@ -29,6 +29,11 @@ striker.retrieval.geometry
 
 .. automodule:: striker.retrieval.geometry
 
+striker.retrieval.doppler
+-------------------------
+
+.. automodule:: striker.retrieval.doppler
+
 striker.retrieval.transmission
 ------------------------------
 

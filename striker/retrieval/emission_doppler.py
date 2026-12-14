@@ -11,9 +11,9 @@ Transmission3D does. See docs/retrievals.rst.
 import jax.numpy as jnp
 import numpy as np
 
+from striker.retrieval import doppler as retrieval_doppler
 from striker.rt import doppler as doppler_lib
 from striker.rt import fast_transit, flux
-from striker.utils import constants
 
 __all__ = ['DopplerShifts', 'crossing_longitudes', 'split_shift']
 
@@ -78,7 +78,7 @@ class DopplerShifts:
           real: (nphase, ncol) bool, False on the padding columns.
         """
         self.settings = settings
-        self.dlnlam = float(np.diff(np.log(wavelength_um)).mean())
+        self.dlnlam = retrieval_doppler.log_wavelength_step(wavelength_um)
         self.pad = fast_transit.doppler_pad(settings.vmax, self.dlnlam)
         self._lat = jnp.asarray(lat, float)
         self._phases = np.asarray(phases_deg, float)
@@ -158,7 +158,7 @@ class DopplerShifts:
         """Shift [pixels] of the opacity of gas moving at speed [m/s]: it
         sees kappa(lambda (1 + v / c)), a step of ln(1 + v / c) in ln
         lambda."""
-        return jnp.log1p(speed / constants.C_M_S) / self.dlnlam
+        return retrieval_doppler.pixel_shift(speed, self.dlnlam)
 
     def _disc_speed(self, winds, altitude, r_planet):
         """(nphase, nlat, ncol, nlev) speeds [m/s] of the visible columns'

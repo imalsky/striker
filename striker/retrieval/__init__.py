@@ -4,6 +4,7 @@
     state: AtmosphereState and the hydrostatic level builders.
     clouds: RMClouds, the condensate clouds of each sample's temperature.
     geometry: the ray geometry rebuilt in every call.
+    doppler: the Doppler pixel shift both models share.
     transmission: Transmission3D.
     emission: Emission3D. Its parts are emission_disc, emission_limb,
         emission_doppler and emission_kernels (the CUDA kernels).

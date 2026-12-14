@@ -22,6 +22,7 @@ import numpy as np
 from jax import lax
 
 from striker.retrieval import clouds as retrieval_clouds
+from striker.retrieval import doppler as retrieval_doppler
 from striker.retrieval import geometry
 from striker.retrieval import state as state_lib
 from striker.retrieval.grid import check_grid
@@ -31,7 +32,6 @@ from striker.retrieval.settings import (DopplerSettings, check_count,
                                         check_positive, check_x64)
 from striker.rt import fast_transit
 from striker.rt.fast_transit import los_velocity
-from striker.utils import constants
 
 __all__ = ['Transmission3D']
 
@@ -207,7 +207,7 @@ class Transmission3D:
         # The node nearest mid-transit: level_area's phase.
         self.q_ref = int(np.argmin(geometry.phase_distance_deg(
             self.phases_deg, 0.0)))
-        self.dlnlam = float(np.diff(np.log(wavelength_um)).mean())
+        self.dlnlam = retrieval_doppler.log_wavelength_step(wavelength_um)
         self.nw = wavelength_um.size
         self.dtype, self.precision = np.dtype(opacity.dtype), precision
         self.pairs = geometry.pair_superset(self.lat, self.lon,
@@ -411,14 +411,14 @@ class Transmission3D:
         velocity = self.velocities(state)  # (nphase, nlat, npair) [m/s]
         over_vmax = jnp.sum((jnp.abs(velocity) > self.doppler.vmax) & valid,
                             dtype=jnp.int32)
-        exact = jnp.log1p(velocity / constants.C_M_S) / self.dlnlam
+        exact = retrieval_doppler.pixel_shift(velocity, self.dlnlam)
         if self.doppler.mode == 'exact':
             return _Shifts(exact, None, None), over_vmax
         ref_velocity = self.velocities(state, self.ref_phases_deg)
         over_vmax += jnp.sum((jnp.abs(ref_velocity) > self.doppler.vmax) &
                              valid,
                              dtype=jnp.int32)
-        ref = jnp.log1p(ref_velocity / constants.C_M_S) / self.dlnlam
+        ref = retrieval_doppler.pixel_shift(ref_velocity, self.dlnlam)
         delta = (exact - ref[self.node_ref]).astype(self.dtype)
         # (nlat, 2, nphase, nh), as the path weights
         delta = jnp.moveaxis(delta.reshape(delta.shape[:2] +
