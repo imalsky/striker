@@ -18,7 +18,7 @@ import numpy as np
 from striker.rt import _cuda, _ffi, two_stream
 from striker.utils import constants
 
-__all__ = ['supported', 'start', 'flux_ffi', 'Unsupported']
+__all__ = ['supported', 'start', 'flux_ffi', 'Unsupported', 'Pending']
 
 _SOURCE = _cuda.KERNELS / 'column_emission.cu'
 _NAMES = ('column_partial', 'column_reduce')
