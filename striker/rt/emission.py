@@ -108,8 +108,9 @@ class Setup:
         nvis: The number of real visible columns: vis[:nvis].
         nlon: Number of longitudes in the full grid.
         phase: Orbital phase [deg].
-        incident_frac: (nlat, nvis) the factor the starlight is scaled by.
-        mu_0: (nlat, nvis) cosine of the star's zenith angle per column
+        incident_frac: (nlat, len(vis)) the factor the starlight is scaled by.
+        mu_0: (nlat, len(vis)) cosine of the star's zenith angle per
+            column
             (<= 0: no starlight).
         r_emit: (nw,) the radius the disc-averaged flux is spread over for
             Fp/Fs [m] (see emission's emitting_radius). With limb sums it
@@ -128,12 +129,14 @@ class Setup:
         wl: (nw,) the opacity table's wavelengths [m].
         tab: The opacity table: T nodes, log10 P nodes, wavelengths,
             log10 kappa.
-        T: (nlat, nvis, ntau) temperature [K], in dtype (the opacity
+        T: (nlat, len(vis), ntau) temperature [K], in dtype (the
+            opacity
             lookup's).
         T_solve: The same temperatures in the solve's precision.
-        P: (nlat, nvis, ntau) pressure [Pa].
+        P: (nlat, len(vis), ntau) pressure [Pa].
         dl: Path lengths through each cell toward the observer [m].
-        v_los: (nlat, nvis, ntau) line-of-sight velocity [m/s], or None.
+        v_los: (nlat, len(vis), ntau) line-of-sight velocity [m/s], or
+            None.
         clouds: The cloud arrays on the visible columns, or None.
         dtype: Precision of the opacity lookup.
         opts: The kernels' static Options.
@@ -440,8 +443,12 @@ _MODEL_CACHE_LOCK = threading.Lock()
 
 
 def clear_model_cache():
-    """Drops the transmission models and the device copies of the opacity
-    table emission() keeps between calls."""
+    """Drops everything emission() keeps between calls.
+
+    That is the transmission models, the device copies of the opacity
+    table, the table fingerprint memo, the last grid's geometry and the
+    last star flux.
+    """
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE.clear()
         _MODEL_INFO.clear()
@@ -660,8 +667,9 @@ def _limb_kappa_blend(method):
         return None
     blend = fast_transit.DEFAULT_KAPPA_BLEND
     if method == 'limb' and blend == 'state':
-        # The limb kernel blends ln kappa under 'state' (fast_transit's
-        # module docstring): one lookup per pair serves every ray.
+        # The limb kernel blends ln kappa under 'state' (see kappa_blend in
+        # docs/method_transmission.rst): one lookup per pair serves every
+        # ray.
         return 'log'
     if method in ('limb', 'tau=2/3', 'transit'):
         return blend
@@ -1586,7 +1594,7 @@ def _grid_geometry(z, lat, lon, P, r_planet, phase, slant_sampling, dtype):
         r_planet: Radius of z = 0 [m].
         phase: Orbital phase [deg].
         slant_sampling: As setup's.
-        dtype: The solve's dtype.
+        dtype: Precision of the opacity lookup (Setup.dtype).
 
     Returns:
         A namespace: the disc's weight and solid, its padded visible

@@ -307,10 +307,11 @@ def interface_temperatures(temperature):
 def _bottom_seed(b0_bottom, b1_bottom, dtau_bottom, mu):
     """The upward intensity at the bottom boundary, times pi / 0.5.
 
-    2 pi (B + mu dB/dtau), the diffusion approximation, from the bottom
-    layer's B and gradient. When the bottom layer's dtau is at the DTAU_MIN
-    floor (a layer removed by emission_contribution, by='level', or one
-    with no optical depth), its gradient b1 = Delta B / dtau is meaningless
+    2 pi (b0 + mu b1), the diffusion approximation, from the bottom
+    interface's B (b0) and the bottom layer's gradient dB/dtau (b1, damped
+    for a thin layer, see the code). When the bottom layer's dtau is at the
+    DTAU_MIN floor (a layer removed by emission_contribution, by='level', or
+    one with no optical depth), its gradient b1 = Delta B / dtau is meaningless
     and would dominate the seed (~Delta B * 1e8), so it is dropped: the
     boundary emits B of the bottom layer. Real bottom layers sit far above
     the floor, and give bit-identical results.
