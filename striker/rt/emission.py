@@ -1634,7 +1634,8 @@ def _grid_geometry(z, lat, lon, P, r_planet, phase, slant_sampling, dtype):
         # lookups scale kappa in proportion to P, so the floor only matters
         # where kappa is ~1e-25 of its value at the table's edge.)
         P_sampled=p_sampled,
-        P_cells=jnp.asarray(np.maximum(p_sampled, 1e-30), dtype),
+        P_cells=jnp.asarray(np.maximum(p_sampled, fast_transit.P_FLOOR),
+                            dtype),
         dl=jnp.asarray(np.asarray(dl)[:, vis], dtype))
     if MODEL_CACHE_SIZE > 0:
         with _MODEL_CACHE_LOCK:
