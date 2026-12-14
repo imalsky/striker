@@ -225,34 +225,28 @@ def _grid_brute_force(atm, kappa, phase=0.0, nb=120, nth=48, ns=160):
     return 1e6 * (np.pi * a3.R0**2 + area) / (np.pi * a3.R_STAR**2)
 
 
-@pytest.fixture(scope='module')
-def coarse_day_night():
-    """A 16 x 32 x 40 day-night analytic atmosphere."""
-    return a3.atmosphere(16, 32, 40, **_KW)
-
-
 @pytest.mark.parametrize('phase', [0.0, 37.0])
 def test_state_equals_log_when_ln_kappa_is_linear_in_t_and_ln_p(
-        coarse_day_night, phase):
+        coarse, phase):
     """Blending T and ln P then looking up = blending ln kappa, exactly,
     when ln kappa is linear in both (the table interpolates log10 kappa
     linearly in T and log10 P): the state blend's gathers and weights are
     the log blend's."""
     tab = _loglinear_table()
     d = {
-        b: np.asarray(_model(coarse_day_night, tab, b, phase=phase)(coarse_day_night).depth_ppm)
+        b: np.asarray(_model(coarse, tab, b, phase=phase)(coarse).depth_ppm)
         for b in ('log', 'state', 'linear')
     }
     np.testing.assert_allclose(d['state'], d['log'], rtol=0, atol=1e-7)
     assert np.abs(d['linear'] - d['log']).max() > 1.0
 
 
-def test_state_blend_is_validated_and_recorded(coarse_day_night):
-    model = _model(coarse_day_night, a3.opacity_table(), 'state')
+def test_state_blend_is_validated_and_recorded(coarse):
+    model = _model(coarse, a3.opacity_table(), 'state')
     assert model.model.kappa_blend == 'state'
-    assert model(coarse_day_night).meta['kappa_blend'] == 'state'
+    assert model(coarse).meta['kappa_blend'] == 'state'
     with pytest.raises(ValueError, match='kappa_blend'):
-        _model(coarse_day_night, a3.opacity_table(), 'State')
+        _model(coarse, a3.opacity_table(), 'State')
 
 
 def test_state_blend_follows_a_condensation_step():
@@ -279,24 +273,24 @@ def test_state_blend_follows_a_condensation_step():
     assert abs(err['state']) < abs(err['linear']) / 3
 
 
-def test_state_blend_on_a_smooth_atmosphere(coarse_day_night):
+def test_state_blend_on_a_smooth_atmosphere(coarse):
     """On a smooth field the state and log blends agree to a few ppm, both
     far closer to the analytic depth than the linear blend."""
     ref = a3.depth_ppm(phase=0.0, **_KW)
     tab = a3.opacity_table()
     d = {
-        b: float(np.ravel(_model(coarse_day_night, tab, b)(coarse_day_night).depth_ppm)[0])
+        b: float(np.ravel(_model(coarse, tab, b)(coarse).depth_ppm)[0])
         for b in ('log', 'state', 'linear')
     }
     assert abs(d['state'] - d['log']) < 1.0
     assert abs(d['state'] - ref) < abs(d['linear'] - ref) / 2
 
 
-def test_state_blend_in_float32(coarse_day_night):
+def test_state_blend_in_float32(coarse):
     tab = a3.opacity_table()
-    d64 = np.asarray(_model(coarse_day_night, tab, 'state')(coarse_day_night).depth_ppm)
+    d64 = np.asarray(_model(coarse, tab, 'state')(coarse).depth_ppm)
     d32 = np.asarray(
-        _model(coarse_day_night, tab, 'state', dtype=np.float32)(coarse_day_night).depth_ppm)
+        _model(coarse, tab, 'state', dtype=np.float32)(coarse).depth_ppm)
     np.testing.assert_allclose(d32, d64, rtol=0, atol=0.05)
 
 
