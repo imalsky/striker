@@ -2322,7 +2322,7 @@ class Transit3D:
           A list of ((nlat, nj, nk) rows, weights): the two rows around the
           crossing latitude (latitude_drift), or the ray's own row.
         """
-        w, phi, lat_cross = self._geometry
+        _, phi, lat_cross = self._geometry
         if lat_cross is None:
             rows = np.broadcast_to(
                 np.arange(self.nlat)[:, None, None], phi.shape)
