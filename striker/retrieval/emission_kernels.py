@@ -120,7 +120,7 @@ def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows):
     return lax.map(phase_flux, per_phase)
 
 
-def limb_sums(prep, temperature, table, planck, layouts, first, nw,
+def limb_sums(prep, temperature, table, planck, crossings, first, nw,
               max_table_rows):
     """Sums the limb rays' emission at each phase.
 
@@ -130,7 +130,7 @@ def limb_sums(prep, temperature, table, planck, layouts, first, nw,
       table: (nT, nP, nw_pad) padded log10 kappa table, float32.
       planck: (pref, x0): (nw,) float32 2 h nu^3 / c^2 and h nu / k [K]
         (fast_transit.limb_planck_factors).
-      layouts: (idx (nphase, n_rows, width) int, wts (nphase, n_rows, width)
+      crossings: (idx (nphase, n_rows, width) int, wts (nphase, n_rows, width)
         float32 [m], area2 (nlat, 2, nf, 2) float64 ray areas / r_star^2):
         the crossings of each phase (emission_limb.Limb.layout), as indices
         into the flattened cells.
@@ -141,7 +141,7 @@ def limb_sums(prep, temperature, table, planck, layouts, first, nw,
     Returns:
       (nphase, nw) float64 sums of I * area / r_star^2 [W m^-2 Hz^-1 sr^-1].
     """
-    idx, wts, area2 = layouts
+    idx, wts, area2 = crossings
 
     def phase_sums(x):
         return limb_cuda.sums_ffi(table, prep, temperature, *planck, x[0],
