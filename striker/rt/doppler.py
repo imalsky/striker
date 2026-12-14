@@ -3,41 +3,7 @@
 Replaces the v_los / delta_lam computation inlined in
 rt_transmission_doppler.c and rt_emission_2stream_multiphase.c.
 
-There are three independent toggles, in the spirit of the C code's
-WINDS/ROTATION switches (whose definitions aren't part of the C sources
-this was ported from, so this is a fresh design, not a bit-for-bit
-mirror):
-
-  - doppler: master switch (the callers' doppler= argument). False skips
-    all of this: no v_los, no wind/rotation lookups, no shifted opacity
-    re-query. This is the fast path.
-  - wind: include the wind-velocity contribution to v_los (only consulted
-    when doppler=True).
-  - rotation: include the planetary-rotation contribution to v_los (only
-    consulted when doppler=True).
-
-Sign convention: v_los > 0 is motion TOWARD the observer (blueshift; the
-opacity is then read at a longer rest wavelength, lambda (1 + v/c)).
-plotting.limb_velocity / limb_velocities plot the opposite, the radial
-velocity (> 0 away from the observer, redshift), as is usual for spectra.
-The shifts are in the planet's rest frame: winds and rotation only, with no
-orbital (K_p) or systemic velocity.
-
-This module takes phi (viewing/limb angle) and lat already computed by
-whichever RT geometry is calling it (limb angles for transmission,
-disk-viewing angles for emission), and u_vel/v_vel already sampled at the
-relevant grid point. It only turns those into a velocity and a shifted
-wavelength; it does not decide which longitude to sample or compute viewing
-geometry itself (that is the job of geometry.py and the RT assembly). This
-matches the separation of concerns in opacity/lookup.py and geometry.py.
-
-JAX-backed. Plain vectorized array ops are used throughout, with no
-per-element branching on array values. The doppler/wind/rotation flags are
-ordinary Python bools chosen once per call, not per array element, so they
-are fine under jit as long as a caller marks them static_argnames when
-jitting. The module therefore carries over to jax.jit/vmap/grad unchanged.
-Precision follows the process-global JAX setting (importing striker enables
-float64; see opacity/lookup.py's docstring).
+More in docs/method_transmission.rst.
 """
 import jax.numpy as jnp
 import numpy as np

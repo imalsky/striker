@@ -5,32 +5,7 @@ A table holds log10 kappa [1/m] on a (temperature, pressure, wavelength)
 grid, with the equilibrium chemistry baked in (kappa = sum over species of
 cross section x number density, plus CIA and Rayleigh).
 
-There are three sources and one table type (OpacityTable), so any backend
-can use any source:
-
-OpacityTable.from_dat
-    CHIMERA-format opac<species>.dat cross-section tables, plus a CIA table
-    and a chemistry table on the same (T, P) grid (the C code's inputs; e.g.
-    the R = 1e6 opac*_hires.dat set).
-OpacityTable.from_pca
-    cortecs-form PCA-compressed cross sections (<sp>_vectors.npy,
-    <sp>_pca_coeffs.npy, temperatures.txt, pressures.txt [bar], and the
-    reference wavenumber grid [cm^-1]), on a chosen wavelength range and
-    sampling, with the chemistry interpolated onto the PCA nodes:
-    log10 sigma(T, P, wno) = sum_c vectors[T, c] coeffs[wno, c, P]
-    (piecewise linear in T and log P between nodes).
-OpacityTable.from_prt
-    petitRADTRANS (pRT 3) line-by-line and CIA HDF5 files (striker.opacity.prt),
-    read a wavelength window and stride at a time, so memory follows the
-    output, not the files; prt_to_file writes a table bigger than memory
-    straight to disk.
-
-Tables save to HDF5 (.h5, chunked along wavelength: OpacityTable.load can
-read just a window) or .npz.
-
-Units: T [K], P [Pa] (as the GCM readers), wavelength [m] ascending. A table
-also has the attribute names raystrike.py expects of its `grid_ref`
-(temperatures, pressures_log10, lambdas), so it can be passed there.
+More in docs/inputs.rst.
 """
 import contextlib
 import dataclasses

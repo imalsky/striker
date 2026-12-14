@@ -23,6 +23,14 @@ level, and summed crossing by crossing along each ray. For retrievals,
    gpu
 
 .. toctree::
+   :maxdepth: 2
+   :caption: Methods
+
+   method_transmission
+   method_emission
+   inputs
+
+.. toctree::
    :maxdepth: 1
    :caption: Tutorials
 

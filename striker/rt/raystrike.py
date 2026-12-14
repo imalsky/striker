@@ -8,63 +8,7 @@ shell), for both the east and west limb, giving 4 sub-rays per (j, k)
 pair. This replaces the simplification of picking ONE representative
 longitude for the whole limb (RAYSTRIKE==0).
 
-Reuses geometry.transmission_ray_strike_phi for the per-(lat, j, k)
-day/night crossing angle phi: 90+phi/90-phi (east) and 270+phi/270-phi
-(west) are the four sub-ray target longitudes.
-
-Doppler (C-faithful, so biased away from phase 0): the line-of-sight
-velocity of each sub-ray uses the ray's TANGENT latitude (not the latitude
-where it actually crosses each shell) and the C code's projection u sin(lon),
-which is the observer's only at phase 0. Rigid rotation at phase 0 comes out
-~3% slow; by phase 45 deg the two line horns merge. The fast backend
-(fast_transit, convention='obs', latitude_drift=True) is the accurate one.
-
-Equilibrium chemistry only: disequilibrium (quenched) abundances have no C
-reference for how they should be longitude-interpolated across a
-ray-struck sub-ray (RAYSTRIKE==1 does not define it). Likewise there are no
-clouds/hazes/gray cloud deck here (transmission.transmission rejects clouds
-for backend='raystrike').
-
-Memory note: kappa is only ever (nlat, nlambda) PER SUB-RAY PER SHELL
-SLOT (jax.lax.map over folded tangent-level steps, jax.lax.scan over each
-step's shell slots; see _scan_slots), never a (nlambda, nlat, ntau, ntau)
-array (tens of GB at realistic grid sizes). This IS still ~ntau/2 x more
-opacity lookups than a single-longitude approximation; that is the real
-cost of not undersampling the day/night asymmetry, not something to
-optimize away. The wavelengths are processed in batches sized to a memory
-budget (raystrike_tau_batches), so the per-batch tables (the
-wavelength-interpolated table, or with Doppler its candidate windows) and
-the per-step outputs never span the whole wavelength grid at once.
-
-Speed, measured at full resolution on a GCM grid
-(64 lat x 128 lon x 53 levels x 11215 wavelengths, float64, CPU) against
-the pre-speedup version of this module: 19.3s -> 5.8s without Doppler and
-144.5s -> 10.6s with Doppler, spectra identical at output precision
-(~1e-14 relative on tau). In order of payoff:
-
-  - exp(x*ln10) instead of 10.0**x for the final log->linear step (see
-    _blend): XLA's float64 pow is ~3x slower than exp on CPU and was the
-    single biggest cost.
-  - k>j shells (dl=0) are never computed: tangent level j is paired with
-    level ntau-1-j into one fixed-size step of ntau+1 shell slots (see
-    _folded_slots), so ~half the lookups, with shapes still static.
-  - No Doppler: every point queries the same wavelengths, so the
-    wavelength half of the trilinear lookup is done ONCE up front (see
-    _step_nodop), leaving a bilinear T/P lookup of contiguous rows.
-  - Doppler: v/c ~ 1e-5 << the grid's d(lambda)/lambda ~ 4e-4, so a
-    shifted wavelength's bracket can only be a bin or so from the
-    unshifted one. A provable window (see _doppler_bracket_window)
-    replaces the full-grid searchsorted, giving the SAME bracket index.
-  - Shells are accumulated slot by slot (_scan_slots), not by
-    materializing kappa over all shells and reducing: XLA-CPU runs that
-    reduction (or an equivalent einsum) single-threaded, and it cost more
-    than the lookups themselves.
-
-What is left is dominated by the ~4e9 unavoidable exp() calls, with
-XLA-CPU only getting ~3.6 cores' worth of parallelism out of elementwise
-fusions. All steps are MODULE-LEVEL jax.jit functions with every array
-passed as an explicit argument, so each compiles once and is reused across
-steps and across build_raystrike_tau() calls sharing a grid shape.
+More in docs/method_transmission.rst.
 """
 import functools
 

@@ -4,41 +4,7 @@
 The depth is computed through the ray-strike geometry of the Kempton /
 Rauscher C code (RAYSTRIKE == 1). The entry points::
 
-  transmission(atm, opacity, r_star, ...): a Spectrum (one call: geometry
-    built and compiled each time).
-  TransmissionModel(atm, opacity, r_star, ...): the same, built once and
-    called many times (sweeps, retrievals).
-  transmission_contribution(...): a leave-one-out Contribution.
-
-Two backends trace the same rays:
-
-  'fast': fast_transit.Transit3D. Opacities once per (column, level); each
-    ray crossing blends the cells around it (kappa_blend: by default the
-    cells' T and ln P, with kappa looked up once per crossing; or kappa
-    itself, in ln kappa or linearly); any number of phases in one call;
-    clouds and Doppler shifts.
-  'raystrike': raystrike.py. T and P interpolated, and the opacity looked
-    up, at every ray crossing; faithful to the C code, including its
-    reading of each ray's tangent latitude row along the whole path (the
-    fast backend follows the ray's true latitude by default:
-    latitude_drift) and its Doppler velocities (tangent latitude, and the
-    phase-0 projection u sin(lon): biased away from phase 0; see
-    raystrike.py).
-
-With doppler, both backends drop the outer pixels of the opacity window,
-where shifts up to their speed bound would read beyond the table
-(meta['doppler_edge_pixels_trimmed']).
-
-Not modelled: limb darkening and the planet's orbital (and the systemic)
-velocity in the Doppler shifts. The depths are for the planet fully on the
-stellar disc; for ingress and egress, TransmissionModel.limb_map gives
-every ray's transmittance and position on the sky to integrate over the
-part of the planet in front of the star.
-
-Both take shell='linear' (default; second order in the level spacing), 'c'
-(the C code's first-order shells: each shell gets the state of the layer
-below it) or 'mid' (the C shells given the state of the layer they
-contain).
+More in docs/method_transmission.rst.
 """
 import copy
 import dataclasses

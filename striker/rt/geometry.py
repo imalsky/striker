@@ -1,25 +1,6 @@
 """Transmission and emission path lengths through spherical shells.
 
-Both RT modes peel the atmosphere into concentric spherical shells from the
-top of atmosphere down to the planet radius, and turn cumulative
-chord/radial lengths into per-shell path-length increments by differencing
-adjacent shells. transmission_path_length ports the a/b/dl loop inlined in
-rt_transmission_doppler.c (lines ~183-218); emission_path_length ports the
-b/dl loop in rt_emission_2stream_multiphase.c (lines ~1092-1110). Neither
-depends on which longitude bin's opacity gets sampled (day/night, east/west,
-RAYSTRIKE): that is an RT-level concern layered on top of these lengths,
-not a geometry one.
-
-JAX-backed. Written as vectorized array ops, with no per-shell Python loop
-and no in-place mutation. Because jnp arrays are immutable, the
-diagonal-override and last-column tricks that an item-assignment version
-would use are expressed here with jnp.where/concatenate instead, so the
-module is jit/vmap/grad-able as-is. The square roots and arccos that
-vanish at a ray's tangent point use the double-where pattern (sqrt_pos,
-arccos_le1, arcsin_le1), so gradients are finite there: 0 at exactly the tangent
-point, where the true derivative is infinite. Precision (float32/float64)
-follows the process-global JAX setting (importing striker enables float64; see
-opacity/lookup.py's docstring); this module does not touch dtype itself.
+More in docs/method_transmission.rst.
 """
 import numpy as np
 import jax.numpy as jnp

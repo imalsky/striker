@@ -5,26 +5,7 @@ An Atmosphere is the 3D state the spectra are computed through: latitude,
 longitude, a uniform altitude grid, and pressure, temperature and winds on
 it, plus any clouds.
 
-read_rm(run_dir)
-    An RM GCM run (fort.7 / fort.26 / fort.50, or fort.2600 / fort.5000),
-    with its Roman & Rauscher condensate clouds if it has them
-    (rm_clouds.py).
-read_tp_table(table, ...)
-    A plain lat / lon / P / T [/ u / v] table, in hydrostatic balance.
-atm.with_temperature(T)
-    A new temperature field, re-balanced hydrostatically.
-
-read_rm follows the GCM post-processing (sigma levels, the GCM's own
-constant-gravity hydrostatics from the surface, a uniform altitude grid,
-everything below the lowest p_bottom_bar altitude dropped: 10 bar by
-default), except that the whole planet is kept (no hemisphere mirroring), and
-above a column's own top T is held at its top value and P continues
-isothermally, so spectra are smooth functions of the GCM fields.
-
-Conventions: latitude / longitude in degrees, longitude 0 = substellar point,
-east limb at 90 deg at phase 0; altitude in m, descending (index 0 = top,
-last = 0 at the bottom level); pressure in Pa; winds in m/s (vel_ew eastward,
-vel_ns northward).
+More in docs/inputs.rst.
 """
 import dataclasses
 import os

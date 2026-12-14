@@ -2,27 +2,7 @@
 
 pRT 3 keeps its opacities in HDF5 files under its input-data folder:
 
-- line-by-line cross sections, ``*.xsec.petitRADTRANS.h5``: 'xsecarr' with axes
-  (pressure, temperature, wavenumber) [cm^2 / molecule], the wavenumbers
-  'bin_edges' [cm^-1, ascending], 'p' [bar], 't' [K], 'mol_mass' [amu] and
-  'mol_name';
-- collision-induced absorption, ``*.ciatable.petitRADTRANS.h5``: 'alpha' with
-  axes (temperature, wavenumber) [cm^-1 amagat^-2], 'wavenumbers' [cm^-1],
-  't' [K] and the two partners in 'mol_name'.
-
-A line-by-line file covers 0.3-28 um at R = 1e6: several GB per species.
-Nothing here reads a whole file. LineFile.read takes a wavelength window and
-a stride (pRT's grids are uniform in ln wavelength, so a stride is a
-constant resolution), and HDF5 reads only those points from disk; memory
-scales with what is kept, not with the file.
-
-OpacityTable.from_prt (in striker.opacity) builds a total-opacity table
-from these readers; this module only reads.
-
-Units: the readers return pRT's own units (above); opacity.py converts to
-SI. CIA's alpha is the absorption coefficient at a density of 1 amagat of
-each partner, so kappa = alpha (n_1 / L0) (n_2 / L0), with L0 the Loschmidt
-number (as pRT's own Radtrans._interpolate_cia).
+More in docs/inputs.rst.
 """
 import configparser
 import dataclasses

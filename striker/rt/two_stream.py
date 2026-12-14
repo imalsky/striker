@@ -5,28 +5,7 @@
 Toon et al. (1989); a port of the C code's two_stream.h. Works per column,
 vectorized over any leading batch shape (latitude, longitude, wavelength)::
 
-  two_stream                the full solve: thermal emission and reflected
-                            starlight, with scattering (w0, g0)
-  delta_eddington_scale     the forward-peak rescaling of (dtau, w0, g0)
-                            that two_stream applies by default
-  thermal_pure_absorption   the thermal intensity when nothing scatters
-                            (w0 = 0): the same result, no tridiagonal solve
-  planck_nu                 the Planck function
-
-Only the layer-to-layer recursions (the tridiagonal Thomas solve over
-2 ntau rows, and the upward intensity recursion) are sequential, as
-jax.lax.scan; everything else is array arithmetic, so the solver jits, vmaps
-and differentiates.
-
-Attributes:
-    MU_1_LONGWAVE: The longwave two-stream quadrature cosine (hemispheric
-        mean).
-    DTAU_MIN: Smallest per-layer optical depth passed to the solve.
-    DTAU_MAX: Largest per-layer optical depth in the solve's exponentials
-        for a layer that does not scatter (w0 == 0).
-    DTAU_MAX_SCATTERING: The same for a scattering layer (w0 > 0).
-    DTAU_SLOPE_MAX: Largest per-layer optical depth in the source slope
-        Delta B / dtau, which otherwise takes the layer's own depth.
+More in docs/method_emission.rst.
 """
 import jax
 import jax.numpy as jnp

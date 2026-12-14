@@ -2,42 +2,7 @@
 
 These are what the spectra functions take as their `clouds=` argument.
 
-Cloud(field, spectrum, albedo, asymmetry, albedo_field, asymmetry_field)
-    Extinction field(cell) [1/m] times spectrum(lambda). The single-scattering
-    albedo and asymmetry (used in emission) are numbers or functions of
-    wavelength, optionally multiplied by a spatial factor (albedo_field,
-    asymmetry_field). gray_deck(p_top_bar, ...) and
-    power_law_haze(cross_section, gamma, ...) build common ones.
-BinnedCloud(field, bin, ext, albedo, asymmetry, table_wavelength_um)
-    Optical properties that vary with position: each cell picks a row of
-    per-wavelength tables. gcm.read_rm returns one per Roman & Rauscher
-    condensate species, with one table row per pressure of the Mie tables.
-
-Example::
-
-    from striker import clouds, spectra
-    spec = spectra.transmission(atm, opac, R_STAR,
-                                clouds=clouds.gray_deck(p_top_bar=1e-2))
-    spec = spectra.emission(
-        atm, opac, R_STAR, T_STAR, orbital_distance=a,
-        clouds=atm.clouds + [clouds.power_law_haze(1e-30, gamma=-4,
-                                                   albedo=1.0)])
-
-field: an (nlat, nlon, ntau) array on the atmosphere's cells [1/m], or a
-function (T [K], P [Pa]) -> that array.
-spectrum: None (gray) or a function wavelength_um (nw,) -> (nw,)
-dimensionless shape.
-
-prepare(clouds, T, P, wavelength_um) turns any list of them into CloudArrays,
-the one form both backends use: each cloud's extinction field, each cell's
-table row, and the tables on the wavelength grid (a Cloud is one row). In
-transmission the cloud extinction adds to the gas's before the ray integral;
-in emission it also sets each cell's single-scattering albedo and asymmetry
-for the two-stream solve. Clouds are not Doppler-shifted (their spectra are
-smooth on the scale of a wind shift). Between levels a cloud is treated like
-the gas opacity, except that the fast transmission backend makes an opaque
-gray deck a hard surface (opaque_deck_top_pa): interpolating a 0 / opaque
-extinction would put its top at the highest neighbouring cell's.
+More in docs/inputs.rst.
 """
 import dataclasses
 from typing import Callable, Optional, Union

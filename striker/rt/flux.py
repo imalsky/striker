@@ -5,15 +5,7 @@ Turns per-ray transmittance (transmission) or per-column emergent intensity
 at the end of rt_transmission_doppler.c and
 rt_emission_2stream_multiphase.c.
 
-Reuses two_stream.planck_nu for the stellar / blackbody terms rather than
-reimplementing planck.c's Planck(): that C function's formula
-(2*h*c/lambda^3 / (exp(hc/(lambda*k*T))-1)) is exactly the frequency-space
-Planck function B_nu evaluated at nu=c/lambda, i.e. the same formula
-two_stream.planck_nu already implements.
-
-JAX-backed. Arrays of the form "interior + two edge values" are built with
-jnp.concatenate of the edge scalars and the vectorized interior slice, since
-jnp arrays are immutable.
+More in docs/method_transmission.rst.
 """
 import jax.numpy as jnp
 import numpy as np
