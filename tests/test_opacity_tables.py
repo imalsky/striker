@@ -20,7 +20,6 @@ from striker.utils import constants
 import test_input_checks_gcm as tc
 import test_opacity as to
 import test_transmission_doppler as td
-from test_gcm_inputs import _fresh_warnings
 from test_gcm_inputs import _warnings
 
 
@@ -336,7 +335,6 @@ def test_check_covers_info_respects_verbose(caplog):
     assert any('isothermal' in r.getMessage() for r in caplog.records)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_outside_table_warns_once_per_bound_and_severity(caplog):
     op = tc._tiny_opacity(t_range=(500.0, 2000.0))
     shape = (2, 3, 4)
@@ -356,7 +354,6 @@ def test_outside_table_warns_once_per_bound_and_severity(caplog):
     assert len(_warnings(caplog, 'outside the opacity table')) == 1
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_low_pressure_note_keys_on_depth(caplog):
     op = tc._tiny_opacity()
     shape = (2, 3, 4)
@@ -372,7 +369,6 @@ def test_low_pressure_note_keys_on_depth(caplog):
     assert len(_warnings(caplog, "below the opacity table's lowest")) == 2
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_wavelengths_maybe_in_cm_warn(caplog):
     lam_cm = np.linspace(3e-5, 2e-4, 3)  # 0.3-2 um written in cm
     with caplog.at_level(logging.WARNING, logger='striker'):

@@ -24,14 +24,6 @@ _P_BAR = np.logspace(-6, 2, 25)
 _PLANET = dict(r_planet=6.5e7, gravity=6.0, mu=2.3, n_levels=30)
 
 
-@pytest.fixture(autouse=True)
-def _fresh_warnings():
-    """Lets every test see the warnings that warn_once already showed."""
-    log.reset_once()
-    yield
-    log.reset_once()
-
-
 def _table(**columns):
     """Returns the long-format table of the analytic hot Jupiter.
 

@@ -19,7 +19,6 @@ from striker.utils import interp
 from striker.utils import log
 from striker.utils import spectral
 
-from test_gcm_inputs import _fresh_warnings
 from test_plotting_maps import _close_figures
 
 
@@ -256,7 +255,6 @@ def test_more_cache_off_values(monkeypatch, value):
     assert not calls
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_logo_prints_on_request_only(capsys):
     """striker.logo() prints the logo; importing striker prints nothing."""
     import subprocess

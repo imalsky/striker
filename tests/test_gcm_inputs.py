@@ -249,13 +249,6 @@ def test_rebuild_drops_stale_meta():
     assert 'surface_gravity' not in hot.meta
 
 
-@pytest.fixture
-def _fresh_warnings():
-    log.reset_once()
-    yield
-    log.reset_once()
-
-
 def _radius_at(atm, p_pa):
     """(nlat, nlon) radius [m] of the p_pa isobar (ln P linear in z)."""
     r = atm.meta['r_bottom'] + np.asarray(atm.z, float)
@@ -267,7 +260,6 @@ def _radius_at(atm, p_pa):
     return out
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 @pytest.mark.parametrize('vary_gravity', [False, True])
 @pytest.mark.parametrize('dT', [300.0, -200.0])
 def test_rebuild_matches_a_reread_gcm(tmp_path, vary_gravity, dT):
@@ -288,7 +280,6 @@ def test_rebuild_matches_a_reread_gcm(tmp_path, vary_gravity, dT):
         assert np.abs(dr).max() < 0.004 * np.abs(shift).min()
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_rebuild_does_not_depend_on_the_grid_bottom(tmp_path):
     """The rebuilt depths do not move between p_bottom_bar 10 and 1 (a
     rebuild tied to the grid bottom moved them +232 / -150 ppm)."""
@@ -302,7 +293,6 @@ def test_rebuild_does_not_depend_on_the_grid_bottom(tmp_path):
         assert np.abs(dr).max() < 2e-3 * (deep.z[0] - deep.z[-1])
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_rebuild_with_an_unchanged_temperature_is_nearly_the_same(tmp_path):
     atm = tic._read_rm(tic._rm_run(tmp_path / 'a'))
     same = atm.with_temperature(atm.temperature)
@@ -313,7 +303,6 @@ def test_rebuild_with_an_unchanged_temperature_is_nearly_the_same(tmp_path):
         assert np.abs(dr).max() < 2e-3 * atm.z[0]
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_read_rm_keeps_the_anchor_and_deep_levels(tmp_path):
     atm = tic._read_rm(tic._rm_run(tmp_path / 'a'))
     assert atm.meta['p_ref_bar'] == pytest.approx(100.0)
@@ -337,7 +326,6 @@ def test_read_rm_keeps_the_anchor_and_deep_levels(tmp_path):
                                atol=2e-3 * both.z[0])
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_an_array_temperature_shifts_the_deep_levels_by_the_bottom_change(
         tmp_path):
     atm = tic._read_rm(tic._rm_run(tmp_path / 'a'))
@@ -350,7 +338,6 @@ def test_an_array_temperature_shifts_the_deep_levels_by_the_bottom_change(
                                by_function.meta['r_bottom'])
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_explicit_reference_pressure_and_radius(tmp_path):
     """r(p_ref) = r_ref for every column; r_ref defaults to the mean
     radius of p_ref."""
@@ -373,7 +360,6 @@ def test_explicit_reference_pressure_and_radius(tmp_path):
         atm.with_temperature(atm.temperature, p_ref_bar=0.0)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_table_anchor_is_its_reference_pressure():
     """A table anchored below the grid's bottom: the table's deeper levels
     respond to the new temperature too."""
@@ -391,7 +377,6 @@ def test_table_anchor_is_its_reference_pressure():
         assert np.abs(dr).max() < 2e-3 * reread.z[0]
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_a_reference_below_the_data_is_isothermal_with_a_note(caplog):
     atm = tic._read(tic._table())
     with caplog.at_level(logging.INFO, logger='striker'):
@@ -405,7 +390,6 @@ def test_a_reference_below_the_data_is_isothermal_with_a_note(caplog):
     assert np.isfinite(deep.meta['r_bottom'])
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_hand_built_atmosphere_keeps_its_bottom(tmp_path):
     """No anchor in meta: each column's bottom cell stays at r_bottom (the
     old behaviour)."""
@@ -427,7 +411,6 @@ def _fort26(run, edit):
     path.write_text(edit(path.read_text(encoding='utf-8')), encoding='utf-8')
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_short_header_is_rejected(tmp_path):
     run = tic._rm_run(tmp_path / 'a')
     _fort26(run, lambda t: t.replace('   10\n', '    8\n', 1))
@@ -435,7 +418,6 @@ def test_short_header_is_rejected(tmp_path):
         tic._read_rm(run)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_level_lists_of_fort7_are_cross_checked(tmp_path, caplog):
     run = tic._rm_run(tmp_path / 'a', T0='12*1700.')
     with caplog.at_level(logging.WARNING, logger='striker'):
@@ -443,7 +425,6 @@ def test_level_lists_of_fort7_are_cross_checked(tmp_path, caplog):
     assert any("T0 lists 12" in r.getMessage() for r in caplog.records)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_fortran_exponents_and_overflow_fields(tmp_path):
     run = tic._rm_run(tmp_path / 'a')
     _fort26(run, lambda t: t.replace('e+01', 'D+01'))
@@ -455,7 +436,6 @@ def test_fortran_exponents_and_overflow_fields(tmp_path):
         tic._read_rm(bad)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_nan_and_bad_header_messages(tmp_path):
     run = tic._rm_run(tmp_path / 'a')
     _fort26(run, lambda t: t.replace('-5.0e+00', 'nan', 1))
@@ -467,7 +447,6 @@ def test_nan_and_bad_header_messages(tmp_path):
         tic._read_rm(extra)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_fort7_lists_last_wins_and_indexed(tmp_path):
     path = tmp_path / 'fort.7'
     path.write_text(' &INPPL\n MOLEF = 1.0, 2.0, 3.0,\n'
@@ -480,7 +459,6 @@ def test_fort7_lists_last_wins_and_indexed(tmp_path):
     assert gcm.read_fort7_list(path, 'Y') == [1.0, 7.0]
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_missing_tgr_warns(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger='striker'):
         atm = tic._read_rm(tic._rm_run(tmp_path / 'a', TGR=None))
@@ -488,7 +466,6 @@ def test_missing_tgr_warns(tmp_path, caplog):
     assert atm.meta['t_ground'] == 1500.0
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_dp_in_percent_warns(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger='striker'):
         tic._read_rm(tic._rm_run(tmp_path / 'a', dp=0.15))
@@ -497,7 +474,6 @@ def test_dp_in_percent_warns(tmp_path, caplog):
     assert any('|dp| reaches' in r.getMessage() for r in caplog.records)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 @pytest.mark.parametrize('kw, match', [(dict(n_levels=0), 'n_levels'),
                                        (dict(n_levels=2.5), 'n_levels'),
                                        (dict(n_levels=True), 'n_levels'),
@@ -507,7 +483,6 @@ def test_read_rm_arguments(tmp_path, kw, match):
         tic._read_rm(tic._rm_run(tmp_path / 'a'), **kw)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_read_rm_info_respects_verbose(tmp_path, caplog):
     run = tic._rm_run(tmp_path / 'a', trailer=tic._trailer(lon=180.0))
     with caplog.at_level(logging.INFO, logger='striker'):
@@ -518,7 +493,6 @@ def test_read_rm_info_respects_verbose(tmp_path, caplog):
     assert any('shifted' in r.getMessage() for r in caplog.records)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_commented_header_names_the_columns(tmp_path):
     table = tic._table()
     order = ['lat', 'lon', 'p_bar', 'T', 'v', 'u']
@@ -531,7 +505,6 @@ def test_commented_header_names_the_columns(tmp_path):
     np.testing.assert_allclose(atm.vel_ns, ref.vel_ns)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_inline_comments_are_ignored(tmp_path):
     table = tic._table()
     order = ['lat', 'lon', 'p_bar', 'T', 'u', 'v']
@@ -546,7 +519,6 @@ def test_inline_comments_are_ignored(tmp_path):
                                rtol=1e-6)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_shallow_mbar_table_warns(caplog):
     table = tic._table()
     keep = table['p_bar'] >= 1e-3
@@ -562,13 +534,11 @@ def _warnings(caplog, text):
             if r.levelno >= logging.WARNING and text in r.getMessage()]
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_read_rm_defaults_to_no_clouds():
     import inspect
     assert inspect.signature(gcm.read_rm).parameters['clouds'].default is False
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 @pytest.mark.parametrize('comment', [
     '# GCM output: lat lon p T u v (deg, deg, bar, K, m/s, m/s)',
     '# T and P and u and v and lat and lon from run 7',
@@ -587,7 +557,6 @@ def test_descriptive_comment_is_not_a_header(tmp_path, comment):
                                rtol=1e-6)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 @pytest.mark.parametrize('n', [40.0, True, 2.5, 1])
 def test_rebuild_rejects_non_integer_levels(n):
     atm = tic._read(tic._table())
@@ -595,7 +564,6 @@ def test_rebuild_rejects_non_integer_levels(n):
         gcm.rebuild_hydrostatic(atm, atm.temperature, n_levels=n)
 
 
-@pytest.mark.usefixtures('_fresh_warnings')
 def test_extended_warning_is_per_run(caplog):
     with caplog.at_level(logging.WARNING, logger='striker'):
         for source in ('run_a', 'run_b', 'run_a'):
