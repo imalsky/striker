@@ -7,18 +7,9 @@ A float32 table on a GPU runs the disc and the limb as CUDA kernels
 (emission_kernels), with the gradient from the plain-JAX path. With Doppler
 shifts (emission_doppler) the call takes the plain-JAX path.
 
-It adds no physics: the disc is spectra.emission(slant_sampling=False) and
-the limb is Transit3D.limb_emission, each running the forward functions on
-geometry computed in the call (rt.emission.cell_widths, thermal_intensity,
-scattering_solve and visible_flux; fast_transit.crossing_rows and
-limb_sweep). With RMClouds the disc is the full two-stream with their
-scattering, and with orbital_distance it adds the reflected starlight. With
-doppler mode 'exact' the winds and the rotation shift the opacity of the disc
-and the limb, as in the forward code. Not in it yet: the Doppler modes 'first'
-and 'second', slant sampling, opaque decks and the emitting-radius options.
-
 Units: SI (K, Pa, m); wavelengths in um; phases in deg (0 = mid-transit, 180
-= secondary eclipse). See docs/retrievals.rst.
+= secondary eclipse). What it computes, and what it leaves out:
+docs/retrievals.rst.
 """
 import jax
 import jax.numpy as jnp

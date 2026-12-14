@@ -1,6 +1,6 @@
 """Reading petitRADTRANS (pRT 3) opacity files, a window at a time.
 
-pRT 3 keeps its opacities in HDF5 files under its input-data folder:
+pRT 3 keeps its opacities in HDF5 files under its input-data folder.
 
 More in docs/inputs.rst.
 """

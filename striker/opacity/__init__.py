@@ -10,8 +10,7 @@ Modules:
 - table: OpacityTable (from_dat, from_pca, from_prt, save / load, subset)
   and prt_to_file.
 - lookup: interpolating log10 kappa at (T, P, wavelength).
-- chimera: readers for CHIMERA-format cross-section, CIA and chemistry
-  tables, and abundance_at.
+- chimera: CHIMERA cross-section, CIA and chemistry readers; abundance_at.
 - prt: readers for petitRADTRANS (pRT 3) line-by-line and CIA files.
 """
 from striker.opacity import table

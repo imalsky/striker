@@ -1,58 +1,15 @@
 """Messages to the user: all of striker's output goes through here.
 
 striker reports through Python's standard logging module, on the logger
-named 'striker' (each module logs on a child of it, e.g.
-'striker.rt.emission'). Out of the box the messages go to stderr as
+named 'striker' (each module logs on a child of it). Warnings always show;
+the informational messages show with verbose=True. To see warnings only::
 
-    [striker] JAX compilation cache on, at ...
-    [striker] warning: atmosphere outside the opacity table (...)
+    striker.set_log_level('WARNING')
 
-at level INFO: warnings always show, and the informational messages show
-when the function that writes them is called with verbose=True (the
-default where there is a verbose argument). Progress bars (tqdm) are not
-log messages; verbose=False turns them off.
+at_level and quiet change the level inside a with block, for the current
+thread or asyncio task only. Errors are raised as exceptions, not logged.
 
-To change how much is shown::
-
-    import striker
-    striker.set_log_level('WARNING')       # warnings and errors only
-    with striker.log.at_level('ERROR'):    # silence warnings for a while
-        ...
-
-or configure logging as for any library, e.g.
-logging.getLogger('striker').setLevel(...).
-
-at_level and quiet act on the code running inside the with block only: on
-the current thread, or the current asyncio task (they are kept in
-contextvars). Other threads, and tasks that did not start inside the block,
-keep the level set with set_level, and nothing is left changed when the
-block ends, in whatever order blocks on different threads end. (A thread
-started inside the block does not inherit it.) set_level is global.
-
-With an application's own logging setup:
-  - The default stderr handler stays quiet whenever the root logger has
-    handlers (logging.basicConfig, pytest, ...) and 'striker' propagates to
-    it, or another handler is attached to 'striker', so each message is
-    shown once, through those handlers.
-  - Until set_level (or logging's own setLevel) is called, striker's level
-    follows a configured root logger: logging.basicConfig(level='WARNING')
-    hides striker's INFO lines too. (striker's default level is INFO - 1,
-    which logging shows as 'Level 19'; it means "INFO, unless the
-    application's root logger says otherwise".)
-  - logging.config.dictConfig disables, by default
-    (disable_existing_loggers=True), every existing logger it doesn't name;
-    after `import striker` that is 'striker' and some of its children but
-    not others. Name 'striker' in the config, or pass
-    disable_existing_loggers=False, to keep its messages.
-
-Some warnings that the spectra functions would repeat on every call (the
-atmosphere outside the opacity table, the substellar-point check, cloud
-tables not covering the wavelengths) are shown once per message per
-session (warn_once); reset_once() shows them again. A warning hidden by
-the level (or at_level, or quiet) is not used up; one hidden only by a
-handler's own level is (the logger can't know).
-
-Errors are raised as exceptions, not logged.
+How this works with an application's own logging setup: docs/settings.rst.
 """
 import collections
 import collections.abc

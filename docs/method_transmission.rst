@@ -3,280 +3,304 @@ The transmission method
 
 How the transmission backends compute a transit depth.
 
-``striker.rt.transmission``
----------------------------
+Entry points
+------------
 
-  transmission(atm, opacity, r_star, ...): a Spectrum (one call: geometry
-    built and compiled each time).
-  TransmissionModel(atm, opacity, r_star, ...): the same, built once and
-    called many times (sweeps, retrievals).
-  transmission_contribution(...): a leave-one-out Contribution.
+``transmission(atm, opacity, r_star, ...)``
+   A ``Spectrum``. The geometry is built and compiled in each call.
+``TransmissionModel(atm, opacity, r_star, ...)``
+   The same, built once and called many times (sweeps, retrievals).
+``transmission_contribution(...)``
+   A leave-one-out ``Contribution``.
 
 Two backends trace the same rays:
 
-  'fast': fast_transit.Transit3D. Opacities once per (column, level); each
-    ray crossing blends the cells around it (kappa_blend: by default the
-    cells' T and ln P, with kappa looked up once per crossing; or kappa
-    itself, in ln kappa or linearly); any number of phases in one call;
-    clouds and Doppler shifts.
-  'raystrike': raystrike.py. T and P interpolated, and the opacity looked
-    up, at every ray crossing; faithful to the C code, including its
-    reading of each ray's tangent latitude row along the whole path (the
-    fast backend follows the ray's true latitude by default:
-    latitude_drift) and its Doppler velocities (tangent latitude, and the
-    phase-0 projection u sin(lon): biased away from phase 0; see
-    raystrike.py).
+``'fast'`` (``fast_transit.Transit3D``)
+   The opacity is computed once per (column, level). Each ray crossing blends
+   the cells around it (``kappa_blend``). By default it blends the cells' T
+   and ln P, and looks kappa up once per crossing. It can blend kappa itself
+   instead, in ln kappa or linearly. Any number of phases go in one call. It
+   has clouds and Doppler shifts.
+``'raystrike'`` (``raystrike.py``)
+   T and P are interpolated, and the opacity looked up, at every ray crossing.
+   It is faithful to the C code. It reads each ray's tangent latitude row
+   along the whole path; the fast backend follows the ray's true latitude by
+   default (``latitude_drift``). Its Doppler velocities use the tangent
+   latitude and the phase-0 projection u sin(lon), so they are biased away
+   from phase 0.
 
-With doppler, both backends drop the outer pixels of the opacity window,
+With ``doppler``, both backends drop the outer pixels of the opacity window,
 where shifts up to their speed bound would read beyond the table
-(meta['doppler_edge_pixels_trimmed']).
+(``meta['doppler_edge_pixels_trimmed']``).
 
-Not modelled: limb darkening and the planet's orbital (and the systemic)
-velocity in the Doppler shifts. The depths are for the planet fully on the
-stellar disc; for ingress and egress, TransmissionModel.limb_map gives
-every ray's transmittance and position on the sky to integrate over the
-part of the planet in front of the star.
+Not modelled: limb darkening, and the planet's orbital and systemic velocity
+in the Doppler shifts. The depths are for the planet fully on the stellar
+disc. For ingress and egress, ``TransmissionModel.limb_map`` gives every ray's
+transmittance and position on the sky, to integrate over the part of the
+planet in front of the star.
 
-Both take shell='linear' (default; second order in the level spacing), 'c'
-(the C code's first-order shells: each shell gets the state of the layer
-below it) or 'mid' (the C shells given the state of the layer they
-contain).
+Both backends take three shell schemes:
 
-``striker.rt.fast_transit``
----------------------------
+``shell='linear'`` (default)
+   Second order in the level spacing.
+``shell='c'``
+   The C code's first-order shells: each shell gets the state of the layer
+   below it.
+``shell='mid'``
+   The C shells, given the state of the layer they contain.
 
-raystrike.py looks the opacity up at every sub-ray sample: a ray tangent at
-level j crosses shell k <= j at the four longitudes (east or west limb
-centre) +- phi[l, j, k], and each sample interpolates T and P in longitude
-and then looks kappa up, i.e. nlat x ntau^2 / 2 x 4 lookups per wavelength.
-Here kappa is evaluated once per (column, level) pair that some ray
-crosses ("used pairs"), and each ray crossing (phase, limb, latitude, ray j,
+The fast backend
+----------------
+
+The fast backend (``striker.rt.fast_transit``) uses the ray-strike geometry
+of the Kempton / Rauscher C code (``RAYSTRIKE==1``, as ``raystrike.py``). It
+looks the opacity up once per (column, level) pair, not once per ray sample.
+
+``raystrike.py`` looks the opacity up at every sub-ray sample. A ray tangent
+at level j crosses shell k <= j at four longitudes: the east or west limb
+centre, +- phi[l, j, k]. Each sample interpolates T and P in longitude and
+then looks kappa up. That is nlat x ntau^2 / 2 x 4 lookups per wavelength.
+
+The fast backend evaluates kappa once per (column, level) pair that some ray
+crosses (the "used pairs"). Each ray crossing (phase, limb, latitude, ray j,
 side of the limb, level k) blends the pairs around it: the two longitude
-columns bracketing the crossing longitude and (latitude_drift) the two
-latitude rows bracketing the crossing latitude. The crossing's optical
-depth is its path weight times that blend:
+columns that bracket the crossing longitude and, with ``latitude_drift``, the
+two latitude rows that bracket the crossing latitude. The crossing's optical
+depth is its path weight times that blend::
 
     dtau = w[j, k] kappa(T_blend, P_blend)        (gas, kappa_blend='state')
          + sum_c w[j, k] what_c kappa_cloud_c    (clouds, always linear)
 
-with what_c the cell's bilinear weight (summing to 1) and T_blend, ln
-P_blend the same weighted means of the cells' T and ln P. By default
-(kappa_blend='state') the gas's opacity is looked up once per crossing at
-that blended state, as raystrike.py and the C code do along each sub-ray.
-kappa_blend='log' looks kappa up once per (column, level) pair and blends
-ln kappa instead, dtau = w exp(sum_c what_c ln kappa_c) (a geometric mean:
-between neighbouring columns the pressure at a fixed altitude varies
-exponentially, so a linear mean overweights the denser column);
-kappa_blend='linear' blends kappa itself, as the backend's former path
-matrix did. Clouds stay linear: a cell can be cloud-free (kappa = 0).
+Here what_c is the cell's bilinear weight (the weights sum to 1). T_blend and
+ln P_blend are the same weighted means of the cells' T and ln P.
 
-On a 700 K day-night analytic planet (16 latitudes, 60 levels; red-team
-round 9), against a brute force through the same gridded T and ln P, the
-log and state blends are within 0.2 ppm of each other: +6.1 / +4.9 / +4.5
-/ +4.3 ppm (log) at 32 / 64 / 128 / 256 longitudes, mostly the level
-spacing (+5.15 ppm for an isothermal planet on these 60 levels, dz ~ 0.45
-H; 1.4 ppm at 120 levels). The linear blend gives +22.7 / +11.3 / +9.1 /
-+8.5 ppm. Where kappa(T) is steep or vanishes between neighbouring cells
-(a condensation front: kappa / 100, / 1e4 or 0 below 1000 K) the geometric
-mean collapses toward the low cell: log -43 to -183 ppm at 16 latitudes
-(-2.5 to -34 at 48), state -6 to -11 (-0.6 to +1.8), linear +2 to +87
-(+5 to +9). On the tutorial GCM and R=1000 table
-the state and log depths differ by 0.03 ppm (median), 2.6 ppm at most.
+``kappa_blend``
+^^^^^^^^^^^^^^^
 
-The crossings' layout (each crossing's cells and weights, "idx" and "wts")
-depends only on the levels, the lat/lon grid and the orbital phases, so it
-is built once per model; the limb emission (limb_emission) uses the same
-layout. Rays r and ntau - 1 - r share a row of the layout (a ray tangent at
-level j crosses only levels k <= j), so it holds no empty crossings.
+``'state'`` (default)
+   The gas's opacity is looked up once per crossing, at the blended state, as
+   ``raystrike.py`` and the C code do along each sub-ray.
+``'log'``
+   kappa is looked up once per (column, level) pair, and ln kappa is blended:
+   dtau = w exp(sum_c what_c ln kappa_c). This is a geometric mean. Between
+   neighbouring columns the pressure at a fixed altitude varies
+   exponentially, so a linear mean overweights the denser column.
+``'linear'``
+   kappa itself is blended.
 
-Differences from raystrike.py:
+Clouds stay linear: a cell can be cloud-free (kappa = 0).
 
-  - shell='linear' (default): kappa at the LEVELS, linear in radius between
-    them, chord segments integrated exactly, disc integral by the
-    trapezoid rule in r^2 (second order in the level spacing).
-    raystrike.py's scheme (shell='c') gives shell k the state of the layer
-    below it and is first order: on a toy WASP-76b, 6% of the line signal
-    at 40 levels vs 0.47% for 'linear'. shell='c' reproduces raystrike.py.
-  - kappa_blend='state' (default) interpolates T and ln P between columns
-    and looks kappa up once per crossing; raystrike.py looks up each
-    sample. kappa_blend='log' / 'linear' interpolate kappa itself (in ln
-    kappa, which is what interpolating (T, ln P) gives for kappa ~ P / T
-    at fixed altitude, or linearly).
-  - Doppler: each cell's wind (and the rotation) is projected on the line
-    of sight at the CROSSING's own longitude, not at the cell's column
-    (red-team PH-1: with one longitude column, or coarse columns, the
-    column's own projection gives no shift, or the same shift on both
-    limbs). kappa_blend='state': the crossing's lookup is shifted by the
-    blend of its cells' velocities; 'log' / 'linear': each cell's ln
-    kappa, read at the crossing, by that cell's velocity there (linear in
-    ln kappa between pixels on the ln-uniform grid). raystrike.py
-    interpolates u and v to each sub-ray sample and projects there, which
-    is equivalent.
-  - limb_emission blends the gas in ln kappa under kappa_blend='state' too
-    (its kernel shares one lookup per pair across the phases' rays).
-  - convention='obs' (default) projects velocities on the observer
-    direction at the given phase, u sin(lon + phase); raystrike.py / the C
-    code use u sin(lon), which equals it only at phase 0. convention='c'
-    reproduces raystrike.py.
-  - latitude_drift=True (default): each crossing takes its opacity from
-    the latitude where the ray actually is, asin(r_t sin(lat) / r), shared
-    between the two rows around it; raystrike.py / the C code use the
-    ray's tangent row throughout (latitude_drift=False reproduces that).
+On a 700 K day-night analytic planet (16 latitudes, 60 levels), against a
+brute force through the same gridded T and ln P, the log and state blends are
+within 0.2 ppm of each other. The log blend gives +6.1 / +4.9 / +4.5 / +4.3
+ppm at 32 / 64 / 128 / 256 longitudes. Most of that is the level spacing:
++5.15 ppm for an isothermal planet on these 60 levels (dz ~ 0.45 H), and 1.4
+ppm at 120 levels. The linear blend gives +22.7 / +11.3 / +9.1 / +8.5 ppm.
 
-Everything else follows raystrike.py / flux.py: dl and phi, the longitude
-wrap onto the grid's own branch, limb centres (90 - phase, 270 - phase),
-the depth formula. Validated against raystrike.py (latitude_drift=False,
-kappa_blend='linear'): identical (2e-13) for a longitude-uniform
-atmosphere; with shell='c' it converges to raystrike.py as the columns are
+Where kappa(T) is steep or vanishes between neighbouring cells, the
+geometric mean collapses toward the low cell. At a condensation front (kappa
+/ 100, / 1e4 or 0 below 1000 K) the errors are, at 16 latitudes (and at 48):
+log -43 to -183 ppm (-2.5 to -34), state -6 to -11 (-0.6 to +1.8), linear +2
+to +87 (+5 to +9). On the tutorial GCM and R=1000 table, the state and log
+depths differ by 0.03 ppm (median), 2.6 ppm at most.
+
+The crossing layout
+^^^^^^^^^^^^^^^^^^^
+
+The crossings' layout holds each crossing's cells and weights (``idx`` and
+``wts``). It depends only on the levels, the lat/lon grid and the orbital
+phases, so it is built once per model. The limb emission
+(``limb_emission``) uses the same layout. Rays r and ntau - 1 - r share a row
+of the layout, because a ray tangent at level j crosses only levels k <= j.
+So the layout holds no empty crossings.
+
+Differences from ``raystrike.py``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- ``shell='linear'`` (default) puts kappa at the levels, linear in radius
+  between them. It integrates the chord segments exactly, and the disc
+  integral by the trapezoid rule in r^2. It is second order in the level
+  spacing. ``raystrike.py``'s scheme (``shell='c'``) gives shell k the state of
+  the layer below it, and is first order. On a toy WASP-76b, its error is
+  6% of the line signal at 40 levels, against 0.47% for ``'linear'``.
+  ``shell='c'`` reproduces ``raystrike.py``.
+- ``kappa_blend='state'`` (default) interpolates T and ln P between columns,
+  and looks kappa up once per crossing; ``raystrike.py`` looks up each sample.
+  ``'log'`` and ``'linear'`` interpolate kappa itself: in ln kappa, which is
+  what interpolating (T, ln P) gives for kappa ~ P / T at fixed altitude, or
+  linearly.
+- Doppler: each cell's wind (and the rotation) is projected on the line of
+  sight at the crossing's own longitude, not at the cell's column. With one
+  longitude column, or coarse columns, the column's own projection would give
+  no shift, or the same shift on both limbs. With ``kappa_blend='state'`` the
+  crossing's lookup is shifted by the blend of its cells' velocities. With
+  ``'log'`` or ``'linear'``, each cell's ln kappa is read at the crossing,
+  shifted by that cell's velocity there (linear in ln kappa between pixels on
+  the ln-uniform grid). ``raystrike.py`` interpolates u and v to each sub-ray
+  sample and projects there, which is equivalent.
+- ``limb_emission`` blends the gas in ln kappa under ``kappa_blend='state'``
+  too: its kernel shares one lookup per pair across the phases' rays.
+- ``convention='obs'`` (default) projects velocities on the observer
+  direction at the given phase, u sin(lon + phase). ``raystrike.py`` and the C
+  code use u sin(lon), which equals it only at phase 0. ``convention='c'``
+  reproduces ``raystrike.py``.
+- ``latitude_drift=True`` (default): each crossing takes its opacity from the
+  latitude where the ray actually is, asin(r_t sin(lat) / r), shared between
+  the two rows around it. ``raystrike.py`` and the C code use the ray's tangent
+  row throughout; ``latitude_drift=False`` reproduces that.
+
+Everything else follows ``raystrike.py`` and ``flux.py``: dl and phi, the
+longitude wrap onto the grid's own branch, the limb centres (90 - phase,
+270 - phase) and the depth formula.
+
+Validation
+^^^^^^^^^^
+
+Against ``raystrike.py`` (``latitude_drift=False``, ``kappa_blend='linear'``)
+the fast backend is identical (2e-13) for a longitude-uniform atmosphere.
+With ``shell='c'`` it converges to ``raystrike.py`` as the columns are
 refined. Against a brute-force ray tracer through an analytic 3D atmosphere
-(tests/analytic_3d.py) it converges as the grid is refined, phase slope
+(``tests/analytic_3d.py``) it converges as the grid is refined, phase slope
 included.
 
-Opacity provider: a callable (tav, pav, start, n, arrs=) -> ln kappa
-[1/m], of shape tav.shape + (n,), with a method pad(lo, total) that returns
-the arrays (arrs) for a wavelength padding without changing the provider.
-TableOpacity is the one provided here: a log10
-kappa table on linear-T / log10-P nodes with raystrike.py's bilinear
-blend. Any table this package builds (opacity.OpacityTable, from .dat
+Opacity providers
+^^^^^^^^^^^^^^^^^
+
+An opacity provider is a callable ``(tav, pav, start, n, arrs=)`` that returns
+ln kappa [1/m], of shape ``tav.shape + (n,)``. It has a method
+``pad(lo, total)`` that returns the arrays (``arrs``) for a wavelength padding,
+without changing the provider. ``TableOpacity`` is the one provided: a log10
+kappa table on linear-T / log10-P nodes, with ``raystrike.py``'s bilinear
+blend. Any table this package builds (``opacity.OpacityTable``, from .dat
 files or PCA) goes through it.
 
-Units: TableOpacity is unit-agnostic in P (pass P in the table's units). T
-in K, lengths in m, wavelengths in um. A Doppler run needs an ln-uniform
+Units: ``TableOpacity`` is unit-agnostic in P (pass P in the table's units). T
+is in K, lengths in m, wavelengths in um. A Doppler run needs an ln-uniform
 wavelength grid.
 
-``striker.rt.raystrike``
-------------------------
-
-Reuses geometry.transmission_ray_strike_phi for the per-(lat, j, k)
-day/night crossing angle phi: 90+phi/90-phi (east) and 270+phi/270-phi
-(west) are the four sub-ray target longitudes.
-
-Doppler (C-faithful, so biased away from phase 0): the line-of-sight
-velocity of each sub-ray uses the ray's TANGENT latitude (not the latitude
-where it actually crosses each shell) and the C code's projection u sin(lon),
-which is the observer's only at phase 0. Rigid rotation at phase 0 comes out
-~3% slow; by phase 45 deg the two line horns merge. The fast backend
-(fast_transit, convention='obs', latitude_drift=True) is the accurate one.
-
-Equilibrium chemistry only: disequilibrium (quenched) abundances have no C
-reference for how they should be longitude-interpolated across a
-ray-struck sub-ray (RAYSTRIKE==1 does not define it). Likewise there are no
-clouds/hazes/gray cloud deck here (transmission.transmission rejects clouds
-for backend='raystrike').
-
-Memory note: kappa is only ever (nlat, nlambda) PER SUB-RAY PER SHELL
-SLOT (jax.lax.map over folded tangent-level steps, jax.lax.scan over each
-step's shell slots; see _scan_slots), never a (nlambda, nlat, ntau, ntau)
-array (tens of GB at realistic grid sizes). This IS still ~ntau/2 x more
-opacity lookups than a single-longitude approximation; that is the real
-cost of not undersampling the day/night asymmetry, not something to
-optimize away. The wavelengths are processed in batches sized to a memory
-budget (raystrike_tau_batches), so the per-batch tables (the
-wavelength-interpolated table, or with Doppler its candidate windows) and
-the per-step outputs never span the whole wavelength grid at once.
-
-Speed, measured at full resolution on a GCM grid
-(64 lat x 128 lon x 53 levels x 11215 wavelengths, float64, CPU) against
-the pre-speedup version of this module: 19.3s -> 5.8s without Doppler and
-144.5s -> 10.6s with Doppler, spectra identical at output precision
-(~1e-14 relative on tau). In order of payoff:
-
-  - exp(x*ln10) instead of 10.0**x for the final log->linear step (see
-    _blend): XLA's float64 pow is ~3x slower than exp on CPU and was the
-    single biggest cost.
-  - k>j shells (dl=0) are never computed: tangent level j is paired with
-    level ntau-1-j into one fixed-size step of ntau+1 shell slots (see
-    _folded_slots), so ~half the lookups, with shapes still static.
-  - No Doppler: every point queries the same wavelengths, so the
-    wavelength half of the trilinear lookup is done ONCE up front (see
-    _step_nodop), leaving a bilinear T/P lookup of contiguous rows.
-  - Doppler: v/c ~ 1e-5 << the grid's d(lambda)/lambda ~ 4e-4, so a
-    shifted wavelength's bracket can only be a bin or so from the
-    unshifted one. A provable window (see _doppler_bracket_window)
-    replaces the full-grid searchsorted, giving the SAME bracket index.
-  - Shells are accumulated slot by slot (_scan_slots), not by
-    materializing kappa over all shells and reducing: XLA-CPU runs that
-    reduction (or an equivalent einsum) single-threaded, and it cost more
-    than the lookups themselves.
-
-What is left is dominated by the ~4e9 unavoidable exp() calls, with
-XLA-CPU only getting ~3.6 cores' worth of parallelism out of elementwise
-fusions. All steps are MODULE-LEVEL jax.jit functions with every array
-passed as an explicit argument, so each compiles once and is reused across
-steps and across build_raystrike_tau() calls sharing a grid shape.
-
-``striker.rt.geometry``
------------------------
-
-Both RT modes peel the atmosphere into concentric spherical shells from the
-top of atmosphere down to the planet radius, and turn cumulative
-chord/radial lengths into per-shell path-length increments by differencing
-adjacent shells. transmission_path_length ports the a/b/dl loop inlined in
-rt_transmission_doppler.c (lines ~183-218); emission_path_length ports the
-b/dl loop in rt_emission_2stream_multiphase.c (lines ~1092-1110). Neither
-depends on which longitude bin's opacity gets sampled (day/night, east/west,
-RAYSTRIKE): that is an RT-level concern layered on top of these lengths,
-not a geometry one.
-
-JAX-backed. Written as vectorized array ops, with no per-shell Python loop
-and no in-place mutation. Because jnp arrays are immutable, the
-diagonal-override and last-column tricks that an item-assignment version
-would use are expressed here with jnp.where/concatenate instead, so the
-module is jit/vmap/grad-able as-is. The square roots and arccos that
-vanish at a ray's tangent point use the double-where pattern (sqrt_pos,
-arccos_le1, arcsin_le1), so gradients are finite there: 0 at exactly the tangent
-point, where the true derivative is infinite. Precision (float32/float64)
-follows the process-global JAX setting (importing striker enables float64; see
-opacity/lookup.py's docstring); this module does not touch dtype itself.
-
-``striker.rt.flux``
--------------------
-
-Reuses two_stream.planck_nu for the stellar / blackbody terms rather than
-reimplementing planck.c's Planck(): that C function's formula
-(2*h*c/lambda^3 / (exp(hc/(lambda*k*T))-1)) is exactly the frequency-space
-Planck function B_nu evaluated at nu=c/lambda, i.e. the same formula
-two_stream.planck_nu already implements.
-
-JAX-backed. Arrays of the form "interior + two edge values" are built with
-jnp.concatenate of the edge scalars and the vectorized interior slice, since
-jnp arrays are immutable.
-
-``striker.rt.doppler``
+The ray-strike backend
 ----------------------
 
-There are three independent toggles, in the spirit of the C code's
-WINDS/ROTATION switches (whose definitions aren't part of the C sources
-this was ported from, so this is a fresh design, not a bit-for-bit
-mirror):
+The ray-strike backend (``striker.rt.raystrike``) is ``RAYSTRIKE==1`` in
+``rt_transmission_doppler.c``. A limb ray tangent at level j crosses each
+shell k <= j twice, at a near and a far point of that curved,
+non-axisymmetric shell. It samples both, for both the east and the west limb:
+4 sub-rays per (j, k) pair. This replaces the simpler scheme that picks one
+longitude for the whole limb (``RAYSTRIKE==0``).
 
-  - doppler: master switch (the callers' doppler= argument). False skips
-    all of this: no v_los, no wind/rotation lookups, no shifted opacity
-    re-query. This is the fast path.
-  - wind: include the wind-velocity contribution to v_los (only consulted
-    when doppler=True).
-  - rotation: include the planetary-rotation contribution to v_los (only
-    consulted when doppler=True).
+It uses ``geometry.transmission_ray_strike_phi`` for each (lat, j, k)
+day/night crossing angle phi. The four sub-ray longitudes are 90+phi and
+90-phi (east), and 270+phi and 270-phi (west).
 
-Sign convention: v_los > 0 is motion TOWARD the observer (blueshift; the
-opacity is then read at a longer rest wavelength, lambda (1 + v/c)).
-plotting.limb_velocity / limb_velocities plot the opposite, the radial
-velocity (> 0 away from the observer, redshift), as is usual for spectra.
-The shifts are in the planet's rest frame: winds and rotation only, with no
-orbital (K_p) or systemic velocity.
+Doppler follows the C code, so it is biased away from phase 0. The
+line-of-sight velocity of each sub-ray uses the ray's tangent latitude, not
+the latitude where it crosses each shell. It uses the C code's projection
+u sin(lon), which is the observer's only at phase 0. Rigid rotation at phase
+0 comes out ~3% slow; by phase 45 deg the two line horns merge. The fast
+backend (``convention='obs'``, ``latitude_drift=True``) is the accurate one.
 
-This module takes phi (viewing/limb angle) and lat already computed by
-whichever RT geometry is calling it (limb angles for transmission,
-disk-viewing angles for emission), and u_vel/v_vel already sampled at the
-relevant grid point. It only turns those into a velocity and a shifted
-wavelength; it does not decide which longitude to sample or compute viewing
-geometry itself (that is the job of geometry.py and the RT assembly). This
-matches the separation of concerns in opacity/lookup.py and geometry.py.
+Equilibrium chemistry only. Disequilibrium (quenched) abundances have no C
+reference for how they should be interpolated in longitude across a sub-ray.
+There are no clouds, hazes or gray deck: ``transmission.transmission`` rejects
+clouds for ``backend='raystrike'``.
 
-JAX-backed. Plain vectorized array ops are used throughout, with no
-per-element branching on array values. The doppler/wind/rotation flags are
-ordinary Python bools chosen once per call, not per array element, so they
-are fine under jit as long as a caller marks them static_argnames when
-jitting. The module therefore carries over to jax.jit/vmap/grad unchanged.
-Precision follows the process-global JAX setting (importing striker enables
-float64; see opacity/lookup.py's docstring).
+Memory
+^^^^^^
+
+kappa is only ever (nlat, nlambda) per sub-ray per shell slot:
+``jax.lax.map`` runs over folded tangent-level steps, and ``jax.lax.scan``
+over each step's shell slots (``_scan_slots``). It is never a (nlambda,
+nlat, ntau, ntau) array, which would be tens of GB at realistic grid sizes.
+This is still ~ntau/2 x more opacity lookups than a single-longitude
+approximation. That is the cost of sampling the day/night asymmetry. The
+wavelengths go in batches sized to a memory budget
+(``raystrike_tau_batches``). So the per-batch tables (the
+wavelength-interpolated table, or with Doppler its candidate windows) and the
+per-step outputs never span the whole wavelength grid at once.
+
+Speed
+^^^^^
+
+At full resolution on a GCM grid (64 lat x 128 lon x 53 levels x 11215
+wavelengths, float64, CPU), the backend takes 5.8 s without Doppler and
+10.6 s with Doppler. The main design choices, by payoff:
+
+- ``exp(x*ln10)`` instead of ``10.0**x`` for the final log-to-linear step
+  (``_blend``). XLA's float64 pow is ~3x slower than exp on the CPU.
+- Shells k > j (dl = 0) are never computed. Tangent level j is paired with
+  level ntau-1-j into one fixed-size step of ntau+1 shell slots
+  (``_folded_slots``). This halves the lookups, with static shapes.
+- Without Doppler, every point queries the same wavelengths. So the
+  wavelength half of the trilinear lookup is done once up front
+  (``_step_nodop``), leaving a bilinear T/P lookup of contiguous rows.
+- With Doppler, v/c ~ 1e-5 is much smaller than the grid's
+  d(lambda)/lambda ~ 4e-4. So a shifted wavelength's bracket is at most a bin
+  or so from the unshifted one. A provable window
+  (``_doppler_bracket_window``) replaces the full-grid ``searchsorted``, and
+  gives the same bracket index.
+- Shells are accumulated slot by slot (``_scan_slots``). XLA on the CPU runs
+  a reduction over all shells (or an equivalent einsum) on one thread, which
+  cost more than the lookups.
+
+What is left is mostly the ~4e9 exp() calls that cannot be avoided. XLA on
+the CPU gets ~3.6 cores' worth of parallelism from elementwise fusions. All
+steps are module-level ``jax.jit`` functions with every array passed as an
+argument. So each compiles once, and is reused across steps and across
+``build_raystrike_tau()`` calls on a grid of the same shape.
+
+Path lengths
+------------
+
+``striker.rt.geometry`` gives the path lengths. Both modes peel the
+atmosphere into concentric spherical shells, from the top of the atmosphere
+down to the planet radius. They turn cumulative chord or radial lengths into
+per-shell path lengths by differencing adjacent shells.
+``transmission_path_length`` ports the a/b/dl loop inlined in
+``rt_transmission_doppler.c`` (lines ~183-218). ``emission_path_length`` ports
+the b/dl loop in ``rt_emission_2stream_multiphase.c`` (lines ~1092-1110).
+Neither depends on which longitude's opacity is sampled.
+
+The module works under ``jit``, ``vmap`` and ``grad``. The square roots and
+arccos that vanish at a ray's tangent point use the double-where pattern
+(``sqrt_pos``, ``arccos_le1``, ``arcsin_le1``), so gradients are finite there:
+0 at exactly the tangent point, where the true derivative is infinite. The
+precision follows JAX's global setting; importing striker turns on float64.
+
+Disc integrals
+--------------
+
+``striker.rt.flux`` computes disc integrals and transit depths. It uses
+``two_stream.planck_nu`` for the stellar and blackbody terms. The C code's
+``Planck()`` in ``planck.c`` computes
+2*h*c/lambda^3 / (exp(hc/(lambda*k*T))-1). That is exactly the frequency-space
+Planck function B_nu at nu=c/lambda, which ``planck_nu`` implements.
+
+Doppler shifts
+--------------
+
+``striker.rt.doppler`` turns velocities into line-of-sight velocities and
+shifted wavelengths. It has three switches, in the spirit of the C code's
+WINDS and ROTATION switches. Their definitions are not in the C sources, so
+this is a new design, not a copy:
+
+``doppler``
+   The master switch (the callers' ``doppler=`` argument). False skips all of
+   this: no v_los, no wind or rotation lookups, no shifted opacity. This is
+   the fast path.
+``wind``
+   Include the wind's part of v_los (read only with ``doppler=True``).
+``rotation``
+   Include the planet's rotation in v_los (read only with ``doppler=True``).
+
+Sign convention: v_los > 0 is motion toward the observer (blueshift). The
+opacity is then read at a longer rest wavelength, lambda (1 + v/c).
+``plotting.limb_velocity`` and ``limb_velocities`` plot the opposite, the
+radial velocity (> 0 away from the observer, redshift), as is usual for
+spectra. The shifts are in the planet's rest frame: winds and rotation only,
+with no orbital (K_p) or systemic velocity.
+
+The module takes phi (the viewing or limb angle) and lat from the calling
+geometry, and u and v already sampled at the right grid point. It only turns
+them into a velocity and a shifted wavelength. The flags are Python bools
+chosen once per call, so under ``jit`` a caller marks them static. The
+precision follows JAX's global setting.

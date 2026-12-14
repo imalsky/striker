@@ -10,9 +10,8 @@ band) at each phase node, from which a retrieval builds per-exposure spectra
 through ingress and egress.
 
 The vertical scheme is fast_transit's shell='linear'. RM clouds (RMClouds)
-add their extinction to the gas's. Units: SI (K, Pa, m, m/s); wavelengths in
-um, phases in deg, rotation period in days. See
-docs/retrievals.rst.
+add their extinction to the gas's. Units: SI (K, Pa, m, m/s); wavelengths
+in um, phases in deg, rotation period in days. See docs/retrievals.rst.
 """
 import functools
 from typing import NamedTuple

@@ -5,7 +5,7 @@ stream, so it is ordered with the surrounding JAX operations. A small C++
 handler (kernels/ffi_launch.cc) does the launch. It is built with the system
 C++ compiler at first use, against the running jaxlib's FFI headers, and
 cached (STRIKER_FFI_CACHE_DIR, default ~/.cache/striker_ffi). Importing this
-module compiles and loads nothing. See docs/installation.rst.
+module compiles and loads nothing. See docs/gpu.rst.
 """
 import ctypes
 import hashlib

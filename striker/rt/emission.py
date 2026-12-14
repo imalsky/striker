@@ -2336,7 +2336,7 @@ def _phases_kernel(start,
 
 # ---------------------------------------------------- driving the kernels
 def choose_kernel(st, idx):
-    """Chooses the kernel for solve (see the module docstring).
+    """Chooses the kernel for solve (see docs/gpu.rst).
 
     Args:
         st: A Setup.

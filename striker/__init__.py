@@ -1,24 +1,16 @@
 """Transmission and emission spectra through 3D exoplanet atmospheres, in JAX.
 
-striker computes spectra through 3D exoplanet atmospheres (GCM output):
+striker computes spectra through 3D exoplanet atmospheres (GCM output)::
 
     from striker import gcm, opacity, spectra, clouds, plotting
 
-See README.md and the notebooks in tutorials/.
+See README.md and the notebooks in tutorials/. The plotting subpackage
+(which imports matplotlib) is not part of `from striker import *`; use
+`from striker import plotting`.
 
-Messages: everything striker tells you (warnings, and the informational
-messages of verbose=True) is logged on the 'striker' logger and shown on
-stderr as '[striker] ...' (see striker.utils.log). To see warnings only:
-
-    striker.set_log_level('WARNING')
-
-or, for a single block, `with striker.log.at_level('WARNING'): ...`.
-Errors are raised as exceptions.
-
-Importing striker turns on JAX's float64 mode (jax_enable_x64) for the whole
-process, overriding JAX_ENABLE_X64=0: the opacity tables need it. The
-plotting subpackage (which imports matplotlib) is not part of
-`from striker import *`; use `from striker import plotting`.
+Importing striker turns on JAX's float64 mode and a compilation cache for
+the whole process, and messages go to the 'striker' logger: see
+docs/settings.rst. Errors are raised as exceptions.
 """
 import importlib
 import importlib.metadata

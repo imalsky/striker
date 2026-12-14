@@ -2,7 +2,7 @@
 """Transmission: the transit depth of a 3D atmosphere.
 
 The depth is computed through the ray-strike geometry of the Kempton /
-Rauscher C code (RAYSTRIKE == 1). The entry points::
+Rauscher C code (RAYSTRIKE == 1).
 
 More in docs/method_transmission.rst.
 """

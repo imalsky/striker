@@ -1,18 +1,11 @@
 """The clear-sky column solve as one GPU kernel (Pallas, Triton backend).
 
-emission's 'block' path in float32 on a GPU: each program walks one column
-up its layers for a block of wavelengths, in registers. The table lookup is
-emission._block_kappa's, the layer terms and the upward recursion are
-two_stream.thermal_pure_absorption's, in the same order of operations. On an
-RTX 6000 Ada the column intensities equal the XLA path's bit for bit (a test
-grid with layer optical depths up to 1e13). On the production GCM grid
-(31,783 wavelengths) at four temperature fields and two phases the
-disc-summed spectra agreed to 1e-15 relative (the float64 sums run in
-another order). The XLA path writes every layer's optical depth, Planck
-function and source term to memory and loops over blocks of 64 wavelengths;
-this kernel keeps them in registers (about 5x faster there). It holds every
-column's intensity at once: about 1.5 GB with the float64 disc sum on the
-production grid. The CPU keeps the XLA path.
+emission's 'block' path in float32 on a GPU, where NVRTC is missing: each
+program walks one column up its layers for a block of wavelengths, in
+registers, with two_stream.thermal_pure_absorption's order of operations.
+The CPU keeps the XLA path.
+
+When it runs and how it compares with the XLA path: docs/gpu.rst.
 """
 import functools
 

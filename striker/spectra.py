@@ -1,6 +1,6 @@
 """striker's spectra, collected in one place.
 
-Typical use:
+Typical use::
 
     from striker import gcm, opacity, spectra
     atm = gcm.read_rm('HAT-P-12b-1xsol-clear')
@@ -10,16 +10,7 @@ Typical use:
     # em.fp_fs_ppm
     em = spectra.emission(atm, opac, r_star=4.88e8, t_star=4650.)
 
-Contents:
-
-  transmission, TransmissionModel, transmission_contribution
-      from rt/transmission.py
-  emission, EmissionModel, phase_curve, emission_contribution
-      from rt/emission.py
-  load
-      any saved result (results.py)
-  convolve_to_resolution
-      a Gaussian instrument profile (from utils/spectral.py)
+The names collected here, and the modules they come from: docs/api/spectra.rst.
 """
 from striker import results
 from striker.rt import emission as emission_lib

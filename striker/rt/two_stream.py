@@ -3,7 +3,7 @@
 """The two-stream emission solver.
 
 Toon et al. (1989); a port of the C code's two_stream.h. Works per column,
-vectorized over any leading batch shape (latitude, longitude, wavelength)::
+vectorized over any leading batch shape (latitude, longitude, wavelength).
 
 More in docs/method_emission.rst.
 """

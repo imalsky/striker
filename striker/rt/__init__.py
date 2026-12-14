@@ -7,8 +7,7 @@ machinery:
     emission: emission spectra and phase curves.
     fast_transit: the fast transmission backend (the ray crossings' layout,
         opacities looked up per crossing or per (column, level) pair).
-    raystrike: the C-code-faithful transmission backend (the C code's ray
-        strikes).
+    raystrike: the C-code-faithful transmission backend.
     two_stream: the two-stream emission solver (Toon et al. 1989).
     flux: disc integrals and transit depths.
     geometry: ray-strike path lengths and crossing angles.
