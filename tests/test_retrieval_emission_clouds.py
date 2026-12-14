@@ -7,7 +7,6 @@ gets it as a BinnedCloud with the same Mie tables. The synthetic Mie tables
 are those of tests/data/rm_clouds_columns.npz.
 """
 import dataclasses
-import os
 
 import jax
 import jax.numpy as jnp
@@ -29,9 +28,8 @@ from striker.rt import emission as forward_emission
 from striker.rt import fast_transit
 from striker.rt import two_stream
 from striker.utils import constants
+from test_retrieval_clouds import mie_dir, ref  # noqa: F401
 
-REF = os.path.join(os.path.dirname(__file__), 'data', 'rm_clouds_columns.npz')
-SPECIES = ['KCl', 'ZnS', 'MnS', 'Mg2SiO4', 'Fe', 'Al2O3']
 GAS_CONSTANT, MTLX, LAYERS, MET, QEXT_REFERENCE = 3523.0, 0.7, 6, 1.0, 2
 NLAT, NLON, NLEV, Z_TOP = 8, 16, 20, 1.2e7
 LAM = np.array([0.5e-6, 0.8e-6, 1.2e-6, 2e-6])
@@ -44,25 +42,6 @@ STAR = Starlight(ae.ORBIT)
 def _hot(lat, lon, z):
     return (900.0 + 900.0 * np.exp(-z / 2e6) + 150.0 * np.cos(np.radians(lon)) +
             100.0 * np.sin(np.radians(lat)))
-
-
-@pytest.fixture(scope='module')
-def ref():
-    return dict(np.load(REF))
-
-
-@pytest.fixture(scope='module')
-def mie_dir(ref, tmp_path_factory):
-    """Writes the reference's Mie tables as the files read_mie_tables reads."""
-    d = tmp_path_factory.mktemp('mie')
-    np.savetxt(d / 'pressure_array_for_cloud_scattering_data_in_pascals.txt',
-               ref['p_tab'])
-    np.savetxt(d / 'wavelength_array_for_cloud_scattering_data_in_microns.txt',
-               ref['w_tab'])
-    for s in SPECIES:
-        for q in ('qext', 'pi0', 'gg'):
-            np.savetxt(d / f'{s}_wav_{q}.txt', ref[f'mie_{s}_{q}'])
-    return str(d)
 
 
 @pytest.fixture(scope='module')
