@@ -1,3 +1,4 @@
+# size-limit-ok: the maintainer's module (926 lines upstream), kept whole.
 """What the spectra functions return, and saving / loading them (HDF5).
 
 The result classes::

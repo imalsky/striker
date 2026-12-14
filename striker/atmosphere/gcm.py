@@ -1,3 +1,4 @@
+# size-limit-ok: the maintainer's module (2965 lines upstream), kept whole.
 """Atmospheres for striker.
 
 An Atmosphere is the 3D state the spectra are computed through: latitude,
@@ -330,6 +331,7 @@ class Atmosphere:
         """
         return rebuild_hydrostatic(self, temperature, **kw)
 
+    # size-limit-ok: complexity 20: one check per field, each raising
     def validate(self, check_substellar_point=True):
         """Checks the grid and fields are what the spectra code assumes.
 
@@ -1428,6 +1430,7 @@ _PLAUSIBLE_T_MIN = 1.0
 _EXTENDED_FRACTION = 0.05
 
 
+# size-limit-ok: reads one GCM run format in order (280 lines upstream)
 def read_rm(run_dir,
             n_levels=60,
             surfp_bar=None,
@@ -2274,6 +2277,7 @@ def _rebuild_anchor(atm, meta, p_ref_bar, r_ref, scale):
     return p_ref, (None if r_ref is None else float(r_ref)), True
 
 
+# size-limit-ok: one ordered rebuild; 85 of its lines are docstring
 def rebuild_hydrostatic(atm,
                         temperature,
                         n_levels=None,
@@ -2795,6 +2799,7 @@ def _is_number(token):
     return True
 
 
+# size-limit-ok: reads one table format in order; 81 lines are docstring
 def read_tp_table(source,
                   r_planet,
                   gravity=None,

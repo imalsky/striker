@@ -1,3 +1,5 @@
+# size-limit-ok: the three CHIMERA file readers (Opac, Chem, CIA), 11 lines
+# over the limit.
 """Readers for the files that make up the total atmospheric opacity.
 
 Species cross-section tables (Opac), chemistry tables (Chem) and
@@ -380,6 +382,7 @@ class CIA:
             requested pairs, weighted by both species' number densities.
     """
 
+    # size-limit-ok: parses one CIA file in order (156 lines upstream)
     def __init__(self,
                  filepath,
                  pressures,

@@ -1,3 +1,6 @@
+# size-limit-ok: one backend (2643 lines upstream). Its model cache and GPU
+# dispatch could be split off, but are kept whole: the rest would still be
+# about 2900 lines.
 """Emission: the planet's thermal emission and reflected starlight in 3D.
 
   emission(atm, opacity, r_star, t_star, ...)
@@ -1375,6 +1378,7 @@ def _clouds_on_rays(clouds, sampled, T_cells, P_cells):
     return sampled
 
 
+# size-limit-ok: argument checks, then the solve's inputs, in order
 def setup(atmosphere,
           opacity,
           r_star,
@@ -2424,6 +2428,7 @@ def _disc_sums(st, intensity, by):
     return total, weighted.sum(axis=-1 if by == 'lat' else -2)
 
 
+# size-limit-ok: complexity 17: one dispatch over the solve kernels
 def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
     """solve(), optionally also returning each group's share of the flux.
 
@@ -2620,6 +2625,7 @@ def star_flux(wl, t_star):
 
 
 # ---------------------------------------------------------- user-facing
+# size-limit-ok: 151 of its lines are the docstring of an entry point
 def emission(atmosphere,
              opacity,
              r_star,
@@ -3041,6 +3047,7 @@ def _spectrum(st, opacity, batch, verbose, t0, columns=None, **meta_kw):
                                     **extra)
 
 
+# size-limit-ok: argument checks, the radii, then the phases, in order
 def phase_curve(atmosphere,
                 opacity,
                 r_star,

@@ -1,3 +1,5 @@
+# size-limit-ok: one method (Toon et al. 1989) with its Planck,
+# delta-Eddington and thin-layer helpers, which the column kernels share.
 """The two-stream emission solver.
 
 Toon et al. (1989); a port of the C code's two_stream.h. Works per column,
@@ -563,6 +565,7 @@ def _growing_term(source_g, lambdas, dtau, exptrm_positive, e_mu, mu):
     return jnp.where(near, limit, direct)
 
 
+# size-limit-ok: the Toon et al. (1989) solve as one ordered step
 def two_stream(dtau,
                w0,
                g0,

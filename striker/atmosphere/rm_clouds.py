@@ -1,3 +1,5 @@
+# size-limit-ok: the cloud reader and the Mie-table helpers the retrieval
+# clouds share (895 lines upstream).
 """Roman & Rauscher condensate clouds for RM GCM runs.
 
 This module computes where each species condenses and its optical depth on

@@ -1,3 +1,4 @@
+# size-limit-ok: the maintainer's module (1582 lines upstream), kept whole.
 """Total-opacity tables for the spectra backends.
 
 A table holds log10 kappa [1/m] on a (temperature, pressure, wavelength)
@@ -501,6 +502,7 @@ class OpacityTable:
 
     # ------------------------------------------------------------ sources
     @classmethod
+    # size-limit-ok: one table build from .dat files, in order
     def from_dat(cls,
                  species,
                  cia_file,
@@ -1404,7 +1406,7 @@ class _PRTBuild:
     """
 
     # pylint: disable-next=too-many-arguments,too-many-locals
-    def __init__(self,
+    def __init__(self,  # size-limit-ok: one table build, in order
                  species,
                  wl_range_um,
                  chem_file,

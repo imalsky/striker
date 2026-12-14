@@ -1,3 +1,4 @@
+# size-limit-ok: the maintainer's module (1617 lines upstream), kept whole.
 """Transmission: the transit depth of a 3D atmosphere.
 
 The depth is computed through the ray-strike geometry of the Kempton /
@@ -74,6 +75,7 @@ _LIKELY_CAUSES = (
     'dtype=np.float64)')
 
 
+# size-limit-ok: 123 of its lines are the docstring of an entry point
 def transmission(atmosphere,
                  opacity,
                  r_star,

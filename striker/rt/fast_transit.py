@@ -1,3 +1,5 @@
+# size-limit-ok: one backend (crossing geometry, opacity, Transit3D); the
+# maintainer's module (2903 lines upstream), kept whole.
 """Fast 3D transmission backend: opacities on columns, summed per crossing.
 
 This is the ray-strike geometry of the Kempton/Rauscher C code
@@ -1280,6 +1282,7 @@ class Transit3D:
       opacity: The opacity provider (e.g. a TableOpacity).
     """
 
+    # size-limit-ok: one ordered build (262 lines upstream)
     def __init__(self,
                  lat,
                  lon,
@@ -2417,6 +2420,7 @@ class Transit3D:
                                     alt[j_of])), s)
         return np.stack([h, dz[k_of], c, s, sp]).astype(np.float32)
 
+    # size-limit-ok: the limb sum in order; 53 lines are docstring
     def limb_emission(self,
                       T,
                       P,
@@ -3008,6 +3012,7 @@ def _planck_ratio(pref, u):
 @functools.partial(jax.jit,
                    static_argnames=('nl', 'nt', 'n', 'nb', 'sub',
                                     'return_rays', 'log_blend', 'pad'))
+# size-limit-ok: one jitted kernel, read top to bottom
 def _limb_kernel(lnk,
                  klin,
                  idx,

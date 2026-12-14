@@ -1,3 +1,4 @@
+# size-limit-ok: the maintainer's module (924 lines upstream), kept whole.
 """Full "ray-strike" transmission geometry.
 
 This is RAYSTRIKE==1 in rt_transmission_doppler.c: for a limb ray tangent at
@@ -759,6 +760,7 @@ def build_raystrike_tau(pressure,
     return tau_east, tau_west
 
 
+# size-limit-ok: the batched ray-strike sum in order (162 upstream)
 def raystrike_tau_batches(pressure,
                           temperature,
                           vel_ew,
