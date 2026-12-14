@@ -44,7 +44,7 @@ _PAIR_ARRAYS = 8
 _ROW_ARRAYS = 6
 # How the gas's opacity is blended between a crossing's cells: 'state' (T
 # and ln P blended, then one lookup per crossing; default), 'log' (a
-# geometric mean) or 'linear'. See the module docstring.
+# geometric mean) or 'linear'. See docs/method_transmission.rst.
 KAPPA_BLENDS = ('log', 'linear', 'state')
 DEFAULT_KAPPA_BLEND = 'state'
 # Pressures below this [the table's units, Pa] are read as it (Transit3D.
@@ -148,10 +148,9 @@ def ray_geometry(ds, r_planet, lat):
     a = R - cs
     # Top of shell k.
     b = R - (cs - ds)
-    # Half-chord from the tangent point out to radius b[k]; the chord inside
-    # shell k is the difference between consecutive half-chords (counted on
-    # both sides of the tangent point by the two crossings that
-    # the layout's two crossings, near and far side, spread over columns).
+    # Half-chord from the tangent point out to radius b[k]. The chord inside
+    # shell k, on one side of the tangent point, is the difference between
+    # consecutive half-chords; the near and far crossings each take it.
     raw = jnp.sqrt(jnp.maximum(b[None, :]**2 - a[:, None]**2, 0.0))
     raw_next = jnp.concatenate([raw[:, 1:], jnp.zeros((n, 1))], axis=1)
     idx = jnp.arange(n)
@@ -933,10 +932,11 @@ class Transit3D:
     last 0 at r_planet), orbital phases [deg], ln-uniform wavelengths
     wl [um].
 
-    Construction lays out every phase's ray crossings (the module
-    docstring). Only the (column, level) pairs that some crossing uses are
-    kept ("used pairs": self.pm columns, self.pk levels, self.npair of
-    them; A in the shape comments), and opacities are evaluated only there.
+    Construction lays out every phase's ray crossings (see
+    docs/method_transmission.rst). Only the (column, level) pairs that some
+    crossing uses are kept ("used pairs": self.pm columns, self.pk levels,
+    self.npair of them; A in the shape comments), and opacities are
+    evaluated only there.
     Then depth(T, P[, u, v]) -> (nphase, nw) transit depth [ppm], with T,
     P, u, v of shape (nlat, nlon, ntau), processed in batches ("chunks") of
     wavelengths, one phase's crossings at a time.
@@ -974,6 +974,10 @@ class Transit3D:
       n_rows: Crossing rows per phase (crossing_layout_shape).
       width: Cells per crossing.
       xing_gb: Size of the stored crossing layout [GB].
+      table_gb: Size of the opacity table, padded for Doppler shifts [GB]
+        (negligible for a provider without a table).
+      build_gb: Memory the build needs [GB]: the layout and its host copies
+        while it is built, plus table_gb.
       core: Opaque-core depth (fraction).
       wgt: (nlat, ntau) disc weights divided by pi.
       alt_shell: Altitude of each level (shell='linear') or the top of each
@@ -1052,8 +1056,8 @@ class Transit3D:
             (~1-2% of a scale height).
           kappa_blend: 'state' (default, DEFAULT_KAPPA_BLEND), 'log' or
             'linear': how the gas's kappa is blended between a crossing's
-            cells (the module docstring). 'state' needs an opacity provider
-            called with nothing but T and P (no extra keywords).
+            cells (docs/method_transmission.rst). 'state' needs an opacity
+            provider called with nothing but T and P (no extra keywords).
 
         Raises:
           ValueError: If the planet's top (the top level, or for shell 'c'
@@ -2465,7 +2469,7 @@ class Transit3D:
 
         Either way the groups' removed optical depths add up to each
         crossing's whole dtau (by level, a crossing's cells are all on one
-        level, so the whole crossing goes with it, as before). Groups run
+        level, so the whole crossing goes with it). Groups run
         one after another, so memory is one batch's, as in depth().
 
         Args:
@@ -2748,7 +2752,7 @@ def _limb_kernel(lnk,
       lnk: (nlat * A, n) gas ln kappa; with shift, (nlat * A, n + 2 pad)
         unshifted.
       klin: None, or (nlat * A, n) cloud extinction (blended linearly).
-      idx: (n_rows, width) int32 crossing sources (_limb_rows).
+      idx: (n_rows, width) int32 crossing sources (crossing_rows).
       wts: (n_rows, width) float32 weights.
       tav: (nlat * A,) float32 pair temperatures [K].
       pref: (n,) Planck prefactors 2 h nu^3 / c^2.

@@ -422,8 +422,8 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
         pref: (nw,) float32 2 h nu^3 / c^2.
         x0: (nw,) float32 h nu / k [K].
         idx: (n_rows, <= 4) int the layout's crossing cells, as indices
-            into the flattened prep (Transit3D arrs; Emission3D's
-            _limb_layout).
+            into the flattened prep (Transit3D arrs; Limb.layout in
+            retrieval/emission_limb.py).
         wts: (n_rows, <= 4) their weights [m].
         area2: (nlat, 2 [limb], nf, 2) float64 each pair's two rays' areas /
             r_star^2.

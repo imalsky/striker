@@ -17,10 +17,12 @@ solve, and ``phase_curve`` adds a third:
    table. How: each cell's opacity is interpolated in (T, P) once per block of
    64 wavelengths, and the solve is ``thermal_pure_absorption``. On a GPU in
    float32, CUDA kernels run over every wavelength instead
-   (``striker.rt.column_cuda``). Without NVRTC, the Pallas kernel
-   ``striker.rt.column_kernel`` runs. The CUDA kernels' spectra differ from
-   the other paths at float32 rounding, up to about 4e-7 relative; the Pallas
-   kernel follows the XLA path's order of operations (below).
+   (``striker.rt.column_cuda``). Without NVRTC, or when they raise
+   ``column_cuda.Unsupported`` (for example, the table rows do not fit in
+   shared memory), the Pallas kernel ``striker.rt.column_kernel`` runs. The
+   CUDA kernels' spectra differ from the other paths at float32 rounding, up
+   to about 4e-7 relative; the Pallas kernel follows the XLA path's order of
+   operations (below).
 ``'point'``
    When: anything else: clouds, Doppler, ``full_solve``, or a subset of the
    wavelengths. How: the opacity is looked up per wavelength, and shifted per

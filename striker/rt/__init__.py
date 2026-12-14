@@ -12,4 +12,9 @@ machinery:
     flux: disc integrals and transit depths.
     geometry: ray-strike path lengths and crossing angles.
     doppler: line-of-sight velocities and rotation.
+    column_cuda: the clear-sky column solve as CUDA kernels (NVRTC).
+    column_kernel: the same solve as a Pallas kernel, the fallback.
+    limb_cuda: the fast backend's limb emission sums as CUDA kernels.
+    _cuda: loading and launching CUDA modules (NVRTC, the driver API).
+    _ffi: CUDA kernels as XLA custom calls, usable in jit and vmap.
 """

@@ -1,9 +1,10 @@
 """The clear-sky column solve as one GPU kernel (Pallas, Triton backend).
 
-emission's 'block' path in float32 on a GPU, where NVRTC is missing: each
-program walks one column up its layers for a block of wavelengths, in
-registers, with two_stream.thermal_pure_absorption's order of operations.
-The CPU keeps the XLA path.
+emission's 'block' path in float32 on a GPU, where NVRTC is missing or the
+CUDA kernels raise column_cuda.Unsupported (e.g. the table rows do not fit
+in shared memory): each program walks one column up its layers for a block
+of wavelengths, in registers, with two_stream.thermal_pure_absorption's
+order of operations. The CPU keeps the XLA path.
 
 When it runs and how it compares with the XLA path: docs/gpu.rst.
 """

@@ -667,7 +667,7 @@ def _check_depth(depth, delta=None):
                          f'than the whole star: {_LIKELY_CAUSES}')
 
 
-# The chord optical depth across one level above which a gray deck is a
+# The half-chord optical depth across one level above which a gray deck is a
 # hard surface.
 _DECK_TAU = 30.0
 
@@ -1197,8 +1197,8 @@ class TransmissionModel:
     def _inputs(self, atmosphere, clouds=()):
         """Builds the jitted function's arguments for an atmosphere.
 
-        Opaque gray decks (kappa >= self.deck_min_kappa: a chord across one
-        level below the top has optical depth >~ 30) become hard surfaces
+        Opaque gray decks (kappa >= self.deck_min_kappa: a half-chord across
+        one level below the top has optical depth >~ 30) become hard surfaces
         (their top pressures, passed separately: info['deck']) with
         shell='linear'; other clouds are extinction. (A deck as extinction
         is biased high wherever it is optically thick within a level: any
