@@ -18,7 +18,7 @@ code (:class:`striker.rt.fast_transit.Transit3D` and
   hydrostatics (:func:`~striker.retrieval.state.on_altitude_levels`). The
   rest is fixed when the model is built. In ``Transmission3D`` it is the
   (column, level) pairs: every pair a ray reaches for any atmosphere up to
-  ``z_top / r_planet = zmax_ratio``.
+  ``z_top / r_planet = zmax_ratio``, with any level spacing.
 - **The optical depth is a dense product** (``Transmission3D``).
   ``tau[lat, limb, phase, ray] = sum_pairs W[...] kappa[lat, pair]``, one
   batched matrix product per wavelength batch. ``W`` is rebuilt in every call.
@@ -148,6 +148,12 @@ hydrostatic routine as the forward code
 :func:`striker.atmosphere.gcm.columns_on_levels`). Check
 ``result.diagnostics`` after a run (see below).
 
+``on_altitude_levels`` interpolates ln P linear in 1 / r, as the forward
+code does. This is exact for an isothermal layer. It returns only (T, P),
+in the precision of its input; the native altitudes come from
+``native_altitudes``. The altitudes stay float64, because the path weights
+need them.
+
 Vertical scheme
 ---------------
 
@@ -258,6 +264,8 @@ no abundances, so the model does not pass them, and it refuses
 ``logP`` finite and strictly ascending, at least 2 values and one per row of
 the table's first and second axes. The provider's ``dtype`` is the model's
 precision. It must be float32 or float64; the model refuses any other.
+``TableOpacity`` clamps outside the table, and below the lowest pressure
+kappa falls in proportion to P.
 
 ``pad(lo, total)`` pads the tables along wavelength and moves them to the
 device. ``PCAOpacity.pad`` frees the host tables, which can take GBs, so it
@@ -279,8 +287,11 @@ nlev)``, ``core_area`` (the opaque core, ``(r_bottom / r_star)^2``) and
 ``diagnostics``. ``Emission3D.model`` returns an
 :class:`~striker.retrieval.results.EmissionResult`: ``fp_fs_ppm``,
 ``disc_ppm``, ``limb_ppm``, ``reflected_ppm`` and ``diagnostics``. Both pass
-through ``jit``, ``vmap`` and ``lax.map``. Their ``diagnostics`` count the
-clamps that cannot raise an error inside jitted code.
+through ``jit``, ``vmap`` and ``lax.map``, and give the same results under
+``jax.jit`` and under ``lax.map`` over ``jax.vmap``, in float32 and float64.
+``level_area`` is the mean over the real wavelengths only, not the padding
+of the last batch. Their ``diagnostics`` count the clamps that cannot
+raise an error inside jitted code.
 
 - ``doppler_over_vmax``: line-of-sight speeds above ``vmax``. Their shifts
   read past the padded wavelength edge. Raise ``DopplerSettings.vmax``.
@@ -297,10 +308,18 @@ clamps that cannot raise an error inside jitted code.
 hydrostatic radius reached the cap of 20 ``r_planet`` (unbound gas). Call it
 on the native altitudes that ``native_altitudes`` returns.
 
+Agreement with Transit3D
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+``fast_transit.Transit3D`` built with ``shell='linear'``,
+``kappa_blend='linear'`` and ``latitude_drift=False`` matches
+``Transmission3D`` without Doppler. The test suite checks this to 1e-10.
+
 Units
 -----
 
 Everything is SI: T in K, P in Pa, lengths in m, winds in m/s, mass in kg.
+The gravitational constant is 6.67430e-11 (CODATA 2018).
 A name carries its unit only when the unit is not SI or is commonly confused:
 pressure ``_pa``, wavelength ``_um``, angles ``_deg``, rotation period
 ``_days``, mean molecular weight ``_amu``. So ``mass``, ``r_star``,
@@ -606,120 +625,3 @@ The forward emission has these. Emission3D does not.
 - The emitting-radius options. The reflected light uses the radius of the
   limb rays (``'limb'``) only.
 - The disc's latitude weights follow the grid's cells, not ``lat_weights``.
-
-Moving from tran3d.py
----------------------
-
-This module is a port of ``tran3d.py`` (``Transit3DLive``,
-``columns_on_levels``, ``PCAOpacity``, ``GridOpacity`` and their geometry),
-with SI units and new names. It replaces ``striker.rt.live_transit``, which
-no longer exists. striker needs JAX 0.12 (>= 0.12.1); tran3d.py was written
-for JAX 0.4.31.
-
-.. list-table::
-   :header-rows: 1
-   :widths: 40 60
-
-   * - tran3d.py / live_transit
-     - striker.retrieval
-   * - ``Transit3DLive(lat, lon, nlev, r_star, phases, wl, opacity,
-       zmax_ratio, ...)``
-     - ``Transmission3D(Grid(lat, lon, n_levels, phases_deg, wavelength_um,
-       zmax_ratio), r_star, opacity, *, ...)``. Everything after ``opacity``
-       is keyword-only, and the precision is the provider's ``dtype``.
-   * - ``p_rot``, ``ref_phases``, ``vmax``, ``wind``, ``rotation``
-     - The fields ``rotation_period_days``, ``ref_phases_deg``, ``vmax``,
-       ``wind`` and ``rotation`` of ``DopplerSettings``, passed as
-       ``doppler=``
-   * - ``tr.channels(T, P, u, v, alt, r_planet, p_cloud=, rows=, arrs=)``
-     - ``tr.model(state, arrs=, abundances=, cloud_top_pa=)``, with
-       ``state = AtmosphereState(T, P, u, v, alt, r_planet)``
-   * - ``(S, rho)``
-     - ``TransmissionResult(sector_area, level_area, core_area,
-       diagnostics)``. ``S`` is ``sector_area``, ``rho`` is ``level_area``.
-   * - ``columns_on_levels(T_nat, P_nat, z_levels, r_planet, mass, mu)``
-     - ``on_altitude_levels(temperature, pressure_pa, altitude, r_planet,
-       mass, mu_amu)``, and ``native_altitudes(temperature, pressure_pa,
-       r_planet, mass, mu_amu)`` for the native levels' altitudes
-   * - ``z_top = min(max(z[..., -1]), zmax * r_planet); alt = z_top *
-       linspace(1, 0, nlev)``
-     - ``level_altitudes(z, r_planet, zmax_ratio, n_levels)``
-   * - ``PCAOpacity(op, p_lay, rows, dtype, tonly)``; ``.rows``; ``.lay``
-     - ``PCAOpacity(op, layer_pressure_pa, abundances, dtype, tonly)``;
-       ``.abundances``; ``.log10_layer_pa``
-   * - ``GridOpacity(base, T_nodes, P_nodes)``; ``.Tg``, ``.Pg``
-     - ``GridOpacity(base, temperature_nodes, pressure_nodes_pa)``;
-       ``.temperature_grid``, ``.pressure_grid_pa``
-   * - ``tr.nh``, ``tr.pm``, ``tr.pk``, ``tr.pair_valid``
-     - ``tr.pairs.nh``, ``.column``, ``.level``, ``.valid``
-   * - ``fine_lon``, ``TableOpacity``, ``Transit3D``
-     - Import them from :mod:`striker.rt.fast_transit`.
-   * - ``level_weights_levels``, ``limb_weights_levels_j``
-     - ``fast_transit.level_geometry``;
-       :func:`striker.rt.fast_transit.limb_weights_levels`
-
-Pressures change from bar to Pa. Multiply the native pressures and the cloud
-top by ``1e5``.
-
-Other differences:
-
-- ``on_altitude_levels`` uses striker's gravitational constant, 6.67430e-11
-  (CODATA 2018), not 6.674e-11. Altitudes change by about 5e-5 relative, and
-  so does the absorbing area.
-- ``on_altitude_levels`` interpolates ln P linear in 1 / r, as the forward
-  code does, where the earlier code interpolated it linear in altitude. The
-  1 / r form is exact for an isothermal layer. The pressures on the levels
-  change by up to 3e-5 relative (60 native levels, a non-isothermal column;
-  1.7e-6 for an isothermal one, which is now exact to rounding), and the
-  altitudes of the native levels by 3e-15.
-- ``on_altitude_levels`` returns temperature and pressure in the precision of
-  its input, where the earlier code returned float64 for float32 input. The
-  altitudes stay float64, because the path weights need them. It returns only
-  (T, P): the native altitudes come from ``native_altitudes``.
-- The pair superset holds every pair any atmosphere up to ``zmax_ratio``
-  can reach, with any level spacing. The earlier superset took the pairs of
-  one atmosphere, evenly spaced up to ``zmax_ratio``. A lower or unevenly
-  spaced atmosphere then lost pairs, and its depths were off by up to
-  3e-3 relative, with no warning. The new superset has 4-6 % more pairs.
-- ``level_area`` is the mean over the real wavelengths only. The earlier code
-  also averaged the padded wavelengths of the last batch whenever the number
-  of wavelengths was not a multiple of ``chunk``. ``sector_area`` was not
-  affected.
-- ``pad`` returns the padded arrays as well as keeping them in ``.arrs``. A
-  ``PCAOpacity`` frees its host tables when padded, so pad it only once. A
-  second ``pad`` raises an error.
-- The Doppler options are one ``DopplerSettings``, and the default is now no
-  Doppler shift. The older default was mode ``'first'``, which raised an
-  error unless a rotation period or ``rotation=False`` was given.
-- Bad arguments raise an error when the model is built: an unknown Doppler
-  mode, a missing, zero or negative ``rotation_period_days`` (zero gave a
-  ``ZeroDivisionError``, a negative one was accepted), a ``vmax`` that is
-  infinite (an ``OverflowError``), zero or above 0.01 c, a provider whose
-  dtype is not float32 or float64, without ``dtype`` or ``nw``, or whose
-  ``nw`` differs from the length of ``wavelength_um`` (accepted before). The
-  older code raised ``AssertionError``, or failed inside the first call.
-  Abundances without one row per species also raise an error: an extra row
-  was ignored, and a short one failed inside the scan.
-- Latitudes that are not ascending are refused (descending ones gave negative
-  band areas and a wrong depth, silently), and so are ``lat_weights`` that
-  are not positive and do not sum to pi. A non-integer ``chunk`` is refused
-  (1.5 was made 1), and so is ``chunk=None`` in ``Transmission3D`` (it was
-  a ``TypeError``). Wavelengths that are not strictly ascending are refused
-  by the ``Grid`` (no provider checks the order of its wavelength axis). The
-  wavelength grid is checked for ln-uniformity only
-  with Doppler shifts, with the forward code's tolerance (the earlier test
-  was stricter and ran always).
-- The opacity lookup runs in the model's precision whatever the state's.
-- The matrix-product precision is still the ``precision`` argument. On a
-  GPU, float32 sector areas at ``'highest'`` differ from those at
-  ``'default'``.
-- ``TableOpacity`` clamps outside the table, and below the lowest pressure
-  kappa falls in proportion to P. The tran3d version extrapolated linearly.
-- The model gives the same results under ``jax.jit`` and ``lax.map`` over
-  ``jax.vmap``, in float32 and float64. Against the last ``live_transit``
-  (same inputs, pressures converted) the sector areas agree to 3e-15 of the
-  peak in float64. In float32 they agree to 2e-6 of the peak. The
-  difference is rounding of the pressure unit.
-- ``Transit3D`` matches ``Transmission3D`` without Doppler when built with
-  ``shell='linear'``, ``kappa_blend='linear'`` and ``latitude_drift=False``.
-  The test suite checks this to 1e-10.
