@@ -12,8 +12,8 @@
 
 Ray-striking radiative transfer for post-processing 3D GCMs. striker computes transmission and emission spectra that
 account for the underlying 3D structure, including winds and rotation (Doppler shifts) and clouds, with JAX on CPUs
-and GPUs. It began as a port of the Kempton / Rauscher ray-strike C code, with a faster formulation of the transmission
-geometry (each ray crossing's cells and weights laid out once per grid and phase).
+and GPUs. It is based on the Kempton / Rauscher ray-strike C code. It uses a faster formulation of the transmission
+geometry: each ray crossing's cells and weights are laid out once per grid and phase.
 
 ```python
 from striker import gcm, opacity, spectra
@@ -25,7 +25,7 @@ spec = spectra.transmission(atm, opac, r_star=4.88e8)              # spec.wavele
 em = spectra.emission(atm, opac, r_star=4.88e8, t_star=4650.)      # em.fp_fs_ppm (phase 180: dayside)
 ```
 
-On the tutorial grid this prints a few warnings, which are expected: the grid is deep for constant gravity
+On the tutorial grid this prints a few warnings. They are expected: the grid is deep for constant gravity
 (`read_rm(..., vary_gravity=True)`), and its top is optically thick in the strongest lines (`extend_top=5`). See
 Things to know below.
 
@@ -35,10 +35,11 @@ data (see Data below).
 ## Install
 
 ```
-pip install -e .            # from this directory; add [test] for pytest, [docs] for the documentation
+pip install -e .            # from this directory; add [test] for pytest, [tables] for pandas, [docs] for the documentation
 ```
 
-Python ≥ 3.12 with `jax` 0.12 (≥ 0.12.1) (`jax[cuda12]` for NVIDIA GPUs), `numpy`, `matplotlib`, `h5py`, `tqdm` and `filelock` (and `pandas` to build opacity tables from raw files: `pip install -e .[tables]`).
+striker needs Python >= 3.12 and `jax` >= 0.12.1, < 0.13 (`jax[cuda12]` for NVIDIA GPUs), `numpy`, `matplotlib`, `h5py`,
+`tqdm` and `filelock`. Building opacity tables from raw files also needs `pandas` (`pip install -e .[tables]`).
 On Apple silicon, use `JAX_PLATFORMS=cpu`: JAX's Metal backend has no float64, which the opacity tables need.
 
 Tests: `pytest` from this directory. The suite has about 1100 tests. It took 25–27 min on 24 cores of a Linux workstation, without the tutorial data (the tests that need it skip).
@@ -49,10 +50,11 @@ The tutorials read `tutorials/tutorial_data/` (~56 MB): RM GCM runs of HAT-P-12b
 condensate clouds, with their Mie tables) and two opacity tables (R = 1000 over 1.0–2.6 µm, and R = 10⁶ across the
 2.3 µm CO band head). The data are not in the repository.
 
-- **Zenodo (coming).** The bundle will be archived on Zenodo; once the record is published,
-  `python tutorials/download_tutorial_data.py` downloads it, checks its checksum and unpacks it. DOI: *to be added*.
+- **Zenodo (not published yet).** `python tutorials/download_tutorial_data.py` is meant to download the bundle from
+  Zenodo, check its SHA-256 checksum and unpack it. The record does not exist yet: the script holds placeholders for
+  the DOI, the URL and the checksum. Today it prints that there is nothing to download and exits. Ask the striker
+  developers for a copy of `tutorial_data/` and put it in `tutorials/`. DOI: *to be added*.
   <!-- TODO(release): the Zenodo DOI and link, and the three constants in tutorials/download_tutorial_data.py. -->
-  Until then the script says so and exits; ask the striker developers for a copy of `tutorial_data/`.
 - **From raw output.** With the raw RM GCM output and cross-section tables (PCA tables and CHIMERA-format `.dat`
   files), `python tutorials/make_tutorial_data.py ...` builds the same bundle (its docstring lists the arguments).
 
@@ -65,9 +67,9 @@ The tests that need the data skip without it.
 | `spectra` | the entry points: `transmission`, `TransmissionModel` (build once, call many times), `emission`, `EmissionModel` (the same for emission), `phase_curve`, `transmission_contribution`, `emission_contribution`, `load`, `convolve_to_resolution` |
 | `results` | `Spectrum`, `EmissionSpectrum`, `PhaseCurve`, `Contribution`, saved and loaded as HDF5 |
 | `atmosphere/` | `gcm`: `Atmosphere` (lat, lon, altitude grid, P, T, winds, clouds), `read_rm`, `read_tp_table`, `with_temperature` (re-balances hydrostatically); `clouds`: `Cloud`, `BinnedCloud`, `gray_deck`, `power_law_haze`; `rm_clouds`: Roman & Rauscher condensate clouds from an RM run. Also importable as `striker.gcm`, `striker.clouds`, `striker.rm_clouds` |
-| `opacity/` | `OpacityTable`: log₁₀ κ(T, P, λ) with equilibrium chemistry, built `from_dat`, `from_pca` or `from_prt`, `save` / `load` (`.h5` loads a wavelength window lazily), `subset`; `prt_to_file`. Readers: `chimera` (CHIMERA .dat, CIA, chemistry), `prt` (petitRADTRANS, read a window and stride at a time); `lookup` (interpolation) |
-| `rt/` | the radiative transfer: `transmission` and `emission` (drivers), `fast_transit` (κ once per column and level, summed crossing by crossing along each ray), `raystrike` (the C code's ray striking), `two_stream` (Toon et al. 1989), `flux`, `geometry`, `doppler`. GPU modules: `column_cuda` (the clear-sky column solve as CUDA kernels), `column_kernel` (the same solve as a Pallas kernel), `limb_cuda` (the limb emission sums as CUDA kernels), `_ffi` (runs the kernels as XLA custom calls, inside `jit` and `vmap`), `_cuda` (compiles kernel files with NVRTC and launches them), `kernels/` (the `.cu` and `.cc` sources) |
-| `retrieval/` | pure-JAX models for retrievals, `jit`- and `vmap`-able over samples: `Transmission3D`, `Emission3D`, `Grid` (the grid both are built on), `AtmosphereState` (one sample's atmosphere on common altitude levels), `RMClouds` (condensate clouds of each sample's temperature), the settings (`DopplerSettings`, `Starlight`); see `docs/retrievals.rst` |
+| `opacity/` | `OpacityTable`: log₁₀ κ(T, P, λ) with equilibrium chemistry, built `from_dat`, `from_pca` or `from_prt`, `save` / `load` (`.h5` loads a wavelength window lazily), `subset`; `prt_to_file`. Readers: `chimera` (CHIMERA .dat, CIA, chemistry), `prt` (petitRADTRANS, read a window and stride at a time); `lookup` (interpolation); `providers` (`PCAOpacity`, `GridOpacity`: opacity providers for the retrieval models) |
+| `rt/` | the radiative transfer: `transmission` and `emission` (drivers), `fast_transit` (the fast backend: each ray crossing's cells and weights laid out once per grid and phase, τ summed crossing by crossing), `raystrike` (the C code's ray striking), `two_stream` (Toon et al. 1989), `flux`, `geometry` (path lengths and crossing angles, and the limb geometry that the fast backend and `retrieval/` share), `doppler`. GPU modules: `column_cuda` (the clear-sky column solve as CUDA kernels), `column_kernel` (the same solve as a Pallas kernel), `limb_cuda` (the limb emission sums as CUDA kernels), `_ffi` (runs the kernels as XLA custom calls, inside `jit` and `vmap`), `_cuda` (compiles kernel files with NVRTC and launches them), `kernels/` (the `.cu` and `.cc` sources) |
+| `retrieval/` | pure-JAX models for retrievals, `jit`- and `vmap`-able over samples: `Transmission3D`, `Emission3D`, `Grid` (the grid both are built on), `AtmosphereState` (one sample's atmosphere on common altitude levels), `RMClouds` (condensate clouds of each sample's temperature), the settings (`DopplerSettings`, `Starlight`); the ray geometry is rebuilt in every call (`geometry`, on `rt/geometry`); see `docs/retrievals.rst` |
 | `plotting/` | `map_at_pressure`, `tp_profiles`, `field_on_pressure`, `abundance_map` (needs `pandas`, for the chemistry table), `limb_velocity` / `limb_velocities` (line-of-sight velocity around the limb), `contribution`; the shared style (`striker.mplstyle`) |
 | `utils/` | `constants`, `log` (also `striker.log`, `striker.set_log_level`), `spectral` (`convolve_to_resolution`, `planck_nu`), `interp` (column interpolation helpers), `checks` (input checks), `paths` (paths fit for shared metadata) |
 
@@ -86,31 +88,35 @@ Both trace the same rays through the 3D atmosphere (the C code's `RAYSTRIKE == 1
   tangent latitude and the C code's phase-0 projection (u sin(lon)). Away from phase 0 that biases its line shapes
   (rigid rotation: −3% at phase 0, horns merged by 45°); the fast backend is the accurate one.
 
-Against a brute-force ray tracer through an analytic 3D atmosphere, the fast backend converges to the exact depth as
-the grid is refined, with the right phase slope. Between neighbouring GCM columns and rows, each ray crossing blends the cells' temperature and ln P and looks the
-gas opacity up there (`kappa_blend='state'`, default), as the C code's ray strike does. On a 16 × N × 60 analytic
-planet with a 700 K day-night contrast (phase 0), against a brute force through the same gridded field, the depth
-error is +5.9 / +4.9 / +4.4 / +4.3 ppm at 32 / 64 / 128 / 256 longitudes, almost all of it the level spacing (+5.15
-ppm for an isothermal planet on those levels; about a quarter of that at 120 levels). Blending κ linearly
-(`kappa_blend='linear'`) gives +23 / +11 / +9 / +8.5 ppm, because it overweights the
-denser column. Blending ln κ (`kappa_blend='log'`) is as accurate on smooth fields but collapses toward the lower
-cell where κ drops steeply between neighbours (a condensation front): −43 to −183 ppm on synthetic fronts at 16
-latitudes, against −6 to −11 ppm for `'state'`. On the tutorial GCM `'state'` and `'log'` differ by a median 0.03
-ppm (R = 1000; 2.6 ppm at most); with Doppler at R = 10⁶ by a median 0.2–0.3 ppm and up to 16–28 ppm in line cores,
-where `'state'` is the one that matches raystrike's Doppler signal (0.11 ppm rms against 0.46 ppm for `'log'`). Emission's `'limb'` rays blend ln κ. Cloud
-extinction, which can be zero, is blended linearly. Reading only
-the tangent row, as raystrike and the C code do, can't tell a hot equator from hot poles: a systematic error of ~1–2%
-of a scale height (a few ppm on the tutorial GCM) that refining the grid doesn't remove. With `latitude_drift=False`
-the fast backend agrees with raystrike to a median 0.02 ppm (0.6 ppm at most) on the tutorial GCM at phase 0, and to 1–4 ppm on analytic 3D
-atmospheres away from it; raystrike's phase slope is also 18–20% too shallow there (its level averaging and sub-ray
-sampling in longitude). Resolution: with the default blend the level spacing dominates (the day-night analytic
-atmosphere above: +3.0 ppm at 128 longitudes × 60 levels, +0.4 ppm at 120 levels; +2.1 / +3.8 / +4.3 ppm at 32 / 64
-/ 128 longitudes at phase 30), so refine levels first. Doppler velocities are projected at each ray crossing's own longitude (after blending the
-cells' winds), so even a single longitude column (a 2D or 1D-broadcast atmosphere) gets the right shifts on both
-limbs; columns no coarser than ~5° are still advised where the winds or temperatures vary in longitude (`lon_step`
-resamples coarser GCM grids). `shell='linear'` (default) is second order in the level spacing;
-`shell='c'` is the C code's first-order scheme, which sits ~130 ppm high at 60 levels on the tutorial grid (and, like
-the C code, ~z_top·dz/R*² above the bare core even for a transparent atmosphere).
+Accuracy of the fast backend, against a brute-force ray tracer through an analytic 3D atmosphere:
+
+- The fast backend converges to the exact depth as the grid is refined, with the right phase slope.
+- Test atmosphere: 16 × N × 60 levels, 700 K day-night contrast, phase 0, with the brute force run through the same
+  gridded field. With the default blend (`kappa_blend='state'`) the depth error is +5.9 / +4.9 / +4.4 / +4.3 ppm at
+  32 / 64 / 128 / 256 longitudes. Almost all of it is the level spacing: +5.15 ppm for an isothermal planet on those
+  levels, and about a quarter of that at 120 levels.
+- `kappa_blend='linear'` gives +23 / +11 / +9 / +8.5 ppm, because it overweights the denser column.
+- `kappa_blend='log'` is as accurate on smooth fields. It collapses toward the lower cell where κ drops steeply
+  between neighbours (a condensation front): −43 to −183 ppm on synthetic fronts at 16 latitudes, against −6 to −11 ppm
+  for `'state'`.
+- On the tutorial GCM, `'state'` and `'log'` differ by a median 0.03 ppm (R = 1000; 2.6 ppm at most). With Doppler at
+  R = 10⁶ they differ by a median 0.2–0.3 ppm, and by up to 16–28 ppm in line cores. There `'state'` matches
+  raystrike's Doppler signal (0.11 ppm rms, against 0.46 ppm for `'log'`).
+- Emission's `'limb'` rays blend ln κ. Cloud extinction, which can be zero, is blended linearly.
+- Reading only the tangent row, as raystrike and the C code do, cannot tell a hot equator from hot poles. This is a
+  systematic error of ~1–2% of a scale height (a few ppm on the tutorial GCM). Refining the grid does not remove it.
+- With `latitude_drift=False`, the fast backend agrees with raystrike to a median 0.02 ppm (0.6 ppm at most) on the
+  tutorial GCM at phase 0, and to 1–4 ppm on analytic 3D atmospheres away from phase 0. There raystrike's phase slope
+  is also 18–20% too shallow (its level averaging and sub-ray sampling in longitude).
+- Resolution: with the default blend the level spacing dominates. On the day-night analytic atmosphere above, the error
+  is +3.0 ppm at 128 longitudes × 60 levels and +0.4 ppm at 120 levels. At phase 30 it is +2.1 / +3.8 / +4.3 ppm at
+  32 / 64 / 128 longitudes. Refine levels first.
+- Doppler velocities are projected at each ray crossing's own longitude, after blending the cells' winds. So even a
+  single longitude column (a 2D or 1D-broadcast atmosphere) gets the right shifts on both limbs. Columns no coarser than
+  about 5° are still advised where the winds or temperatures vary in longitude. `lon_step` resamples coarser GCM grids.
+- `shell='linear'` (default) is second order in the level spacing. `shell='c'` is the C code's first-order scheme. It
+  sits ~130 ppm high at 60 levels on the tutorial grid and, like the C code, about z_top·dz/R*² above the bare core even
+  for a transparent atmosphere.
 
 An opaque gray deck (`clouds.gray_deck` with any κ whose chord optical depth across one level is ≳ 30, i.e. κ ≳
 1e-5 /m on the tutorial grid) is a hard surface in the fast backend: its top is found
@@ -127,8 +133,8 @@ table, are dropped from the spectrum (`meta['doppler_edge_pixels_trimmed']`; ~20
 atmospheres pixel by pixel, pass them all the same `vmax`. `TransmissionModel.depth_ppm` returns the edge pixels
 untrimmed (unreliable).
 
-The opacity tables include Rayleigh scattering as absorption (`"rayleigh": true` in their metadata), so adding
-`clouds.power_law_haze(gamma=-4, albedo=1)` for scattering would count Rayleigh twice.
+The opacity tables that striker builds (`from_dat`, `from_pca`, `from_prt`) include Rayleigh scattering as absorption by default (`rayleigh=True`, recorded in their metadata), so adding
+`clouds.power_law_haze(cross_section, gamma=-4, albedo=1)` for scattering would count Rayleigh twice.
 
 ## Precision and speed
 
@@ -203,8 +209,8 @@ fixed `chunk` on a full GCM grid at high resolution: each wavelength costs ~2 MB
 - **What a transit depth includes.** One depth per phase, for the whole planet on the stellar disc: no limb darkening,
   and no ingress or egress (when only one limb covers the star; `TransmissionModel.limb_map` gives what you need to
   model them, see below). The orbit is edge-on (impact parameter 0): for b ≳ 0.9
-  with pole–equator contrast the depth itself is off by a few ppm. `phase` is the planet's rotation angle since
-  mid-transit, 360 (t − t0) / P_rot (for an eccentric orbit, not the true anomaly); a transit spans only a few degrees
+  with pole–equator contrast the depth itself is off by a few ppm. `phase` is in degrees since
+  mid-transit: 360 (t − t0) / P_orbit (for an eccentric orbit, not the true anomaly). A transit spans only a few degrees
   of it. On the tutorial GCM the phase-0 spectrum differs from the transit-averaged one by < 1 ppm rms at R ~ 1000,
   so `phase=0` is fine for a transit-averaged spectrum there.
 - **Gravity follows the GCM.** `read_rm` uses the GCM's constant gravity by default (as the RM GCM does);
