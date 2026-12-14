@@ -133,9 +133,9 @@ def test_second_order_doppler_approaches_exact_shifts():
 
 def test_gradient_memory_does_not_grow_with_the_batches():
     """The gradient's compiled temporaries are flat in the number of
-    wavelength batches: the backward pass recomputes each batch. They were
-    2.5 times larger at 8 batches than at 2 when every batch's optical
-    depths were kept."""
+    wavelength batches: the backward pass recomputes each batch. Keeping every
+    batch's optical depths makes them 2.5 times larger at 8 batches than at
+    2."""
     temps = []
     for nchunk in (2, 8):
         model = _model(_table(32 * nchunk), 24, [0.0], 'off', 32)
@@ -153,7 +153,7 @@ def test_gradient_memory_does_not_grow_with_the_batches():
 def test_wavelength_padding_stays_out_of_the_level_area_mean():
     """Checks the results do not depend on the batch size when the last
     batch is padded past the wavelength grid: 96 wavelengths in batches of
-    96 (no padding) and 40 (24 padded). The padded wavelengths used to enter
+    96 (no padding) and 40 (24 padded). The padded wavelengths must not enter
     level_area's mean."""
     table = _table()
     state = _state(16)
@@ -404,8 +404,8 @@ def test_winds_are_checked_only_with_doppler():
 
 def test_models_refuse_to_be_built_with_float64_mode_off():
     """Checks both models refuse to be built with jax_enable_x64 off, naming
-    the fix (a float64 provider ran in float32, silently), and work again
-    once it is on."""
+    the fix (a float64 provider would otherwise run in float32, silently),
+    and work again once it is on."""
     table, t_nodes, logp = _table()
     provider = fast_transit.TableOpacity(table, t_nodes, logp,
                                          dtype=np.float64)
@@ -426,8 +426,8 @@ def test_models_refuse_to_be_built_with_float64_mode_off():
 
 def test_wavelength_grid_must_be_ln_uniform_only_with_doppler():
     """Checks the Doppler modes accept a grid the forward code accepts
-    (rounded to 8 decimals: 0.0018 pixel off ln-uniform, which the old
-    relative test of 1e-5 on the steps refused), refuse one that is not (with
+    (rounded to 8 decimals: 0.0018 pixel off ln-uniform, which a relative
+    test of 1e-5 on the steps would refuse), refuse one that is not (with
     the deviation and the fix in the message), and that no Doppler accepts
     any grid."""
     nw = _table()[0].shape[-1]
@@ -456,7 +456,7 @@ def test_float64_state_on_a_float32_model_runs_the_lookup_in_float32():
     """Checks a float64 state gives, bit for bit, the result of the same
     state with its temperature and pressure rounded to float32 (the lookup
     is in the model's precision, as Emission3D's), and the same number of
-    float64 operations: the lookup used to run in float64, at 1/64 of the
+    float64 operations: a lookup in float64 would run at 1/64 of the
     speed on GPUs with slow float64."""
     model, _ = _pca_model(np.float32, 'off')
     state = _state(12)

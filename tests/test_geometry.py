@@ -160,8 +160,8 @@ def test_geometry_gradients_are_finite():
 def test_models_sharing_a_table_do_not_interfere(atm, high):
     """Checks a Doppler model built later leaves an earlier one unchanged.
 
-    Transit3D used to pad the shared TableOpacity in place, shifting the
-    first model's spectrum by the second's padding.
+    Transit3D must not pad the shared TableOpacity in place: that would shift
+    the first model's spectrum by the second's padding.
     """
     tab = ft.TableOpacity(high.log10_kappa, high.temperatures,
                           high.pressures_log10)

@@ -2,8 +2,8 @@
 
 Builds the dense path matrix W column by column: tau = W kappa is what
 Transit3D's ray crossings sum, crossing by crossing, with
-kappa_blend='linear' (the backend's former, path-matrix formulation). Kept
-here as the reference the crossings are tested against.
+kappa_blend='linear'. It is the reference the crossings are tested
+against.
 """
 import jax
 import jax.numpy as jnp

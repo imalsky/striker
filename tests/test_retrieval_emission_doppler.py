@@ -320,8 +320,9 @@ def test_chunks_and_limb_batches_do_not_change_the_result(atm, monkeypatch):
     assert fast_transit.limb_batches(100, *chunked._rows_shape, False, True,
                                      max_memory_gb) == (15, 7)
     batched = chunked.model(state)
-    # The bug was 1e-3 of the peak. A GPU rounds the sub-batched sums
-    # differently (measured 5e-10 of the peak; the CPU is equal to 1e-12).
+    # A sub-batch slice that overshoots the padding is off by 1e-3 of the
+    # peak. A GPU rounds the sub-batched sums differently (measured 5e-10 of
+    # the peak; the CPU is equal to 1e-12).
     np.testing.assert_allclose(batched.limb_ppm, ref.limb_ppm, rtol=1e-8,
                                atol=1e-8 * peak)
     # The shifts matter at this step.

@@ -139,8 +139,8 @@ def test_clouds_equal_the_forward_transit_with_the_same_clouds(ref, mie_dir):
 def test_still_doppler_keeps_the_clouds(ref, mie_dir):
     """With zero winds and no rotation, mode 'exact' gives the numbers of no
     Doppler shift (rtol 1e-10): the clouds are not shifted, so the shift
-    path must keep them. Without wind and rotation the speed used to be a
-    scalar 0, which failed with a broadcasting error."""
+    path must keep them. Without wind and rotation the speed is a
+    scalar 0, and that must not raise a broadcasting error."""
     state = _state(NLEV, z_top=Z_TOP)
     model = _model(ref, mie_dir)
     cloud_state = _cloud_state(ref, model, state)
