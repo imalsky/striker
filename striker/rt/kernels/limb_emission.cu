@@ -155,6 +155,8 @@ extern "C" __global__ void limb_pack(Stencils s, const int* __restrict__ remap, 
 // max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. A launch
 // sized for max_rows rows (a jit program cannot read n_used first) fills partial with NaN instead if n_used[0] is more.
 // Pointer parameters come before the int ones, as the FFI launcher (rt/_ffi.py) passes them.
+// Three ordered steps: stage the used table rows, walk each ray's crossings, then sum over the block.
+// size-limit-ok: one kernel; split, its steps would share the tile and the per-lane sums by pointer.
 extern "C" __global__ void limb_partial(const float* __restrict__ table, const int* __restrict__ list,
                                         const int4* __restrict__ heads, const int2* __restrict__ slots,
                                         const int* __restrict__ steps, const double* __restrict__ area,

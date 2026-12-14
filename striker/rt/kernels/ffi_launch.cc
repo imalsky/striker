@@ -326,6 +326,9 @@ bool BatchStrides(const std::vector<XLA_FFI_Buffer*>& bufs,
 
 }  // namespace
 
+// Read top to bottom: the metadata call, the argument checks, zeroing the
+// outputs, then the launch loop over the batch.
+// size-limit-ok: one FFI handler; most of its branches are error returns.
 extern "C" XLA_FFI_Error* LaunchKernel(XLA_FFI_CallFrame* frame) {
   const XLA_FFI_Api* api = frame->api;
   // XLA calls a handler once at registration to read its API version.
