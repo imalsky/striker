@@ -270,6 +270,10 @@ def test_diagnostics_count_the_clamps():
     # tangent at the core's bottom reach pairs the superset does not hold.
     deep = _state(12, alt=np.linspace(0.05, -0.6, 12) * R_P)
     assert int(model.model(deep).diagnostics.top_above_zmax) == 1
+    # Emission3D reports the same function; its bottom is at altitude 0.
+    flag = lambda top: int(geometry.top_above_zmax(
+        np.array([top, 0.0]) * R_P, R_P, 0.1))
+    assert (flag(0.099), flag(0.101)) == (0, 1)
 
 
 def _build(**kw):

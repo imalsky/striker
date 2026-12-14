@@ -326,12 +326,9 @@ class Transmission3D:
             jax.checkpoint(functools.partial(self._batch, call)), starts)
         sector = jnp.moveaxis(sector, 0, 3).reshape(sector.shape[1:4] +
                                                     (-1,))[..., :self.nw]
-        # The superset holds for r_top <= (1 + zmax_ratio) r_bottom: the
-        # core's bottom is the last level, wherever it is.
-        radius = jnp.asarray(state.r_planet, jnp.float64) + jnp.asarray(
-            state.altitude, jnp.float64)
-        top_above = (radius[0] > (1.0 + self.zmax_ratio) *
-                     radius[-1]).astype(jnp.int32)
+        # The core's bottom is the last level, wherever it is.
+        top_above = geometry.top_above_zmax(
+            state.altitude, state.r_planet, self.zmax_ratio)
         return TransmissionResult(
             sector, level.sum(0) / self.nw, core,
             Diagnostics(doppler_over_vmax=over_vmax, top_above_zmax=top_above,

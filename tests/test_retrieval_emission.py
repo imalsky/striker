@@ -383,6 +383,7 @@ def test_jit_and_vmap_equal_an_eager_call(hot_atm, opac, f64):
                                        atol=1e-6 * np.abs(ref.fp_fs_ppm).max())
     # The two samples differ, so the batch axis is really mapped.
     assert np.abs(eager[0].fp_fs_ppm / eager[1].fp_fs_ppm - 1).min() > 1e-3
+    assert int(eager[0].diagnostics.top_above_zmax) == 0
 
 
 def test_gray_cloud_and_latitude_weights(hot_atm, opac, f64):

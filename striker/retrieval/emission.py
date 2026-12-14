@@ -18,6 +18,7 @@ import numpy as np
 from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import (emission_disc, emission_doppler,
                                emission_kernels, emission_limb)
+from striker.retrieval import geometry as retrieval_geometry
 from striker.retrieval import state as state_lib
 from striker.retrieval.grid import check_grid
 from striker.retrieval.results import PPM, Diagnostics, EmissionResult
@@ -489,7 +490,7 @@ class Emission3D:
           reflected_ppm, each (nphase, nw) [ppm]. reflected_ppm is the
           disc's reflected starlight, exactly 0 without starlight or
           clouds, and on the kernel path. The diagnostics count the states
-          whose top level is above zmax_ratio * r_planet (top_above_zmax),
+          whose top is above the Grid's zmax_ratio (top_above_zmax),
           and with Doppler the line-of-sight speeds above vmax
           (doppler_over_vmax: the disc's real cells and the limb's crossing
           cells at every phase; 0 without Doppler).
@@ -523,8 +524,8 @@ class Emission3D:
             reflected_ppm = (PPM * reflected * (radius / self.r_star)**2 /
                              self._f_star)
         limb_ppm = PPM * limb / self._f_star
-        top_above = (jnp.asarray(state.altitude, jnp.float64)[0] >
-                     self.zmax_ratio * r_planet).astype(jnp.int32)
+        top_above = retrieval_geometry.top_above_zmax(
+            state.altitude, r_planet, self.zmax_ratio)
         return EmissionResult(
             fp_fs_ppm=disc_ppm + limb_ppm + reflected_ppm,
             disc_ppm=disc_ppm,

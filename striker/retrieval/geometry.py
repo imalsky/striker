@@ -153,6 +153,28 @@ def pair_superset(lat, lon, dlon, n_levels, zmax_ratio, phases_deg):
                  np.stack([ve, vw]))
 
 
+def top_above_zmax(altitude, r_planet, zmax_ratio):
+    """Flags a state whose top is above the Grid's zmax_ratio.
+
+    pair_superset reads only the ratio of the top radius to the bottom
+    radius, and holds up to 1 + zmax_ratio. So that ratio is the test, for a
+    bottom at any altitude. For a bottom at altitude 0 it is a top above
+    zmax_ratio * r_planet.
+
+    Args:
+      altitude: (nlev,) level altitudes [m], descending.
+      r_planet: Radius of altitude 0 [m].
+      zmax_ratio: The Grid's largest z_top / r_planet.
+
+    Returns:
+      int32: 1 if the top radius is above (1 + zmax_ratio) times the bottom
+      radius, else 0.
+    """
+    radius = jnp.asarray(r_planet, jnp.float64) + jnp.asarray(
+        altitude, jnp.float64)
+    return (radius[0] > (1.0 + zmax_ratio) * radius[-1]).astype(jnp.int32)
+
+
 def column_weight(lon, column, target):
     """Linear-interpolation weight of longitude columns at target longitudes.
 
