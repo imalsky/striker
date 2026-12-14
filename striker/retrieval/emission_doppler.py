@@ -129,8 +129,9 @@ class DopplerShifts:
         for speed, layout in zip(limb, layouts):
             over += jnp.sum((jnp.abs(speed) > vmax) & (layout.wts > 0),
                             dtype=jnp.int32)
-        return (self._pixels(disc),
-                [self._pixels(v).astype(dtype) for v in limb], over)
+        pixels = retrieval_doppler.pixel_shift
+        return (pixels(disc, self.dlnlam),
+                [pixels(v, self.dlnlam).astype(dtype) for v in limb], over)
 
     def read_disc_rows(self, ln_kappa, shift, n):
         """Reads each cell's ln kappa at its own shift, as the forward disc.
@@ -153,12 +154,6 @@ class DopplerShifts:
         rows = ln_kappa.reshape(-1, n + 2 * self.pad)
         shifted = fast_transit.doppler_rows(rows, pixel, weight, self.pad, n)
         return shifted.reshape(shift.shape + (n,))
-
-    def _pixels(self, speed):
-        """Shift [pixels] of the opacity of gas moving at speed [m/s]: it
-        sees kappa(lambda (1 + v / c)), a step of ln(1 + v / c) in ln
-        lambda."""
-        return retrieval_doppler.pixel_shift(speed, self.dlnlam)
 
     def _disc_speed(self, winds, altitude, r_planet):
         """(nphase, nlat, ncol, nlev) speeds [m/s] of the visible columns'
