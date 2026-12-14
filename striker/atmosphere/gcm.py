@@ -68,6 +68,10 @@ _MIN_POLEWARD_LAT_DEG = 60.0
 # An Atmosphere whose deepest pressure [Pa] is below this (0.01 bar) is
 # probably in bar.
 _MAX_P_LOOKS_LIKE_BAR = 1e3
+# Relative slack on comparing a requested pressure (p_ref, p_bottom) with a
+# column's top and bottom pressure, so a value equal to the edge up to
+# rounding is accepted.
+_P_REF_TOL = 1e-12
 
 
 def _pad_cloud_top(cloud, n_new):
@@ -2083,9 +2087,6 @@ def _sum_up_from_bottom(layers, xp):
     return xp.concatenate([total, xp.zeros(total.shape[:-1] + (1,))], axis=-1)
 
 
-# Relative slack on comparing p_ref_bar with a column's top pressure.
-_P_REF_TOL = 1e-12
-
 # The coldest temperature rebuild_hydrostatic accepts [K].
 _MIN_REBUILD_T = 1e-3
 
@@ -2187,7 +2188,7 @@ def _with_deep_levels(P, T, deep, p_ref):
     pr = np.broadcast_to(p_ref, P.shape[:-1])[..., None]
     Ps.append(np.array(pr, float))
     Pc, Tc = np.concatenate(Ps, -1), np.concatenate(Ts, -1)
-    need = pr[..., 0] > Pc[..., -2] * (1 + 1e-12)
+    need = pr[..., 0] > Pc[..., -2] * (1 + _P_REF_TOL)
     Tc = np.concatenate([Tc, Tc[..., -1:]], -1)
     # Strictly ascending: a level shallower than the one above it is put
     # just below it.
@@ -2921,7 +2922,8 @@ def read_tp_table(source,
     p_ref = p_bottom if p_ref_bar is None else p_ref_bar * PA_PER_BAR
     for name, p in (('p_bottom_bar', p_bottom), ('p_ref_bar', p_ref)):
         # np.interp would silently clamp outside a column's range.
-        outside = (p < P[..., 0] * (1 - 1e-12)) | (p > P[..., -1] * (1 + 1e-12))
+        outside = (p < P[..., 0] * (1 - _P_REF_TOL)) | (
+            p > P[..., -1] * (1 + _P_REF_TOL))
         if np.any(outside):
             raise ValueError(
                 f'{name}={p / PA_PER_BAR:.4g} is outside the pressure range of '
