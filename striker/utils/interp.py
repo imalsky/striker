@@ -1,4 +1,6 @@
-"""Interpolation helpers shared by the readers and the opacity builders (NumPy).
+"""Interpolation helpers for the atmosphere builders, opacity tables and plots.
+
+NumPy, except interp_columns, which also runs and traces in JAX.
 
     interp_columns: np.interp along the last axis of many columns at once
         (traceable with JAX arrays).
