@@ -78,7 +78,12 @@ def tile_bytes(n_rows, wave, threads):
     """Dynamic shared memory of a kernel that stages n_rows table rows of
     wave wavelengths (a row's stride is odd, wave + 1 floats, against bank
     conflicts) and then reuses them for its block's float64 sums, bytes."""
-    return max(n_rows * (wave + 1) * 4, threads // _WARP * wave * 8)
+    return max(n_rows * tile_row_bytes(wave), threads // _WARP * wave * 8)
+
+
+def tile_row_bytes(wave):
+    """Shared memory of one staged table row of tile_bytes, bytes."""
+    return (wave + 1) * 4
 
 
 @functools.cache

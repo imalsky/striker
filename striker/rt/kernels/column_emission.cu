@@ -74,8 +74,8 @@ struct Layers {
 // W m^-2 Hz^-1 sr^-1: two_stream.thermal_pure_absorption (mu = 1) with emission._block_kappa's lookup. Each block
 // stages the used table rows for its kWave wavelengths in shared memory; each lane walks one column from the bottom
 // up. Grid (ceil(nw / kWave), ceil(ncol / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
-// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. A launch
-// sized for max_rows rows (a jit program cannot read n_used first) fills partial with NaN instead if n_used[0] is more.
+// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. max_rows is
+// the most rows the launch may have memory for (the FFI launcher's limit): partial is NaN instead if n_used[0] is more.
 extern "C" __global__ void column_partial(const float* __restrict__ table, const int* __restrict__ list, Layers ly,
                                           const double* __restrict__ weight, const float* __restrict__ scale_all,
                                           const float* __restrict__ x0_all, const int* __restrict__ n_used_ptr,

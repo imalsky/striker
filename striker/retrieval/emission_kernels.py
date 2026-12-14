@@ -3,11 +3,11 @@
 For a float32 TableOpacity on a GPU, without Doppler shifts, the disc's column
 solve (rt.column_cuda.flux_ffi) and the limb's ray sums (rt.limb_cuda.sums_ffi)
 run as XLA custom calls in place of plain JAX. The kernels are not
-differentiable: Emission3D takes the gradient from its plain-JAX path. A jit
-program cannot size the kernels' shared memory from the table rows a call
-uses, so it is sized for a budget computed here (row_budget) from the
-temperature range the model is built for. Emission3D decides when the
-kernels run. See docs/retrievals.rst.
+differentiable: Emission3D takes the gradient from its plain-JAX path. Each
+launch's shared memory is sized for the table rows the call uses, up to a
+limit that must fit in a block: row_budget computes it from the temperature
+range the model is built for. Emission3D decides when the kernels run. See
+docs/retrievals.rst.
 """
 import jax.numpy as jnp
 import numpy as np

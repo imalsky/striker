@@ -312,7 +312,7 @@ an error inside jitted code.
   at 0, a top above ``zmax_ratio * r_planet``). The pair superset may then miss
   pairs. Raise ``zmax_ratio``.
 - ``temperature_outside_range``: the cells whose temperature is outside
-  ``Emission3D``'s ``temperature_range``, or NaN. It sizes the CUDA kernels'
+  ``Emission3D``'s ``temperature_range``, or NaN. It sets the CUDA kernels'
   table-row budget, and a call over the budget gives NaN. It is 0 without a
   range, and always 0 in ``Transmission3D``.
 
@@ -569,23 +569,28 @@ path's, recomputed in the backward pass. So only reverse mode works on it
 which path runs. Set it to False to force the JAX path. Results agree with the
 JAX path to float32 rounding (5e-7 relative at most on the test grid).
 
-A compiled program cannot size the kernels' shared memory from the table rows
-a call uses, so the memory is sized for a budget.
+Each kernel stages the table rows a call uses in a block's shared memory,
+and the size of that memory sets the speed. So the launcher reads the count
+of rows back from the device and sizes each launch for it. The count is known
+only after the kernels that prepare the rows have run, so each launch waits
+for them. The budget ``max_table_rows`` is the most rows a call may use: a
+call that uses more gives NaN. The budget must fit in a block's shared memory
+(1488 rows on an RTX 6000 Ada). It does not set the speed.
 ``temperature_range=(t_min, t_max)`` [K] sets the budget to the rows of the
 temperature nodes that bracket the range, times every pressure node (the
 pressure is part of the state and has no range). Without it, the budget is
-every row. A call that uses more rows gives NaN.
+every row. So a range is needed only for a table with more rows than fit.
 ``diagnostics.temperature_outside_range`` counts the cells outside the range,
 or NaN. It can be nonzero without a NaN.
 
 On the HAT-P-32b clear case (48 x 96 x 60 cells, 31783 wavelengths, one
-phase, float32, RTX 6000 Ada, median of 10 calls) a call takes 83 to 84 ms on
-the kernel path with the budget of 700-2800 K, with slant sampling or
-without it. The forward ``EmissionModel`` takes 79 to 81 ms, timed in turn in
-the same process. Four phases take 330 ms: the phases run one after another.
-The JAX path took 1127 ms on the columns' own cells. With every row the
-kernel path is about 2 times slower (146 ms, measured once). A vmap over
-samples is no faster per sample: the kernels run one after another.
+phase, float32, RTX 6000 Ada, median of 10 calls) a call takes 60 ms on
+the kernel path, with the budget of 700-2800 K (644 rows) or with every row
+of the table (1372). The forward ``EmissionModel`` takes 72 to 80 ms, timed
+in turn in the same process. Four phases take 240 to 250 ms: the phases run
+one after another. A vmap or a ``lax.map`` over four states takes the same
+240 to 250 ms: the kernels run one after another. The JAX path took 1127 ms
+on the columns' own cells.
 
 Agreement with the forward code
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -85,12 +85,12 @@ class Emission3D:
     to first order. The kernels run on the table's GPU: to call a model
     under jax.default_device(cpu), set uses_kernels to False first.
 
-    A compiled kernel cannot read how many table rows a call uses before it
-    sizes its shared memory, so it is sized for max_table_rows and every
-    result is NaN if a call uses more. The budget is the rows of the
+    Each kernel launch sizes its shared memory for the table rows the call
+    uses, at most max_table_rows: every result is NaN if a call uses more.
+    That budget must fit in a block's shared memory. It is the rows of the
     temperature nodes that bracket temperature_range, times all the pressure
     nodes (the pressure is part of the state, so it is not bounded here);
-    None means all rows, about 2 times slower (timings: docs/retrievals.rst).
+    None means all rows. It does not set the speed (docs/retrievals.rst).
 
     Attributes:
       grid: The Grid.
@@ -175,9 +175,11 @@ class Emission3D:
           delta_eddington: Delta-Eddington scaling in the cloudy solve of
             the disc, thermal and reflected, as emission's.
           temperature_range: Optional (t_min, t_max) [K]: the temperatures of
-            the states the model will see. It sizes the CUDA kernels'
-            table-row budget (see the class), and temperature_outside_range
-            counts the cells that leave it. Ignored without the kernel path.
+            the states the model will see. It sets the CUDA kernels'
+            table-row budget (see the class), which a table with more rows
+            than fit in a block's shared memory needs, and
+            temperature_outside_range counts the cells that leave it.
+            Ignored without the kernel path.
           slant_sampling: True (default): each disc column's cells are
             taken where its line of sight crosses each level, as
             spectra.emission's slant_sampling. False: the column's own

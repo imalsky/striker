@@ -152,8 +152,8 @@ extern "C" __global__ void limb_pack(Stencils s, const int* __restrict__ remap, 
 // depth so far: its transmission is exp(-tau), as in _limb_kernel. (A running product of 1 + expm1(-dtau) is exactly 0
 // in float32 from dtau ~ 17 on, and one of exp(-dtau) drifts by its roundings.)
 // Grid (ceil(nw / kWave), ceil(n_rays / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
-// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. A launch
-// sized for max_rows rows (a jit program cannot read n_used first) fills partial with NaN instead if n_used[0] is more.
+// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. max_rows is
+// the most rows the launch may have memory for (the FFI launcher's limit): partial is NaN instead if n_used[0] is more.
 // Pointer parameters come before the int ones, as the FFI launcher (rt/_ffi.py) passes them.
 // Three ordered steps: stage the used table rows, walk each ray's crossings, then sum over the block.
 // size-limit-ok: one kernel; split, its steps would share the tile and the per-lane sums by pointer.

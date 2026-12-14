@@ -44,6 +44,25 @@ def _table(rng, shape):
     return rng.uniform(-1.0, 1.0, shape).astype(np.float32)
 
 
+def _cycle(pairs, n_cells):
+    """The T and P bracket indices of n_cells cells that take the brackets in pairs in turn, and how many table
+    rows (nodes) those brackets touch."""
+    assert n_cells >= len(pairs)
+    it, ip = np.asarray(pairs, np.int32)[np.arange(n_cells) % len(pairs)].T
+    return it, ip, len({(t + a, p + b) for t, p in pairs for a in (0, 1) for b in (0, 1)})
+
+
+# Brackets that touch a set number of the 900 table rows. 'least': 4 rows, under the 512 bytes a block's sums need.
+# 'window': 722 rows, whose 49096 bytes fit in 48 KiB only without the kernels' static arrays. 'all': every row.
+ROW_CASES = {
+    'least': [(3, 4)],
+    'window': [(t, p) for t in range(23) for p in range(NP_NODES - 1)] + [(23, 0)],
+    'all': [(t, p) for t in range(NT_NODES - 1) for p in range(NP_NODES - 1)],
+}
+ROW_COUNTS = {'least': 4, 'window': 722, 'all': NT_NODES * NP_NODES}
+ROW_CELLS = (NT_NODES - 1) * (NP_NODES - 1)  # cells of the limb case below: one per bracket of the table
+
+
 def _limb_sample(rng, tab=None):
     """A small limb layout: random crossings of 4 cells, some empty, in the (latitude, limb, row, side, crossing)
     order of Transit3D, with a table (unless given) and the call's own brackets, temperatures and weights."""
@@ -87,16 +106,16 @@ def _limb_ffi(case, tav, wts, **kwargs):
                               case['area2'], case['first'], **kwargs)
 
 
-def _column_sample(rng, tab=None):
+def _column_sample(rng, tab=None, n_col=COL_NCOL):
     """Small visible columns with layers from thin to opaque, with a table (unless given) and the call's own
     brackets, path lengths, temperatures and disc weights."""
-    shape = (COL_NLAT, COL_NCOL, COL_NTAU)
+    shape = (COL_NLAT, n_col, COL_NTAU)
     bracket = (rng.integers(0, NT_NODES - 1, shape).astype(np.int32),
                rng.integers(0, NP_NODES - 1, shape).astype(np.int32),
                *(rng.random(shape + (1,)).astype(np.float32) for _ in range(2)),
                rng.uniform(-1.0, 0.0, shape + (1,)).astype(np.float32))
-    weight = rng.random((COL_NLAT, COL_NCOL))
-    real = np.ones(COL_NCOL, bool)
+    weight = rng.random((COL_NLAT, n_col))
+    real = np.ones(n_col, bool)
     real[-1] = False
     if tab is None:
         tab = (jnp.asarray(np.linspace(300.0, 3000.0, NT_NODES), jnp.float32),
@@ -131,8 +150,8 @@ def _map_over_vmap(fn, *batched):
 
 
 def test_limb_ffi_equals_the_eager_kernel(limb_case):
-    """Checks sums_ffi bit for bit against LimbKernel.sums, eagerly and under jit, and the whole-table shared
-    memory it defaults to (over 48 KiB) against a smaller budget."""
+    """Checks sums_ffi bit for bit against LimbKernel.sums, eagerly and under jit, with every row of the table
+    allowed (the default) and with a smaller budget."""
     c = limb_case
     want = _eager_limb(c)
     assert np.all(want > 0)
@@ -313,7 +332,8 @@ def _edge_tables(rows, rng):
 
 def test_row_budget_counts_the_static_shared_memory():
     """Checks that a budget which fits a block's shared memory only without the kernels' static arrays gives
-    Unsupported (not a driver error), and that the largest budget which fits runs and agrees with a small one.
+    Unsupported (not a driver error), and that the largest budget which fits is accepted and agrees with a small
+    one (the launches themselves are sized by the rows the calls use, far fewer).
     One row more than smem_max // row_bytes does not fit even without them, so this window is device independent."""
     ordinal = jax.devices()[0].local_hardware_id
     limb_mod = _cuda.module(limb_cuda._SOURCE, limb_cuda._NAMES, ordinal)
@@ -375,19 +395,75 @@ def test_eager_kernels_count_the_static_shared_memory(limb_case, column_case, mo
         kernel.close()
 
 
-def test_a_launch_just_over_48_kib_with_the_static_arrays_runs(limb_case, column_case):
-    """Checks the opt-in to more than 48 KiB of shared memory, which the static arrays count against: with 721
-    rows the dynamic part alone is under 48 KiB and the total is over (the launch failed before the opt-in
-    counted them)."""
+@pytest.mark.parametrize('name', ROW_CASES)
+def test_ffi_launches_are_sized_by_the_rows_a_call_uses(name, limb_case):
+    """Checks sums_ffi and flux_ffi against the eager kernels on calls that use 4, 722 and all 900 rows of the
+    table. The launcher reads the count back and sizes the shared memory for it: the least a block needs, a size
+    that passes 48 KiB only with the kernels' static arrays, and the whole table. (The results cannot show an
+    undersized launch: test_ffi_launch_sizes_are_the_eager_kernels checks the sizes asked for.)"""
+    rng = np.random.default_rng(7)
+    n_rows = limb_case['idx'].shape[0]
+    it, ip, rows = _cycle(ROW_CASES[name], ROW_CELLS)
+    assert rows == ROW_COUNTS[name]
+    # Every cell is on a crossing with a weight, so every bracket counts.
+    assert 4 * n_rows >= ROW_CELLS
+    lc = {**limb_case,
+          'prep': (jnp.asarray(it), jnp.asarray(rng.random(ROW_CELLS), jnp.float32), jnp.asarray(ip),
+                   jnp.asarray(rng.random(ROW_CELLS), jnp.float32),
+                   jnp.asarray(rng.uniform(-2.0, 0.0, ROW_CELLS), jnp.float32)),
+          'tav': jnp.asarray(rng.uniform(300.0, 3000.0, ROW_CELLS), jnp.float32),
+          'idx': jnp.asarray(np.arange(4 * n_rows).reshape(n_rows, 4) % ROW_CELLS, jnp.int32),
+          'wts': jnp.asarray(rng.uniform(0.5, 1.5, (n_rows, 4)), jnp.float32)}
+    kernel = limb_cuda.LimbKernel(lc['idx'], lc['wts'], lc['first'], lc['area2'], LIMB_NL, LIMB_NT,
+                                  NT_NODES * NP_NODES, jax.devices()[0])
+    try:
+        want = kernel.sums(lc['tab'], lc['prep'], lc['tav'], lc['pref'], lc['x0'], NW)
+        assert int(kernel.n_used.read(np.zeros(1, np.int32))[0]) == rows
+    finally:
+        kernel.close()
+    assert np.all(want > 0)
+    assert _same(_limb_ffi(lc, lc['tav'], lc['wts']), want)
+    assert _same(jax.jit(lambda t, w: _limb_ffi(lc, t, w))(lc['tav'], lc['wts']), want)
+
+    cc = _column_sample(rng, n_col=-(-ROW_CELLS // (COL_NLAT * COL_NTAU)))
+    shape = cc['ts'].shape
+    it, ip, _ = _cycle(ROW_CASES[name], int(np.prod(shape)))
+    cc['bracket'] = (jnp.asarray(it.reshape(shape)), jnp.asarray(ip.reshape(shape)), *cc['bracket'][2:])
+    args = (cc['bracket'], cc['dl'], cc['ts'], cc['tab'], cc['weight'], cc['real'], cc['solid'])
+    assert int(column_cuda._inputs(*args[:3], cc['tab'][2], cc['weight'], cc['real'], n_p=NP_NODES,
+                                   n_nodes=NT_NODES * NP_NODES)[4]) == rows
+    want = column_cuda.start(*args).result()
+    assert np.all(want > 0)
+    assert _same(_column_ffi(cc, cc['dl'], cc['ts']), want)
+    got = jax.jit(lambda d, t: _column_ffi(cc, d, t))(cc['dl'], cc['ts'])
+    np.testing.assert_allclose(got, want, rtol=JIT_FLUX_RTOL, atol=0.0)
+
+
+def test_ffi_launch_sizes_are_the_eager_kernels(limb_case, column_case, monkeypatch):
+    """Checks what sums_ffi and flux_ffi ask the launcher for: with their bytes per row and least bytes, a launch
+    of n rows gets _cuda.tile_bytes(n), the eager kernels' size, for every n up to the budget, and the budget's
+    size above it (where the kernels write NaN and stage nothing)."""
+    asked = []
+    launch = column_cuda._ffi.launch
+
+    def spy(kernel, *args, shared_count=None, **kwargs):
+        if shared_count is not None:
+            asked.append((kwargs['shared_bytes'], *shared_count[1:]))
+        return launch(kernel, *args, shared_count=shared_count, **kwargs)
+
+    monkeypatch.setattr(column_cuda._ffi, 'launch', spy)
     lc, cc = limb_case, column_case
-    for rows in (721, 722):
-        assert _same(_limb_ffi(lc, lc['tav'], lc['wts'], max_table_rows=rows),
-                     _limb_ffi(lc, lc['tav'], lc['wts'], max_table_rows=400))
-        assert _same(_column_ffi(cc, cc['dl'], cc['ts'], max_table_rows=rows),
-                     _column_ffi(cc, cc['dl'], cc['ts'], max_table_rows=400))
+    budget = 400
+    _limb_ffi(lc, lc['tav'], lc['wts'], max_table_rows=budget)
+    _column_ffi(cc, cc['dl'], cc['ts'], max_table_rows=budget)
+    assert len(asked) == 2
+    for (cap, per_row, least), lib in zip(asked, (limb_cuda, column_cuda)):
+        size = lambda n: _cuda.tile_bytes(n, lib._WAVE, lib._THREADS)
+        assert cap == size(budget)
+        assert all(min(max(n * per_row, least), cap) == size(min(n, budget)) for n in range(2 * budget))
 
 
-def test_column_workspaces_do_not_accumulate(column_case, monkeypatch):
+def test_column_workspaces_do_not_accumulate(column_case):
     """Checks that the idle workspace is one per device: a larger launch replaces it (freeing the old buffers),
     a smaller one reuses it, and a Pending dropped without result() gives its workspace back."""
     c = column_case
@@ -399,8 +475,7 @@ def test_column_workspaces_do_not_accumulate(column_case, monkeypatch):
         leftover.free()
 
     def run(ncol, take_result=True):
-        monkeypatch.setitem(globals(), 'COL_NCOL', ncol)
-        x = _column_sample(np.random.default_rng(ncol), c['tab'])
+        x = _column_sample(np.random.default_rng(ncol), c['tab'], n_col=ncol)
         pending = column_cuda.start(x['bracket'], x['dl'], x['ts'], x['tab'], x['weight'], x['real'], x['solid'])
         return pending.result() if take_result else pending
 

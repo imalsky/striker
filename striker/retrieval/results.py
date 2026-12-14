@@ -26,7 +26,7 @@ class Diagnostics(NamedTuple):
         may miss pairs), else 0.
       temperature_outside_range: int32, the cells whose temperature is
         outside Emission3D's temperature_range, or NaN. Its kernel path
-        sizes the table-row budget for that range, and a call over the
+        sets the table-row budget from that range, and a call over the
         budget gives NaN; the count can be nonzero without a NaN. 0 without
         a range and in Transmission3D.
     """

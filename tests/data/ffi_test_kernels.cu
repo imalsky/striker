@@ -28,3 +28,27 @@ extern "C" __global__ void accumulate(Pair p, int n, int scale) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) atomicAdd(p.out, p.a[i] * static_cast<float>(scale));
 }
+
+// count[0] = value[0], after a delay: a launch that sizes its shared memory
+// from count must wait for this write. count[1] is the delay loop's result
+// (a linear congruential sequence), which keeps the loop in the kernel.
+extern "C" __global__ void slow_count(const int* __restrict__ value,
+                                      int* __restrict__ count, int spins) {
+  unsigned x = static_cast<unsigned>(value[0]);
+  for (int i = 0; i < spins; ++i) x = x * 1664525u + 1013904223u;
+  count[1] = static_cast<int>(x);
+  count[0] = value[0];
+}
+
+// out = (the dynamic shared memory of this launch [bytes], tag[0]). count is
+// the operand the launcher sizes the memory from; the kernel does not read
+// it.
+extern "C" __global__ void shared_size(const int* __restrict__ count,
+                                       const int* __restrict__ tag,
+                                       int* __restrict__ out) {
+  if (threadIdx.x != 0) return;
+  unsigned bytes;
+  asm volatile("mov.u32 %0, %%dynamic_smem_size;" : "=r"(bytes));
+  out[0] = static_cast<int>(bytes);
+  out[1] = tag[0];
+}

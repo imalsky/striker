@@ -2,8 +2,9 @@
 
 A trivial kernel launched eagerly, under jit, under vmap (batched and shared
 operands, nested vmap, lax.map over vmap) and between jnp operations equals a
-jnp reference. These tests skip without a GPU. The build, cache and error
-tests need only g++ and run on the CPU backend too.
+jnp reference. A kernel that reports its own shared memory checks the size
+the launcher reads back from the device. These tests skip without a GPU. The
+build, cache and error tests need only g++ and run on the CPU backend too.
 """
 import pathlib
 import shutil
@@ -16,12 +17,19 @@ import pytest
 from striker.rt import _cuda, _ffi
 
 KERNELS = pathlib.Path(__file__).parent / 'data' / 'ffi_test_kernels.cu'
-NAMES = ('axpy', 'double_and_shift', 'accumulate')
+NAMES = ('axpy', 'double_and_shift', 'accumulate', 'slow_count',
+         'shared_size')
 N = 1000
 BLOCK = 256
 BATCH = 5
 # float32 sums in another order (atomics) differ by a few ulp.
 RTOL = 1e-5
+# Loop turns of slow_count: about 15 ms, far longer than the launcher takes to
+# reach the next launch.
+SPINS = 20_000_000
+# Shared memory of the size test: the most a launch may use, the bytes per
+# count and the least, all bytes.
+SIZE_CAP, SIZE_PER_COUNT, SIZE_FLOOR = 4096, 68, 512
 
 on_gpu = pytest.mark.skipif(
     jax.default_backend() != 'gpu' or not _cuda.nvrtc_available(),
@@ -143,6 +151,58 @@ def test_two_results_and_zeroed_outputs(kernels):
     _same(jax.jit(total)(a[0]), 3 * a[0].sum(keepdims=True))
 
 
+def _shared_size(kernels, value, tag, **launch):
+    """(the dynamic shared memory of a launch sized from a count, tag): the
+    count is value, which a slow kernel writes just before that launch."""
+    two = jax.ShapeDtypeStruct((2,), jnp.int32)
+    count, = _ffi.launch(kernels['slow_count'], (1,), (1,), (value,), (two,),
+                         scalars=(SPINS,))
+    launch = launch or dict(shared_bytes=SIZE_CAP,
+                            shared_count=(count, SIZE_PER_COUNT, SIZE_FLOOR))
+    return _ffi.launch(kernels['shared_size'], (1,), (32,), (count, tag),
+                       (two,), **launch)[0]
+
+
+@on_gpu
+def test_shared_memory_follows_a_count_read_from_the_device(kernels):
+    """Checks the size of each launch against max(count * bytes per count,
+    least), at most the cap: per batch element under vmap, for a count
+    shared by the batch, and call after call of one compiled program (a
+    count read before the slow kernel wrote it would be the call before's).
+    """
+    counts = np.asarray([3, 20, 0, 60, 61, 1000, -5, 8], np.int32)[:, None]
+    want = np.clip(np.maximum(counts[:, 0], 0) * SIZE_PER_COUNT, SIZE_FLOOR,
+                   SIZE_CAP)
+    assert len(set(want)) >= 5 and SIZE_FLOOR in want and SIZE_CAP in want
+    tags = np.arange(100, 100 + len(counts), dtype=np.int32)[:, None]
+    f = lambda value, tag: _shared_size(kernels, value, tag)
+    got = np.asarray(jax.jit(jax.vmap(f))(counts, tags))
+    assert np.array_equal(got, np.stack([want, tags[:, 0]], axis=1))
+    one = jax.jit(f)
+    for i in reversed(range(len(counts))):
+        assert tuple(one(counts[i], tags[i])) == (want[i], tags[i, 0])
+    assert tuple(f(counts[1], tags[1])) == (want[1], tags[1, 0])
+    # One count for the whole batch.
+    got = np.asarray(jax.jit(jax.vmap(f, in_axes=(None, 0)))(counts[1], tags))
+    assert np.array_equal(got[:, 0], np.full(len(tags), want[1]))
+    assert np.array_equal(got[:, 1], tags[:, 0])
+    # Two batch dimensions, the count on the outer one only, then on the
+    # inner one only: each launch reads its own element's count.
+    grid = np.arange(200, 200 + 3 * len(counts),
+                     dtype=np.int32).reshape(3, len(counts), 1)
+    outer = jax.vmap(jax.vmap(f, in_axes=(None, 0)), in_axes=(0, 0))
+    got = np.asarray(jax.jit(outer)(counts[:3], grid))
+    assert np.array_equal(got[..., 0], np.repeat(want[:3, None], 8, axis=1))
+    assert np.array_equal(got[..., 1], grid[..., 0])
+    inner = jax.vmap(jax.vmap(f, in_axes=(0, 0)), in_axes=(None, 0))
+    got = np.asarray(jax.jit(inner)(counts, grid))
+    assert np.array_equal(got[..., 0], np.repeat(want[None], 3, axis=0))
+    assert np.array_equal(got[..., 1], grid[..., 0])
+    # Without a count, the launch has what shared_bytes says.
+    fixed = _shared_size(kernels, counts[0], tags[0], shared_bytes=SIZE_CAP)
+    assert tuple(fixed) == (SIZE_CAP, tags[0, 0])
+
+
 def _raw_call(spec, operands, **attrs):
     """A call of the registered handler with attributes as given."""
     return jax.ffi.ffi_call(_ffi.TARGET, spec)(*operands, **attrs)
@@ -166,6 +226,10 @@ def test_handler_rejects_bad_attributes(kernels):
         'scalars is not comma-separated integers': {'scalars': '12x'},
         'gx is 0, outside': {'gx': 0},
         'smem is -1, outside': {'smem': -1},
+        'smem_operand is -2, must be': {'smem_operand': -2},
+        'smem_operand 3 is not an operand': {'smem_operand': 3},
+        'smem_operand 1 is not an int32 operand': {'smem_operand': 1},
+        'smem_floor is -1: both must be': {'smem_floor': -1},
     }
     for message, change in bad.items():
         with pytest.raises(jax.errors.JaxRuntimeError, match=message):
@@ -192,6 +256,22 @@ def test_launch_rejects_bad_arguments(kernels):
         _ffi.launch(fn, (1,), (BLOCK,), (x,), ())
     with pytest.raises(ValueError, match='does not fit an int32'):
         _ffi.launch(fn, (1,), (BLOCK,), (x,), spec, scalars=(2**31,))
+    count = jnp.ones(1, jnp.int32)
+    sized = lambda operands, shared_count, shared_bytes=64: _ffi.launch(
+        fn, (1,), (BLOCK,), operands, spec, shared_bytes=shared_bytes,
+        shared_count=shared_count)
+    with pytest.raises(ValueError, match='shared_count has 2 entries'):
+        sized((x, count), (count, 4))
+    with pytest.raises(ValueError, match='count is operand none'):
+        sized((x,), (count, 4, 0))
+    with pytest.raises(ValueError, match=r'count is operand \[0, 1\]'):
+        sized((count, count), (count, 4, 0))
+    with pytest.raises(ValueError, match='it must be int32'):
+        sized((x,), (x, 4, 0))
+    with pytest.raises(ValueError, match='both must be >= 0'):
+        sized((x, count), (count, -4, 0))
+    with pytest.raises(ValueError, match='shared_count needs shared_bytes'):
+        sized((x, count), (count, 4, 0), shared_bytes=0)
 
 
 @needs_gxx

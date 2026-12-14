@@ -412,12 +412,12 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     the default; under a default device that is not a GPU this raises
     Unsupported, even if the table is on a GPU.
 
-    A jit program cannot read how many table rows the call uses before it
-    sizes the kernels' shared memory, so it is sized for max_table_rows. If
-    the call uses more rows, every sum is NaN (nothing else can signal it
-    in jit). Shared memory sets the speed: the whole table (the default)
-    runs 2.7x slower than the rows a call uses (production grid, RTX 6000
-    Ada).
+    Shared memory sets the speed (the whole table's is 2.7x slower than
+    that of the rows a call uses; production grid, RTX 6000 Ada), so the
+    launcher reads the count of rows the call uses back from the device and
+    sizes each launch for it (_ffi.launch, shared_count). max_table_rows is
+    only the limit: if the call uses more rows, every sum is NaN (nothing
+    else can signal it in jit).
 
     Args:
         tab: (nT, nP, nw_pad) float32 log10 kappa table on the device.
@@ -436,7 +436,7 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             row's first ray's (Transit3D._limb_geometry). Fixed: it shapes
             the program.
         max_table_rows: Most table rows (of nT x nP) a call may use; None:
-            all of them.
+            all of them. It must fit in a block's shared memory.
 
     Returns:
         (nw,) float64 sum over the limb rays of I * (projected area) /
@@ -515,7 +515,9 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
         fn['limb_partial'], (-(-nw // _WAVE), blocks), (_THREADS,),
         (tab, rows, heads, slots, plan.steps, area, pref, x0, b_max, n_used),
         (jax.ShapeDtypeStruct((blocks, nw), jnp.float64),),
-        scalars=(n_rays, nw, nw_pad, max_rows), shared_bytes=smem)
+        scalars=(n_rays, nw, nw_pad, max_rows), shared_bytes=smem,
+        shared_count=(n_used, _cuda.tile_row_bytes(_WAVE),
+                      _cuda.tile_bytes(0, _WAVE, _THREADS)))
     total, = _ffi.launch(
         fn['limb_reduce'], (-(-nw // _REDUCE_THREADS),), (_REDUCE_THREADS,),
         (partial,), (jax.ShapeDtypeStruct((nw,), jnp.float64),),

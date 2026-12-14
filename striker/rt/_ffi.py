@@ -226,6 +226,7 @@ def launch(kernel,
            *,
            scalars=(),
            shared_bytes=0,
+           shared_count=None,
            zero_outputs=False):
     """Runs a CUDA kernel as an XLA custom call, usable in jit and vmap.
 
@@ -267,6 +268,15 @@ def launch(kernel,
         shared_bytes: Dynamic shared memory per block, bytes. Where the
             kernel's static and dynamic shared memory together exceed
             48 KiB, the kernel needs _cuda.Module.allow_shared first.
+        shared_count: None, or (count, bytes_per_count, min_bytes), count
+            being one of the operands: an int32 array whose first value an
+            earlier operation of the program has written. The handler reads it
+            back from the device (once per batch element) and launches with
+            max(count * bytes_per_count, min_bytes) bytes of dynamic shared
+            memory, at most shared_bytes. A kernel that fills its shared
+            memory from data then gets blocks no larger than a call needs,
+            and more of them run at once. The read waits for the kernels
+            before it, so use it once per call, not in an inner loop.
         zero_outputs: Set every result to zero bytes before each launch
             sequence (once per call, not per batch element).
 
@@ -274,7 +284,8 @@ def launch(kernel,
         Tuple of the results, one array per entry of result_shape_dtypes.
 
     Raises:
-        ValueError: A bad kernel, grid, block, scalar or result list.
+        ValueError: A bad kernel, grid, block, scalar, result list or
+            shared_count.
         FFIError: The handler could not be built or registered, or JAX has
             no CUDA backend.
     """
@@ -292,6 +303,8 @@ def launch(kernel,
     shared_bytes = operator.index(shared_bytes)
     if shared_bytes < 0:
         raise ValueError(f'shared_bytes is {shared_bytes}, must be >= 0')
+    count_operand, count_bytes, count_floor = _shared_count(
+        shared_count, operands, shared_bytes)
     ranks = [np.ndim(x) for x in operands] + [len(r.shape) for r in results]
     attrs = dict(function=function,
                  gx=gx,
@@ -301,10 +314,46 @@ def launch(kernel,
                  by=by,
                  bz=bz,
                  smem=shared_bytes,
+                 smem_operand=count_operand,
+                 smem_per_count=count_bytes,
+                 smem_floor=count_floor,
                  zero_outputs=int(bool(zero_outputs)),
                  scalars=','.join(map(str, scalars)),
                  ranks=','.join(map(str, ranks)))
     return tuple(_call(results, operands, attrs))
+
+
+def _shared_count(shared_count, operands, shared_bytes):
+    """launch's shared_count as the handler's attributes: the count's place
+    among the operands (-1 for None), the bytes per count and the least
+    bytes."""
+    if shared_count is None:
+        return -1, 0, 0
+    if len(shared_count) != 3:
+        raise ValueError(
+            f'shared_count has {len(shared_count)} entries: it must be '
+            '(count, bytes_per_count, min_bytes)')
+    count, per_count, floor = shared_count
+    per_count, floor = operator.index(per_count), operator.index(floor)
+    where = [i for i, x in enumerate(operands) if x is count]
+    if len(where) != 1:
+        raise ValueError(
+            f"shared_count's count is operand {where or 'none'}: it must be "
+            'one of the operands (the same array object), once')
+    dtype = getattr(count, 'dtype', None)
+    if dtype != np.int32 or 0 in np.shape(count):
+        raise ValueError(
+            f"shared_count's count has dtype {dtype} and shape "
+            f'{np.shape(count)}: it must be int32 with at least one value')
+    if per_count < 0 or floor < 0:
+        raise ValueError(
+            f'shared_count has bytes_per_count {per_count} and min_bytes '
+            f'{floor}: both must be >= 0')
+    if shared_bytes == 0:
+        raise ValueError(
+            'shared_count needs shared_bytes, the most shared memory a '
+            'launch may use, and it is 0')
+    return where[0], per_count, floor
 
 
 def _call(results, operands, attrs):

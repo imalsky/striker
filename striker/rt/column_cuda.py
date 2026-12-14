@@ -256,12 +256,12 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
     the default; under a default device that is not a GPU this raises
     Unsupported, even if the table is on a GPU.
 
-    A jit program cannot read how many table rows the columns use before it
-    sizes the kernels' shared memory, so it is sized for max_table_rows. If
-    the columns use more rows, every flux is NaN (nothing else can signal it
-    in jit). Shared memory sets the speed: the whole table (the default)
-    runs 1.9x slower than the rows a call uses (production grid, RTX 6000
-    Ada).
+    Shared memory sets the speed (the whole table's is 1.9x slower than
+    that of the rows a call uses; production grid, RTX 6000 Ada), so the
+    launcher reads the count of rows the columns use back from the device
+    and sizes each launch for it (_ffi.launch, shared_count).
+    max_table_rows is only the limit: if the columns use more rows, every
+    flux is NaN (nothing else can signal it in jit).
 
     Args:
         bracket: emission._pair_lookup of the cells: T and log P bracket
@@ -275,7 +275,7 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
             ncol) disc weights, which are real (ncol,), and the weights'
             sum.
         max_table_rows: Most table rows (of nT x nP) a call may use; None:
-            all of them.
+            all of them. It must fit in a block's shared memory.
 
     Returns:
         (nw,) float64 emission.visible_flux of the column intensities,
@@ -323,7 +323,9 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
         mod.fn['column_partial'], (-(-nw // _WAVE), n_blocks), (_THREADS,),
         (tab[3], rows, corner, cell, iface, disc_weight, scale, x0, n_used),
         (jax.ShapeDtypeStruct((n_blocks, nw), jnp.float64),),
-        scalars=(ncol, ntau, nw, nw, max_rows), shared_bytes=smem)
+        scalars=(ncol, ntau, nw, nw, max_rows), shared_bytes=smem,
+        shared_count=(n_used, _cuda.tile_row_bytes(_WAVE),
+                      _cuda.tile_bytes(0, _WAVE, _THREADS)))
     total, = _ffi.launch(
         mod.fn['column_reduce'], (-(-nw // _REDUCE_THREADS),),
         (_REDUCE_THREADS,), (partial,),

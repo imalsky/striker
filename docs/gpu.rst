@@ -88,8 +88,9 @@ Retrieval models
 ``model`` with ``abundances`` or ``cloud_top_pa`` takes the JAX path.
 
 The section "CUDA kernels" of :doc:`retrievals` says which models and calls
-take the JAX path instead, and how the kernels' shared memory is sized:
-``temperature_range`` and ``max_table_rows`` set the budget of table rows.
+take the JAX path instead, and how the kernels' shared memory is sized: each
+launch for the table rows the call uses, up to the budget that
+``temperature_range`` and ``max_table_rows`` set.
 
 Requirements
 ------------
@@ -151,8 +152,12 @@ Limits
 - The kernels are tested on one GPU.
 - The Pallas column kernel uses JAX's Triton backend, which JAX has
   deprecated. It must be ported before JAX removes that backend.
-- ``Emission3D``'s kernel path sizes its shared memory for ``max_table_rows``
-  table rows. With ``temperature_range``, that is every pressure node at the
-  temperature nodes that bracket the range. Without it, it is every row of
-  the table. A call that uses more rows gives NaN for every flux.
+- ``Emission3D``'s kernel path allows a call at most ``max_table_rows``
+  table rows, which must fit in a block's shared memory. With
+  ``temperature_range``, that is every pressure node at the temperature nodes
+  that bracket the range. Without it, it is every row of the table. A call
+  that uses more rows gives NaN for every flux.
   ``temperature_outside_range`` counts the cells that leave the range.
+- The launcher reads the count of rows a call uses back from the device, to
+  size the launch. It waits for the kernels before it, so it cannot be part
+  of a CUDA graph.
