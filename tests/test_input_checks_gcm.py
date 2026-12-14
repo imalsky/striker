@@ -8,6 +8,7 @@ fake RM run directory for read_rm.
 import dataclasses
 import logging
 
+import jax
 import numpy as np
 import pytest
 
@@ -511,7 +512,6 @@ def test_hydrostatic_columns_refuse_p_ref_outside_the_columns():
     It was clamped to the nearest end level: z = 0 then sat at the column's
     end without a word. A traced call cannot be checked and keeps the clamp.
     """
-    jax = pytest.importorskip('jax')
     P = np.broadcast_to(np.logspace(1, 7, 12), (2, 3, 12)).copy()
     T = np.full(P.shape, 1000.0)
     kw = dict(gravity=8.0)
