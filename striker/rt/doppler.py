@@ -21,11 +21,6 @@ SECONDS_PER_DAY = 86400.0
 MAX_SPEED_FRACTION = 0.01
 # Line-of-sight speeds above this [m/s] get a warning (unit hint).
 PLAUSIBLE_SPEED = 20e3
-# Rotation rates above this [rad/s] (periods under ~1.7 hours) get a
-# warning: a period passed as a rate? (In utils.checks, which the readers
-# share.)
-PLAUSIBLE_OMEGA = checks.PLAUSIBLE_OMEGA
-warn_if_omega_implausible = checks.warn_if_omega_implausible
 # Rotation periods above this [days] get a warning (not in days?).
 PLAUSIBLE_PERIOD_DAYS = 1000.0
 
@@ -88,7 +83,7 @@ def rotation_period_from_omega(omega):
         raise ValueError('the rotation rate omega (atmosphere.meta["omega"]) '
                          f'must be a finite, positive number [rad/s], not '
                          f'{omega!r}; or pass rotation_period_days')
-    warn_if_omega_implausible(omega)
+    checks.warn_if_omega_implausible(omega)
     return 2 * np.pi / omega / SECONDS_PER_DAY
 
 
