@@ -22,7 +22,7 @@ import threading
 
 LOGGER_NAME = 'striker'
 # striker's default level: INFO, unless a configured root logger is higher
-# (see the module docstring).
+# (see docs/settings.rst, "Logging").
 AUTO_INFO = logging.INFO - 1
 # warn_once remembers at most this many messages (the least recently shown
 # are forgotten first), so messages with changing numbers can't grow it
@@ -198,8 +198,8 @@ def _as_level(level):
         ValueError: If level is not a known level name or such an int.
     """
     if isinstance(level, str):
-        # logging.getLevelName maps a known name to its int (Python 3.10
-        # has no getLevelNamesMapping).
+        # logging.getLevelName maps a known name to its int, and any other
+        # string to a string.
         value = logging.getLevelName(level.strip().upper())
         if not isinstance(value, int):
             raise ValueError(f'unknown log level {level!r}; use DEBUG, INFO, '
