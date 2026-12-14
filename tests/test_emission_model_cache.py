@@ -90,7 +90,7 @@ def _one_phase_groups(monkeypatch):
     on a large grid)."""
     monkeypatch.setattr(
         emission_lib, '_phase_groups',
-        lambda atm_, r_planet, phases, *a, **k: [
+        lambda atm_, phases, *a, **k: [
             np.array([i]) for i in range(np.size(phases))
         ])
 

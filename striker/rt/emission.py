@@ -239,13 +239,11 @@ def _limb_doppler(opacity, doppler_kw):
 
 
 def _phase_groups(atmosphere,
-                  r_planet,
                   phases,
                   budget,
                   dtype,
                   nw,
                   limb,
-                  radii=False,
                   doppler=False):
     """Splits phases into consecutive groups whose models fit the budget.
 
@@ -253,14 +251,12 @@ def _phase_groups(atmosphere,
     (exact; it serves both the optical depths and the limb rays), building
     one phase's layout and a batch of wavelengths (on at most every
     column's pairs), within budget, with a quarter of it left for the limb
-    kernel (if limb). radii (whether the optical depths are needed too)
-    doesn't change it. doppler: the layout then also holds each crossing's
+    kernel (if limb). doppler: the layout then also holds each crossing's
     longitude.
 
     Returns:
         A list of index arrays.
     """
-    del radii, r_planet
     lat, lon = np.asarray(atmosphere.lat, float), np.asarray(atmosphere.lon,
                                                              float)
     z = np.asarray(atmosphere.z, float)
@@ -384,13 +380,11 @@ def _emitting_geometry(atmosphere,
                     table=table_key if table_key is not None else
                     _table_fingerprint(opacity))
     groups = _phase_groups(atmosphere,
-                           r_planet,
                            phases,
                            budget,
                            dtype,
                            nw,
                            limb,
-                           radii=radii_too,
                            doppler=bool(tkw.get('doppler')))
     out = []
     todo = list(groups)

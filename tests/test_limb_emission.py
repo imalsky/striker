@@ -143,8 +143,8 @@ def test_phase_groups_give_the_same_phase_curve(small_rays):
     budget = (fast_transit._FIXED_GB + fast_transit._BUILD_COPIES * per_phase +
               4.5 * per_phase + batch / 1e9) / 0.75
     # pylint: disable-next=protected-access
-    groups = emission_lib._phase_groups(atm, atm.meta['r_bottom'], phases,
-                                        budget, np.float32, 3, True)
+    groups = emission_lib._phase_groups(atm, phases, budget,
+                                        np.float32, 3, True)
     assert len(groups) > 1
     np.testing.assert_array_equal(np.concatenate(groups), np.arange(8))
     many = emission_lib._emitting_geometry(  # pylint: disable=protected-access
