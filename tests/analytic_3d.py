@@ -6,8 +6,7 @@ P = P_bottom exp(-z / H(lat, lon)); the opacity is gray, kappa = sigma P /
 (k T), stored as an exact OpacityTable. The reference shares no geometry
 code with striker: it integrates kappa along straight lines of sight
 through the analytic field (no grid, no latitude bands), with the
-sub-observer longitude at 180 - phase. Adapted from the round-3 red-team
-review's phase_truth.py.
+sub-observer longitude at 180 - phase.
 """
 import numpy as np
 

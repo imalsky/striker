@@ -234,7 +234,7 @@ def test_set_level_during_another_threads_quiet_sticks():
 
 @pytest.mark.usefixtures('_restore_level')
 def test_other_threads_warnings_get_through_a_quiet():
-    """Case E (LG-2): quiet hides only its own thread's messages."""
+    """Quiet hides only its own thread's messages."""
     finish = _quiet_in_thread()
     try:
         with _caught() as h:
@@ -315,7 +315,7 @@ def test_lowered_level_doesnt_leak_to_other_threads():
 
 @pytest.mark.usefixtures('_restore_level')
 def test_emission_shows_its_own_budget_warnings():
-    """LG-3: the internal model's budget warnings aren't quieted."""
+    """The internal model's budget warnings aren't quieted."""
     lam = np.logspace(np.log10(1e-6), np.log10(5e-6), 20)
     opac = ae.opacity_table(8.7e-30, lam)
     atm = ae.atmosphere(8, 16, 24, lambda la, lo, z: 1200.0 + 0 * la, 4e6)
@@ -331,7 +331,7 @@ def test_emission_shows_its_own_budget_warnings():
 
 @pytest.mark.usefixtures('_restore_level')
 def test_verbose_false_logs_no_info():
-    """LG-4: no INFO line per call with verbose=False (Doppler trim)."""
+    """No INFO line per call with verbose=False (Doppler trim)."""
     lam = np.logspace(np.log10(1e-6), np.log10(5e-6), 40)
     opac = ae.opacity_table(8.7e-30, lam)
     atm = ae.atmosphere(8, 16, 20, lambda la, lo, z: 1200.0 + 0 * la, 4e6)
@@ -343,7 +343,7 @@ def test_verbose_false_logs_no_info():
 
 @pytest.mark.usefixtures('_restore_level')
 def test_once_keys_rewarn_when_worse_and_the_registry_is_capped(monkeypatch):
-    """LG-5: a materially worse case warns again; the registry is an LRU."""
+    """A materially worse case warns again; the registry is an LRU."""
     probe = log.get_logger('probe_once')
     with _caught(probe) as h:
         for n in (3, 5, 9, 40, 41, 900):
@@ -359,7 +359,7 @@ def test_once_keys_rewarn_when_worse_and_the_registry_is_capped(monkeypatch):
 
 @pytest.mark.usefixtures('_restore_level')
 def test_root_level_is_respected_until_set_level(monkeypatch):
-    """LG-6: basicConfig(level=WARNING) hides striker's INFO lines."""
+    """BasicConfig(level=WARNING) hides striker's INFO lines."""
     root = logging.getLogger()
     probe = log.get_logger('probe_root')
     monkeypatch.setattr(root, 'level', logging.WARNING)
@@ -374,7 +374,7 @@ def test_root_level_is_respected_until_set_level(monkeypatch):
 
 @pytest.mark.usefixtures('_restore_level')
 def test_warn_once_names_its_caller_and_keeps_args():
-    """LG-7: funcName / pathname are the caller's; msg and args kept."""
+    """FuncName / pathname are the caller's; msg and args kept."""
     probe = log.get_logger('probe_caller')
 
     def caller():
@@ -390,7 +390,7 @@ def test_warn_once_names_its_caller_and_keeps_args():
 
 @pytest.mark.usefixtures('_restore_level')
 def test_bad_format_args_dont_raise():
-    """LG-11: a placeholder mismatch, or a dict argument, doesn't raise."""
+    """A placeholder mismatch, or a dict argument, doesn't raise."""
     probe = log.get_logger('probe_fmt')
     probe.propagate = False  # (pytest's own handler fails a bad record)
     try:
@@ -405,7 +405,7 @@ def test_bad_format_args_dont_raise():
 
 @pytest.mark.usefixtures('_restore_level')
 def test_default_handler_uses_the_current_stderr_and_yields():
-    """LG-8 / LG-9: stderr looked up at emit time; quiet beside a user
+    """Stderr looked up at emit time; quiet beside a user
     handler; loud when 'striker' doesn't propagate."""
     (handler,) = [h for h in S.handlers if getattr(h, '_striker_default',
                                                    False)]

@@ -62,7 +62,7 @@ def _brute_limb(m, T, P):
         wts = np.asarray(wts, float)
         wsum = wts.sum(-1)
         # The gas's kappa blended between the crossing's cells in log
-        # kappa (round 8), times the crossing's path length.
+        # kappa, times the crossing's path length.
         what = np.where(wsum[:, None] > 0,
                         wts / np.where(wsum > 0, wsum, 1)[:, None], 0.0)
         dtau = wsum[:, None] * np.exp(
@@ -590,8 +590,8 @@ def _limb_sum(nz, p_deck_bar, phase=0.0):
 ])
 def test_limb_deck_surface_at_coarse_levels(p_deck_bar, phase, tol):
     """The surface a limb ray meets emits at the temperature where it
-    meets it, and the annulus straddling the deck's top is split there
-    (red-team LM-3). Against 240 levels, at 30 levels: a 1 bar deck within
+    meets it, and the annulus straddling the deck's top is split there.
+    Against 240 levels, at 30 levels: a 1 bar deck within
     1.4% / 0.5% (phase 0 / 180; it was +8.2% / -2.7% with the deck at the
     first level below it), a deck above the top within 2.5% / 0.2% (was
     +11.8% / -5.4%)."""

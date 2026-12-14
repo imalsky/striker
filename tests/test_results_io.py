@@ -209,7 +209,7 @@ def test_band_t_star_from_meta_string_and_ascending():
 
 
 def test_save_refuses_inconsistent_shapes(tmp_path):
-    # Round 9: inconsistent shapes are refused at construction already.
+    # Inconsistent shapes are refused at construction already.
     with pytest.raises(ValueError, match='depth_ppm'):
         results.Spectrum(np.arange(2.0), np.ones(1))
     with pytest.raises(ValueError, match='pressure_bar'):
@@ -219,7 +219,7 @@ def test_save_refuses_inconsistent_shapes(tmp_path):
 
 
 def test_save_refuses_string_arrays(tmp_path):
-    # Round 11: non-numeric fields are refused at construction already.
+    # Non-numeric fields are refused at construction already.
     with pytest.raises(ValueError, match='real numbers'):
         results.Spectrum(np.array(['a', 'b']), np.ones(2))
     assert not list(tmp_path.iterdir())

@@ -121,7 +121,7 @@ def line():
                                      2 * np.pi * R0 / 3000.0 / 86400.0),
                                 dict(rotation=False)])
 def test_one_column_doppler_matches_raystrike(line, kw):
-    """PH-1: one longitude column gives both limbs' shifts, as raystrike
+    """One longitude column gives both limbs' shifts, as raystrike
     (which interpolates the winds, then projects); before, a column at lon
     0 gave no shift and one at 90 the same sign on both limbs."""
     u = 0.0 if 'wind' in kw else 1500.0
@@ -141,7 +141,7 @@ def test_one_column_doppler_matches_raystrike(line, kw):
 
 
 def test_doppler_does_not_depend_on_how_many_columns_store_it(line):
-    """PH-2: the same (longitude-uniform) atmosphere on 1, 4 or 64 columns
+    """The same (longitude-uniform) atmosphere on 1, 4 or 64 columns
     gives the same Doppler spectrum (coarse columns were biased low)."""
     kw = dict(doppler=True, wind=False, verbose=False, dtype=np.float64,
               rotation_period_days=2 * np.pi * R0 / 3000.0 / 86400.0,
@@ -185,7 +185,7 @@ def test_shift_indexing_is_exact(line, blend, monkeypatch):
 
 
 def test_limb_emission_doppler_does_not_depend_on_the_columns(line):
-    """PH-1 in the limb emission kernel: one column = 16 columns."""
+    """In the limb emission kernel, one column = 16 columns."""
     p_rot = 2 * np.pi * R0 / 3000.0 / 86400.0
     out = []
     for lon in ([0.0], np.arange(16) * 22.5):
@@ -265,7 +265,7 @@ def _records(fn):
 ])
 def test_c_convention_doppler_warns_away_from_phase_zero(line, kw, phase,
                                                          warns):
-    """PH-3: the C projection is right only at phase 0."""
+    """The C projection is right only at phase 0."""
     msgs = _records(lambda: spectra.transmission(
         _atm(np.arange(8) * 45.0, u=1000.0), line, R_STAR, phase=phase,
         doppler=True, rotation=False, verbose=False, **kw))
@@ -273,7 +273,7 @@ def test_c_convention_doppler_warns_away_from_phase_zero(line, kw, phase,
 
 
 def test_single_wavelength_doppler_says_why(line):
-    """PH-4: a one-wavelength table can't be Doppler-shifted."""
+    """A one-wavelength table can't be Doppler-shifted."""
     one = opacity.OpacityTable(line.temperatures, line.pressures,
                                line.lambdas[60:61],
                                line.log10_kappa[..., 60:61])
@@ -284,7 +284,7 @@ def test_single_wavelength_doppler_says_why(line):
 
 
 def test_no_motion_trims_no_edge_pixels(line):
-    """PH-4: doppler with zero velocities drops nothing (as raystrike)."""
+    """Doppler with zero velocities drops nothing (as raystrike)."""
     s = spectra.transmission(_atm(np.arange(8) * 45.0), line, R_STAR,
                              doppler=True, rotation=False, verbose=False)
     assert s.meta['doppler_edge_pixels_trimmed'] == [0, 0]
@@ -316,7 +316,7 @@ def test_thick_top_rewarns_for_a_much_thicker_top():
 
 
 def test_budget_warning_names_the_padding(line, caplog):
-    """TU-4: the over-budget warning says what costs the memory (the
+    """The over-budget warning says what costs the memory (the
     Doppler padding per batch) and what budget would do."""
     atm = _atm(np.arange(8) * 45.0, u=2000.0)
     m = spectra.TransmissionModel(atm, line, R_STAR, doppler=True,
@@ -334,7 +334,7 @@ def test_budget_warning_names_the_padding(line, caplog):
 
 
 def test_clouds_none_uses_the_atmospheres_own(line):
-    """TU-6: clouds=None uses atm.clouds; [] or False turns them off."""
+    """Clouds=None uses atm.clouds; [] or False turns them off."""
     atm = _atm(np.arange(8) * 45.0)
     clear = spectra.transmission(atm, line, R_STAR, verbose=False).depth_ppm
     # (High enough to show above the gas: its top is near 1e-8 bar.)

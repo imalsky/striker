@@ -447,7 +447,7 @@ def test_from_prt_logs_cia_coverage_narrow_grids_and_respects_verbose(
 
 
 def test_from_prt_stays_near_its_memory_budget(tmp_path):
-    """OL-5: an off-grid species (interpolated) within ~1.3x the budget."""
+    """An off-grid species (interpolated) within ~1.3x the budget."""
     rng = np.random.default_rng(1)
     wn = np.sort(1e4 / (2.0 * np.exp(np.arange(4000) / 1e4)))
     t = np.linspace(300.0, 3000.0, 10)

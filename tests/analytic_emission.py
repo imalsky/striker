@@ -1,8 +1,7 @@
 """Analytic atmospheres with exact gray opacities, for emission tests.
 
 Each column is hydrostatic for its own temperature profile, and the opacity
-is gray, kappa = sigma P / (k T) (an exact OpacityTable). Adapted from the
-round-4 red-team review's emis_lib.py.
+is gray, kappa = sigma P / (k T) (an exact OpacityTable).
 """
 import numpy as np
 

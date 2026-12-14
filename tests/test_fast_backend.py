@@ -257,7 +257,7 @@ def test_state_blend_is_validated_and_recorded(coarse_day_night):
 
 def test_state_blend_follows_a_condensation_step():
     """kappa / 1e4 below 1000 K: the geometric mean collapses toward the
-    cold cell and is biased low (red-team EN-1); interpolating the state,
+    cold cell and is biased low; interpolating the state,
     as the brute force does, is not."""
     atm = a3.atmosphere(16, 32, 40, **_KW)
     tab = _step_table()
@@ -523,7 +523,7 @@ def test_lon_step_splits_array_clouds_without_bias(blob_setup):
     At phase 7.5 the east limb centre is lon 82.5, half-way between the GCM
     columns 75 and 90 and on a lon_step=5 column: the old nearest-column map
     (ties to the lower column) gave that column to 75 only, so the two
-    blobs differed (red-team NC-4).
+    blobs differed.
     """
     atm, opac = blob_setup
     lon = np.asarray(atm.lon)

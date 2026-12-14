@@ -192,7 +192,7 @@ def test_strided_tables_hash_like_their_contiguous_copy():
 
 
 def test_a_table_edited_during_the_build_is_not_cached(small, monkeypatch):
-    """NC-2: the model isn't cached under a fingerprint that went stale."""
+    """The model isn't cached under a fingerprint that went stale."""
     atm, opac = small
     emission_lib.clear_model_cache()
     calls = iter(range(1000))

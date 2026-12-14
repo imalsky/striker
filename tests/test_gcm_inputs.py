@@ -272,8 +272,8 @@ def _radius_at(atm, p_pa):
 @pytest.mark.parametrize('dT', [300.0, -200.0])
 def test_rebuild_matches_a_reread_gcm(tmp_path, vary_gravity, dT):
     """with_temperature(T + dT) puts the isobars where re-reading a GCM run
-    with T + dT does (before round 10 the grid's bottom stayed put: the
-    tutorial's transit depths were 240-470 ppm off)."""
+    with T + dT does (a grid bottom that stayed put put the tutorial's
+    transit depths 240-470 ppm off)."""
     T = tic._rm_temperature()
     kw = dict(vary_gravity=vary_gravity, n_levels=40)
     base = tic._read_rm(tic._rm_run(tmp_path / 'a', T=T), **kw)
@@ -290,7 +290,8 @@ def test_rebuild_matches_a_reread_gcm(tmp_path, vary_gravity, dT):
 
 @pytest.mark.usefixtures('_fresh_warnings')
 def test_rebuild_does_not_depend_on_the_grid_bottom(tmp_path):
-    """The red team's +232 / -150 ppm between p_bottom_bar 10 and 1."""
+    """The rebuilt depths do not move between p_bottom_bar 10 and 1 (a
+    rebuild tied to the grid bottom moved them +232 / -150 ppm)."""
     run = tic._rm_run(tmp_path / 'a')
     deep = tic._read_rm(run, p_bottom_bar=10.0).with_temperature(
         lambda t: t + 300.0)
