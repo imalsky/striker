@@ -2,9 +2,9 @@
 
 The (column, level) pairs a ray can reach are fixed when a model is built
 (pair_superset). The path weights and the level geometry are functions of
-the call's level altitudes. The scheme is fast_transit's shell='linear':
+the call's level altitudes. The scheme is the forward code's shell='linear':
 kappa at the levels, linear in radius between them, chords integrated
-exactly, trapezoid in r^2 over the disc (fast_transit.limb_weights_levels).
+exactly, trapezoid in r^2 over the disc (rt.geometry.limb_weights_levels).
 See docs/retrievals.rst.
 """
 from typing import NamedTuple
@@ -12,8 +12,8 @@ from typing import NamedTuple
 import jax.numpy as jnp
 import numpy as np
 
-# The level geometry is fast_transit's own: one copy for both backends.
-from striker.rt.fast_transit import (
+# The level geometry is rt.geometry's own: one copy for both backends.
+from striker.rt.geometry import (
     latitude_band_widths,
     level_geometry,
     limb_centers,
@@ -156,7 +156,7 @@ def pair_superset(lat, lon, dlon, n_levels, zmax_ratio, phases_deg):
 def column_weight(lon, column, target):
     """Linear-interpolation weight of longitude columns at target longitudes.
 
-    This is fast_transit.lon_bracket's weights, spread over the pair axis.
+    This is rt.geometry.lon_bracket's weights, spread over the pair axis.
 
     Args:
       lon: (nlon,) uniform periodic longitude grid [deg].

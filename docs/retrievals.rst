@@ -165,11 +165,11 @@ toy ultra-hot Jupiter, 30 levels gave 0.7% of the line
 signal, where the C code's scheme needed more than 120 levels for the same
 accuracy.
 
-The level geometry is :func:`striker.rt.fast_transit.level_geometry`. The
-disc weights are :func:`striker.rt.fast_transit.limb_weights_levels`, which
+The level geometry is :func:`striker.rt.geometry.level_geometry`. The
+disc weights are :func:`striker.rt.geometry.limb_weights_levels`, which
 runs on traced JAX input as well as on host arrays. A test checks that the two
 give bitwise equal numbers. The longitude weights of the rays are the ones of
-:func:`striker.rt.fast_transit.lon_bracket`.
+:func:`striker.rt.geometry.lon_bracket`.
 
 Doppler shifts across phases
 ----------------------------

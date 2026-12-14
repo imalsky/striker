@@ -19,6 +19,7 @@ from striker.retrieval import emission_doppler
 from striker.retrieval import geometry as retrieval_geometry
 from striker.rt import emission as forward
 from striker.rt import fast_transit
+from striker.rt import geometry as rt_geometry
 
 __all__ = ['Limb', 'LimbCrossings']
 
@@ -74,7 +75,7 @@ class Limb:
                                                          grid.lat_weights)
         self.first = fast_transit.limb_fold(self.nlev)[1]
         self._centers = jnp.asarray(
-            [fast_transit.limb_centers(p) for p in self.phases_deg])
+            [rt_geometry.limb_centers(p) for p in self.phases_deg])
         self._rows_shape = fast_transit.crossing_layout_shape(
             self.nlat, self.nlev)
 
@@ -91,18 +92,18 @@ class Limb:
           shifts the crossings' longitudes.
         """
         nt, n_pair = self.nlev, self.nlon * self.nlev
-        weights, phi = fast_transit.level_geometry(altitude, r_planet,
-                                                   self.lat)
+        weights, phi = rt_geometry.level_geometry(altitude, r_planet,
+                                                  self.lat)
         radius = r_planet + altitude
-        lat_cross = fast_transit.crossing_latitude(radius, radius, self.lat)
-        row0, row1, frac = fast_transit.lat_bracket(self.lat, lat_cross)
+        lat_cross = rt_geometry.crossing_latitude(radius, radius, self.lat)
+        row0, row1, frac = rt_geometry.lat_bracket(self.lat, lat_cross)
         sources = [(row0, 1.0 - frac), (row1, frac)]
         idx, wts = jax.vmap(lambda centers: fast_transit.crossing_rows(
             weights, phi, sources, self.lon, centers, np.arange(n_pair), nt,
             n_pair))(self._centers)
-        area, _ = fast_transit.limb_weights_levels(altitude, r_planet,
-                                                   self.r_star, self.lat,
-                                                   self.band_width)
+        area, _ = rt_geometry.limb_weights_levels(altitude, r_planet,
+                                                  self.r_star, self.lat,
+                                                  self.band_width)
         area2 = fast_transit.fold_ray_areas(area, nt)
         # (Both limbs have the same ray areas.)
         area2 = jnp.broadcast_to(area2[:, None],

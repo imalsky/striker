@@ -1,8 +1,12 @@
 """Transmission and emission path lengths through spherical shells.
 
+Also the limb geometry the fast backend and the retrievals share: level
+weights, crossing angles, longitude and latitude brackets and disc weights.
+
 More in docs/method_transmission.rst.
 """
 import numpy as np
+import jax
 import jax.numpy as jnp
 
 
@@ -318,3 +322,205 @@ def transmission_level_weights(r_levels, lat):
     denom = jnp.sqrt(jnp.maximum(r_i**2 - (a_j * sin_lat)**2, 1e-30))
     phi = jnp.degrees(arccos_le1(a_j * cos_lat / denom))
     return w, phi
+
+
+def limb_centers(phase):
+    """Returns the longitudes of the east and west limb centres.
+
+    Args:
+      phase: Orbital phase [deg].
+
+    Returns:
+      (east, west) longitudes [deg]; (90, 270) at mid-transit.
+    """
+    return (90.0 - phase) % 360.0, (270.0 - phase) % 360.0
+
+
+def lon_bracket(lon, target):
+    """Brackets a longitude on a periodic grid.
+
+    target is mapped onto the grid's own branch [lon0, lon0 + 360), so grids
+    that don't start at 0 (e.g. -178.6...178.6) are bracketed correctly
+    instead of extrapolated.
+
+    Args:
+      lon: Ascending, periodic longitude grid [deg].
+      target: Longitude(s) to bracket [deg].
+
+    Returns:
+      (m, m_next, f): the two columns bracketing target, and the linear
+      weight of the second. NumPy arrays when lon and target are host
+      (non-JAX) values, so host callers don't dispatch to the device.
+    """
+    xp = jnp if isinstance(lon, jax.Array) or isinstance(
+        target, jax.Array) else np
+    lon = xp.asarray(lon, float)
+    nlon = lon.shape[0]
+    t = lon[0] + (target - lon[0]) % 360.0
+    m = xp.clip(xp.searchsorted(lon, t, side='right') - 1, 0, nlon - 1)
+    # Wrap: the last column's neighbour is the first.
+    mn = xp.where(m == nlon - 1, 0, m + 1)
+    hi = xp.where(m == nlon - 1, 360.0 + lon[0], lon[mn])
+    return m, mn, (t - lon[m]) / (hi - lon[m])
+
+
+def _crossing_angle(r_tangent, r_cross, lat):
+    """Returns the ray-crossing longitude offset phi[l, j, k] [deg].
+
+    phi is how far in longitude, either side of the limb centre, the ray
+    tangent at radius r_tangent[j] (in the plane of latitude lat[l]) is when
+    it crosses radius r_cross[k] (geometry.transmission_ray_strike_phi). It
+    is 0 at the tangent point, growing toward the top of the atmosphere.
+    """
+    lr = jnp.radians(jnp.asarray(lat))
+    s, c = jnp.sin(lr)[:, None, None], jnp.cos(lr)[:, None, None]
+    den = jnp.sqrt(
+        jnp.maximum(
+            r_cross[None, None, :]**2 - (r_tangent[None, :, None] * s)**2,
+            1e-30))
+    return jnp.degrees(
+        arccos_le1(r_tangent[None, :, None] * c / den))
+
+
+def crossing_latitude(r_tangent, r_cross, lat):
+    """Returns the latitude lat_c[l, j, k] [deg] at which a ray crosses r_cross.
+
+    A ray tangent at radius r_tangent[j] at latitude lat[l] runs parallel to
+    the equatorial plane at a fixed height r_tangent sin(lat) above it, so
+    where it crosses radius r_cross[k] it is at latitude
+    asin(r_tangent sin(lat) / r_cross): closer to the equator than its
+    tangent point. (Entries with r_cross < r_tangent, which the ray never
+    reaches, are clipped and have zero path weight.)
+    """
+    s = jnp.sin(jnp.radians(jnp.asarray(lat)))[:, None, None]
+    y = jnp.asarray(r_tangent)[None, :, None] * s
+    return jnp.degrees(
+        arcsin_le1(y / jnp.asarray(r_cross)[None, None, :]))
+
+
+def lat_bracket(lat, target):
+    """Brackets latitudes on an ascending (non-periodic) latitude grid.
+
+    Beyond the first or last row the end row takes all the weight.
+
+    Args:
+      lat: Ascending latitude grid [deg].
+      target: Latitude(s) to bracket [deg].
+
+    Returns:
+      (i, i_next, f): the two rows bracketing target, and the linear weight
+      of the second. NumPy arrays for a host target, JAX arrays for a JAX
+      one (the same arithmetic; lat is always a host grid).
+    """
+    xp = jnp if isinstance(target, jax.Array) else np
+    lat = np.asarray(lat, float)
+    target = xp.asarray(target, float)
+    if lat.size == 1:
+        zero = xp.zeros(target.shape, np.int64)
+        return zero, zero, xp.zeros(target.shape)
+    lat = xp.asarray(lat)
+    i = xp.clip(xp.searchsorted(lat, target, side='right') - 1, 0, lat.size - 2)
+    f = xp.clip((target - lat[i]) / (lat[i + 1] - lat[i]), 0.0, 1.0)
+    return i, i + 1, f
+
+
+def level_geometry(alt, r_planet, lat):
+    """Computes the second-order (shell='linear') level geometry.
+
+    This is the geometry before it is spread over longitude columns (by
+    Transit3D._crossing_rows, or densely by tests/reference_geometry.py).
+
+    Args:
+      alt: Level altitudes [m], descending (top first).
+      r_planet: Planet radius [m].
+      lat: Latitudes [deg].
+
+    Returns:
+      A tuple (wlev, phi):
+
+      - wlev[j, i]: the weight of level i on ray j.
+      - phi[l, j, i] [deg]: the longitude offset at which ray j crosses
+        level i.
+    """
+    # (n,) level radii, descending.
+    r = r_planet + jnp.asarray(alt)
+    n = r.shape[0]
+    # Tangent radius of ray j.
+    a = r[:, None]
+    # Shell i (1..n-1) spans levels i (lo) and i-1 (up).
+    lo, up = r[None, 1:], r[None, :-1]
+    # Ray j crosses shell i only if i <= j.
+    valid = jnp.arange(1, n)[None, :] <= jnp.arange(n)[:, None]
+
+    def s_of(rr):
+        """Half-chord: distance along the ray from its tangent point to rr."""
+        return sqrt_pos(rr**2 - a**2)
+
+    def F(rr, ss):
+        """Antiderivative of r ds along the ray.
+
+        int r ds = (s r + a^2 ln((s + r) / a)) / 2.
+        """
+        return 0.5 * (ss * rr + a**2 * jnp.log((ss + rr) / a))
+
+    s_lo, s_up = s_of(lo), s_of(up)
+    # Chord length in shell i (one side).
+    L = s_up - s_lo
+    # int (r - r_lo) ds over the segment.
+    I = F(up, s_up) - F(lo, s_lo) - lo * L
+    # kappa(r) = kappa_lo + (kappa_up - kappa_lo) (r - r_lo) / (r_up - r_lo),
+    # so the segment's optical depth is w_lo kappa_lo + w_up kappa_up with:
+    w_up = jnp.where(valid, I / (up - lo), 0.0)
+    w_lo = jnp.where(valid, L, 0.0) - w_up
+    # (j, level i).
+    wlev = jnp.zeros((n, n)).at[:, 1:].add(w_lo).at[:, :-1].add(w_up)
+    return wlev, _crossing_angle(r, r, lat)
+
+
+def latitude_band_widths(lat):
+    """Returns dphi[l], the angle around the limb [rad] each row stands for.
+
+    Bands are bounded by the midpoints between rows, with the rows next to
+    the poles extended to +-90 deg; a single row stands for the whole
+    half-limb, pi.
+    """
+    lat = np.radians(np.asarray(lat, float))
+    if lat.size == 1:
+        return np.array([np.pi])
+    return np.concatenate([[0.5 * (lat[0] + lat[1]) + np.pi / 2],
+                           0.5 * (lat[2:] - lat[:-2]),
+                           [np.pi / 2 - 0.5 * (lat[-1] + lat[-2])]])
+
+
+def limb_weights_levels(alt, r_planet, r_star, lat, band_width=None):
+    """Computes trapezoid-in-r^2 disc weights for shell='linear'.
+
+    depth = core + sum_{limb,l,j} (1 - e^-tau) w[l, j] / pi, with
+    core = (r at the deepest level / R*)^2 (opaque below).
+
+    NumPy in, NumPy out; with a JAX array for alt or r_planet it runs on JAX
+    (traceable, same arithmetic).
+
+    Args:
+      alt: Level altitudes [m], descending (top first).
+      r_planet: Planet radius [m].
+      r_star: Stellar radius [m].
+      lat: Latitudes [deg].
+      band_width: Optional (nlat,) limb arc of each latitude [rad] (default
+        latitude_band_widths(lat)), e.g. Gauss-Legendre weights.
+
+    Returns:
+      A tuple (w, core): (nlat, ntau) disc weights and the opaque-core
+      depth (fraction).
+    """
+    xp = jnp if isinstance(alt, jax.Array) or isinstance(
+        r_planet, jax.Array) else np
+    h2 = ((r_planet + xp.asarray(alt, float)) / r_star)**2
+    # Trapezoid, per unit azimuth: half of the annulus between levels j-1
+    # and j goes to each of its two end levels.
+    half = 0.5 * (0.5 * (h2[:-1] - h2[1:]))
+    zero = xp.zeros(1)
+    c = xp.concatenate([half, zero]) + xp.concatenate([zero, half])
+    if band_width is None:
+        band_width = latitude_band_widths(lat)
+    return xp.asarray(band_width)[:, None] * c[None, :], h2[-1]
