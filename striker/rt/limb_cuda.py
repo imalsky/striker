@@ -43,15 +43,15 @@ class Unsupported(RuntimeError):
     """A case the kernels cannot do: the XLA path does it instead."""
 
 
-def supported(model, clouds, deck, return_rays, table=None):
+def supported(model, clouds, deck, return_rays, table):
     """Whether LimbKernel runs for this limb_emission call: the opacity
     table on a GPU, a model without Doppler, a kappa blend in ln kappa
     ('state' or 'log', not 'linear'), float32, no clouds, deck or returned
     rays, and the NVRTC wheel importable.
 
-    table is the opacity table array the kernels will read. Without it the
-    default device decides, which is wrong for a table on another device (a
-    CPU table under jax.default_device on a GPU machine).
+    table is the opacity table array the kernels will read. Its device
+    decides, not the default device, which is wrong for a table on another
+    device (a CPU table under jax.default_device on a GPU machine).
     """
     return (_cuda.on_gpu(table) and
             clouds is None and deck is None and not return_rays and
