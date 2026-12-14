@@ -137,8 +137,10 @@ def _plan(first, nl, nt):
     pair = ray_l2 * nf + ray_f
     order[ray_of, rank[ray_of, col]] = crossings[pair][ray_of, col]
     if n_steps * n_rays * _SLOTS > _INT32_MAX:
-        raise Unsupported(f'{n_steps * n_rays} limb crossings: too many for '
-                          'the kernels\' int indices')
+        raise Unsupported(
+            f'{n_steps * n_rays} limb crossings, over the '
+            f'{_INT32_MAX // _SLOTS} the kernels\' int indices can address: '
+            'use fewer latitudes or levels')
     return _Plan(n_rows, n_rays, n_steps,
                  np.ascontiguousarray(order.T, np.int32),
                  steps.astype(np.int32), pair, ray_side)
@@ -310,8 +312,12 @@ class LimbKernel:
         jax.block_until_ready((cells, tab, pref, x0))
         b_max = np.asarray(_b_bound(cells[5], pref, x0, cells[2:5]))
         if not np.all(np.isfinite(b_max)):
-            raise Unsupported("B(T) is not finite at the call's largest T at "
-                              'some wavelength, or an input is NaN')
+            n_bad = b_max.size - np.count_nonzero(np.isfinite(b_max))
+            raise Unsupported(
+                f"B(T) is not finite at {n_bad} of {b_max.size} wavelengths "
+                "at the call's largest T, or an input is NaN: check the "
+                'temperatures and the wavelength grid for NaN, inf or values '
+                'far out of range')
         # (One call at a time: the buffers are the kernel's own.)
         with self._lock:
             _cuda.bind(self.device.local_hardware_id)
