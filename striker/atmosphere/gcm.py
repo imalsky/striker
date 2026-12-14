@@ -441,7 +441,7 @@ def _check_cloud_shape(cloud, shape):
         if b.min() < 0 or b.max() >= n_rows:
             raise ValueError(f'cloud {cloud.name!r}: bin indices '
                              f'{b.min()}..{b.max()} are outside its '
-                             f'{np.shape(cloud.ext)[0]} table rows')
+                             f'{n_rows} table rows')
 
 
 def _check_pressure_increases(P, lat, lon):
