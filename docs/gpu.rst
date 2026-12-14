@@ -129,15 +129,18 @@ Forward emission:
   Pallas kernel (or the XLA path) with a warning. The same holds for the limb
   kernels, which fall to the XLA path. The warning shows when the count of
   such calls reaches 1, 10, 100, and so on. The count of the column kernels
-  is for the process, and the limb's is for each model.
+  is for the process. The limb's count is for each model, but each of its
+  messages shows once in a process: a second model's first such call is
+  silent.
 
 ``Emission3D``:
 
 - A model that has a float32 ``TableOpacity`` on a GPU, no clouds and no
   Doppler, but cannot use the kernels, logs why once and runs the JAX path.
-  The causes are a missing NVRTC, a table-row budget that does not fit in
-  shared memory, and a launcher that cannot be built (no ``g++``, or no
-  ``jaxlib`` FFI headers).
+  The causes include a missing NVRTC, a table-row budget that does not fit
+  in shared memory, a limb with more crossings than the kernels can index,
+  and a launcher that cannot be built or loaded (no ``g++``, no ``jaxlib``
+  FFI headers, or a cache folder that cannot be written).
 - Any other model runs the JAX path without a message.
 - ``uses_kernels`` is then ``False``. Setting it to ``True`` raises
   ``ValueError``.

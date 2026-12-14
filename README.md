@@ -118,7 +118,7 @@ Accuracy of the fast backend, against a brute-force ray tracer through an analyt
   sits ~130 ppm high at 60 levels on the tutorial grid and, like the C code, about z_top·dz/R*² above the bare core even
   for a transparent atmosphere.
 
-An opaque gray deck (`clouds.gray_deck` with any κ whose chord optical depth across one level is ≳ 30, i.e. κ ≳
+An opaque gray deck (`clouds.gray_deck` with any κ whose half-chord optical depth across one level is ≳ 30, i.e. κ ≳
 1e-5 /m on the tutorial grid) is a hard surface in the fast backend: its top is found
 in each column between levels and interpolated between columns, and everything below its silhouette is opaque. Its
 depth then moves smoothly with the deck (no level steps) and matches the exact silhouette of a 3D deck to ~1 ppm;
@@ -209,8 +209,8 @@ fixed `chunk` on a full GCM grid at high resolution: each wavelength costs ~2 MB
 - **What a transit depth includes.** One depth per phase, for the whole planet on the stellar disc: no limb darkening,
   and no ingress or egress (when only one limb covers the star; `TransmissionModel.limb_map` gives what you need to
   model them, see below). The orbit is edge-on (impact parameter 0): for b ≳ 0.9
-  with pole–equator contrast the depth itself is off by a few ppm. `phase` is in degrees since
-  mid-transit: 360 (t − t0) / P_orbit (for an eccentric orbit, not the true anomaly). A transit spans only a few degrees
+  with pole–equator contrast the depth itself is off by a few ppm. `phase` is the planet's rotation angle since
+  mid-transit, 360 (t − t0) / P_rot (for an eccentric orbit, not the true anomaly); a transit spans only a few degrees
   of it. On the tutorial GCM the phase-0 spectrum differs from the transit-averaged one by < 1 ppm rms at R ~ 1000,
   so `phase=0` is fine for a transit-averaged spectrum there.
 - **Gravity follows the GCM.** `read_rm` uses the GCM's constant gravity by default (as the RM GCM does);
