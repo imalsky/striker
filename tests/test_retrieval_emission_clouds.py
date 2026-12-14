@@ -315,11 +315,22 @@ def test_gradients_with_clouds_and_reflected_light(ref, mie_dir, part):
 
     The grid is small, as in test_retrieval_emission's gradient test.
     """
+    _check_cloudy_gradients(ref, mie_dir, part, False)
+
+
+def test_slant_sampling_gradients_with_clouds(ref, mie_dir):
+    """With slant_sampling the disc's gradients pass through the clouds'
+    extinction blended on the rays (the Mie rows are the nearest cell's, a
+    step with no gradient)."""
+    _check_cloudy_gradients(ref, mie_dir, 'disc_ppm', True)
+
+
+def _check_cloudy_gradients(ref, mie_dir, part, slant_sampling):
     atm = ae.atmosphere(4, 8, 8, _hot, Z_TOP)
     opac = _table(LAM[1::2], SIGMA[1::2])
     clouds = _clouds(ref, mie_dir, opac.wavelength_um)
     model = _model(atm, opac, clouds, phases=[70.0, 180.0],
-                   starlight=STAR)
+                   starlight=STAR, slant_sampling=slant_sampling)
     state = _state(atm)
     native_temperature, native_altitude = _native(
         ref, *state.temperature.shape[:2])

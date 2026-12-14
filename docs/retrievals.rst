@@ -497,8 +497,9 @@ with every call (``emission_disc.Disc.samples``):
 - A gray deck (``cloud_top_pa``) is placed by the blended pressure. The
   extinction of a ``CloudState`` is blended bilinearly, and its Mie rows are
   those of the nearest cell.
-- Abundances given per cell are blended in the ln mixing ratio. The forward
-  code has no per-cell abundances, so this is the model's own choice.
+- Abundances given with cell axes (any shape that broadcasts to the cells)
+  are blended in the ln mixing ratio. The forward code has no per-cell
+  abundances, so this is the model's own choice.
 - The path lengths, the weights of the columns, the starlight on them and
   the limb do not depend on the sampling.
 
@@ -605,7 +606,7 @@ columns' own cells (``slant_sampling=False``) unless stated.
   (against the forward ``gray_deck`` with kappa = 1 / m). The disc with
   Doppler shifts and the disc and reflected light with RM clouds pass the
   same 1e-12 tolerance as on the columns' own cells. On that atmosphere the
-  sampling changes the disc by 0.8% to 5.6%.
+  sampling changes the disc by up to 0.8% to 5.6%, depending on the phase.
 - On the HAT-P-32b clear case (float32, CUDA kernels, phase 180) the model
   agrees with the default ``spectra.EmissionModel`` to 1.1e-6. There the
   sampling changes the spectrum by up to 12%.
@@ -648,10 +649,11 @@ With slant sampling the disc's cells move with ``altitude`` and ``r_planet``.
 A sampled field is piecewise bilinear in a ray's latitude and longitude, so
 the gradient with respect to them has a kink where a ray crosses a grid
 latitude or longitude. The Mie row of a cloudy cell is the nearest cell's, a
-step whose gradient is 0. The viewing angle of a column on the terminator
-has an arccos at its edge on the bottom level
-(``rt.flux.disk_viewing_angles``). The angle there does not depend on the
-radii, so its gradient is set to 0.
+step whose gradient is 0. The viewing angle of a column on the edge of the
+visible disc has an arccos at its edge on the bottom level
+(``rt.flux.disk_viewing_angles``). The angle there does not depend on
+``r_planet``. Its slope in the bottom level's own altitude is infinite and is
+set to 0, which is harmless because the state fixes that altitude at 0.
 
 Reverse mode recomputes each wavelength chunk in the backward pass
 (``jax.checkpoint`` on the bodies of the chunk loops of the disc, the limb and

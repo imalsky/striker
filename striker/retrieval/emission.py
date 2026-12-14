@@ -185,8 +185,8 @@ class Emission3D:
 
         Raises:
           TypeError: If grid is not a Grid, doppler not a DopplerSettings,
-            starlight not a Starlight, or the provider lacks dtype, nw or
-            pad.
+            starlight not a Starlight, slant_sampling not a bool, or the
+            provider lacks dtype, nw or pad.
           ValueError: If an argument is out of range: a non-positive r_star
             or t_star, a doppler mode other than 'off' and 'exact', an
             'exact' doppler on a wavelength grid that is not ln-uniform, a
@@ -202,6 +202,9 @@ class Emission3D:
         """
         check_x64('Emission3D')
         check_grid(grid)
+        if not isinstance(slant_sampling, (bool, np.bool_)):
+            raise TypeError('slant_sampling must be True or False, not '
+                            f'{slant_sampling!r}')
         self.slant_sampling = bool(slant_sampling)
         limit = emission_disc.MAX_SLANT_LAT_DEG
         if self.slant_sampling and np.abs(grid.lat).max() > limit:

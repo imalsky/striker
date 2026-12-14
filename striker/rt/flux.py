@@ -249,8 +249,10 @@ def disk_viewing_angles(radius, r_planet, lat, lon, phase):
                jnp.cos(lat_rad)) / jnp.sqrt(radius**2 -
                                             (r_planet * jnp.sin(lat_rad))**2)
     # arccos has no finite slope at +-1, which cos_arg reaches at the base
-    # radius of a column on the terminator. The angle there does not depend
-    # on the radii (radius / r_planet is 1), so its gradient is 0.
+    # radius (radius = r_planet) of a column on the edge of the visible
+    # disc. The angle there does not depend on r_planet. Its slope in the
+    # base radius itself is infinite and is set to 0: the retrieval state
+    # fixes that level at altitude 0.
     inside = jnp.abs(cos_arg) < 1.0
     edge = lax.stop_gradient(jnp.arccos(jnp.clip(cos_arg, -1.0, 1.0)))
     phi = jnp.pi / 2.0 + jnp.where(

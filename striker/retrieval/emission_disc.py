@@ -113,8 +113,8 @@ class DiscCells(NamedTuple):
       cloud_state: The CloudState on the sampled cells (extinction
         (nphase, nspecies, nlat, ncol, nlev), row (nphase, nlat, ncol,
         nlev)), or None.
-      abundances: (nphase, S) + cells ln mixing ratios sampled from
-        per-cell ones, or None when they are not per cell.
+      abundances: (nphase, S) + cells ln mixing ratios sampled from the
+        ones given with cell axes, or None when they are one per species.
     """
     temperature: jax.Array
     temperature_solve: jax.Array
@@ -288,9 +288,9 @@ class Disc:
           solve_dtype: Precision of the cloudy solve.
           cloud_top_pa: Gray cloud top [Pa], or None.
           cloud_state: The call's CloudState, or None.
-          abundances: The provider's ln mixing ratios, or None. Only an
-            array with one value per cell ((S, nlat, nlon, nlev)) is
-            sampled.
+          abundances: The provider's ln mixing ratios, or None. An array
+            with cell axes ((S,) and a shape that broadcasts to (nlat,
+            nlon, nlev)) is sampled; one value per species ((S,)) is not.
 
         Returns:
           The DiscCells.
@@ -310,9 +310,11 @@ class Disc:
                 jnp.moveaxis(samples(cloud_state.extinction), 0, 1),
                 cloud_state.row.reshape(-1)[samples.nearest])
         on_cells = None
-        grid_shape = (self.lat.size, self.lon.size, self.nlev)
-        if abundances is not None and jnp.shape(abundances)[1:] == grid_shape:
-            on_cells = jnp.moveaxis(samples(abundances), 0, 1)
+        if abundances is not None and jnp.ndim(abundances) > 1:
+            grid_shape = (self.lat.size, self.lon.size, self.nlev)
+            on_cells = jnp.moveaxis(
+                samples(jnp.broadcast_to(
+                    abundances, jnp.shape(abundances)[:1] + grid_shape)), 0, 1)
         return DiscCells(sampled.astype(self.dtype),
                          sampled.astype(solve_dtype), pressure, deck,
                          cloud_state, on_cells)

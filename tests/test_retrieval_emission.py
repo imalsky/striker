@@ -195,11 +195,12 @@ def test_slant_sampling_gradients_match_finite_differences():
     agree with central differences and are finite.
 
     The altitude and the radius move the rays' cells. The grid has columns
-    on the terminator at phase 0, where the viewing angle's arccos is at
-    its edge on the bottom level (rt.flux.disk_viewing_angles). The sampled
-    fields are piecewise bilinear in the rays' angles, with a kink where a
-    ray crosses a grid latitude or longitude: no ray of this grid is within
-    a step of one.
+    on the edge of the visible disc, where the viewing angle's arccos is at
+    its edge on the bottom level (rt.flux.disk_viewing_angles), and a
+    padded column at phase 70. The sampled fields are piecewise bilinear in
+    the rays' angles, with a kink where a ray crosses a grid latitude or
+    longitude. The bottom level's samples sit on grid nodes but do not move
+    (its altitude stays 0); no other ray is within a step of a kink.
     """
     atm = ae.atmosphere(4, 8, 8, _tilted, Z_TOP)
     opac = _table(SIGMA[:2], LAM[:2])
@@ -417,8 +418,8 @@ def test_memory_estimate_bounds_the_compiled_program(hot_atm, opac):
     assert slope <= model._memory_per_wavelength()
     # With slant sampling the lookups are inside the loop over phases. The
     # estimate counts the grid's cells, and XLA keeps the batch's slice of
-    # the table as a temporary there, so this table has fewer rows (900)
-    # than the grid has cells, as a real one does.
+    # the table as a temporary there (one value per table row), so this
+    # table is small: 900 rows, of the size of a real one.
     nw = 40
     temperatures, pressures = np.linspace(300, 3000, 30), np.logspace(-6, 8, 30)
     log_k = (np.linspace(-31, -28, nw) + np.log10(pressures)[None, :, None] -
@@ -481,6 +482,8 @@ def test_construction_refuses_bad_input(hot_atm, opac):
                  opac.wavelength_um, 1.0)
     with pytest.raises(ValueError, match='slant_sampling=False'):
         Emission3D(polar, ae.R_STAR, T_STAR, _provider(opac, np.float64))
+    with pytest.raises(TypeError, match='slant_sampling must be True'):
+        _model(hot_atm, opac, slant_sampling='False')
     Emission3D(polar, ae.R_STAR, T_STAR, _provider(opac, np.float64),
                slant_sampling=False)
     model = _model(hot_atm, opac)
@@ -635,15 +638,41 @@ def test_gradients_with_respect_to_the_abundances():
                                   modes=['rev'],
                                   atol=1e-5,
                                   rtol=1e-5)
-    # With slant sampling, abundances given per cell are sampled on the
-    # rays: the same value in every cell is the per-species call.
+    # With slant sampling, abundances given with cell axes are blended on
+    # the rays as the temperature is (the blend is linear): ones
+    # proportional to the temperature stay proportional to the sampled
+    # temperature, and a per-latitude shape is the same field per cell.
     slanted = build(True)
-    per_cell = jnp.broadcast_to(
+    disc = slanted._disc  # pylint: disable=protected-access
+    samples = disc.samples(state.altitude, state.r_planet)
+    slope = jnp.asarray([1e-3, -2e-3])[:, None, None, None]
+    cells = disc.cells(samples, state.temperature, state.pressure_pa,
+                       np.float64, abundances=slope * state.temperature)
+    np.testing.assert_allclose(
+        cells.abundances, slope[None] * cells.temperature[:, None],
+        rtol=1e-13)
+    assert float(jnp.abs(cells.temperature[0] -
+                         state.temperature[:, disc.columns.index[0]]
+                         ).max()) > 1.0
+    by_latitude = (slope * state.temperature)[:, :, :1]
+    per_cell = jnp.broadcast_to(by_latitude,
+                                (n_species,) + state.temperature.shape)
+    np.testing.assert_array_equal(
+        disc.cells(samples, state.temperature, state.pressure_pa, np.float64,
+                   abundances=by_latitude).abundances,
+        disc.cells(samples, state.temperature, state.pressure_pa, np.float64,
+                   abundances=per_cell).abundances)
+    assert disc.cells(samples, state.temperature, state.pressure_pa,
+                      np.float64,
+                      abundances=jnp.asarray(ln_abundance)).abundances is None
+    # The model takes them: the same value in every cell is the
+    # per-species call.
+    uniform = jnp.broadcast_to(
         jnp.asarray(ln_abundance)[:, None, None, None],
         (n_species,) + state.temperature.shape)
     want = slanted.model(state, arrs=slanted.arrs,
                          abundances=jnp.asarray(ln_abundance))
-    got = slanted.model(state, arrs=slanted.arrs, abundances=per_cell)
+    got = slanted.model(state, arrs=slanted.arrs, abundances=uniform)
     np.testing.assert_allclose(got.fp_fs_ppm, want.fp_fs_ppm, rtol=1e-12)
     assert np.abs(want.disc_ppm / model.model(
         state, arrs=model.arrs,
