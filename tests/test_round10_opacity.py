@@ -9,7 +9,6 @@ import tracemalloc
 
 import h5py
 import numpy as np
-import pandas  # noqa: F401  (imported lazily by the readers: not in the
 # memory measurement below)
 import pytest
 

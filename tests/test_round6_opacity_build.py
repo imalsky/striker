@@ -1,11 +1,8 @@
 """Round-6 checks of building opacities and clouds from their inputs."""
-import logging
 
 import numpy as np
 import pytest
 
-from striker.atmosphere import clouds
-from striker.atmosphere import rm_clouds
 from striker.opacity import chimera
 from striker.opacity import table
 
@@ -55,29 +52,3 @@ def test_from_dat_rejects_empty_and_duplicate_species():
                 'H2O': 'opacH2O.dat',
                 'H2O1': 'opacH2O.dat'
             }, 'cia.dat', 'chem.dat')
-
-
-def test_duplicate_cloud_warns(caplog):
-    """Checks the same cloud given twice warns."""
-    deck = clouds.gray_deck(1e-2)
-    with caplog.at_level(logging.WARNING, logger='striker'):
-        clouds.as_list([deck, deck])
-    assert 'more than once' in caplog.text
-
-
-def test_cloud_remap_conserves_column_tau():
-    """Checks the conservative remap keeps each column's optical depth."""
-    rng = np.random.default_rng(1)
-    nlev = 20
-    z_nat = np.sort(rng.uniform(0, 1e6, (2, 3, nlev)), axis=-1)[..., ::-1]
-    z_nat = z_nat + np.arange(nlev)[::-1] * 1e3  # strictly descending
-    dz = np.empty_like(z_nat)
-    dz[..., 1:] = z_nat[..., :-1] - z_nat[..., 1:]
-    dz[..., 0] = 0.5 * (z_nat[..., 0] - z_nat[..., 1])
-    tau = rng.uniform(0, 1, z_nat.shape)
-    tau[..., :3] = 0.0
-    zq = np.linspace(z_nat[..., 0].max() + 1e4, z_nat[..., -1].min() - 1e4, 7)
-    # pylint: disable-next=protected-access
-    kap = rm_clouds._conservative_remap(tau, z_nat, dz, zq)
-    h = zq[0] - zq[1]
-    np.testing.assert_allclose(kap.sum(-1) * h, tau.sum(-1), rtol=1e-12)

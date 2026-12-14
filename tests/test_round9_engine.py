@@ -16,7 +16,6 @@ import pytest
 
 import analytic_3d as a3
 import analytic_emission as ae
-from striker.atmosphere import clouds as clouds_lib
 from striker.opacity import table
 from striker.rt import fast_transit as ft
 from striker.rt import transmission
