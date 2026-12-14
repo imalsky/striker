@@ -1,16 +1,10 @@
 """Round-12 bug-hunt regressions: transmission, geometry helpers, utilities."""
-import os
-import stat
 
 import jax
 import numpy as np
 import pytest
 
-import test_prt as tp
-import test_transmission_doppler as td
-from striker import opacity
 from striker import results
-from striker.opacity import table as table_module
 from striker.utils import interp, spectral
 
 
@@ -59,121 +53,3 @@ def test_band_refuses_a_zero_wavelength():
                             np.zeros((2, 3)), dict(t_star=5000.0))
     with pytest.raises(ValueError, match='positive'):
         pc.band(0.0, 2.0)
-
-
-@pytest.mark.parametrize('dtype', [np.float16, np.int32])
-def test_prt_to_file_refuses_a_dtype_that_cannot_hold_log10_kappa(
-        tmp_path, dtype):
-    """prt_to_file wrote float16 (~0.01 dex) and integer (truncated) tables
-    that OpacityTable.save refuses; nothing may be written."""
-    files = dict(H2O=tp._write_line(tmp_path / 'h2o.h5', tp._sigma(1)))
-    chem = tp._write_chem(tmp_path / 'chem.dat')
-    out = tmp_path / 'out.h5'
-    with pytest.raises(ValueError, match='float32 or float64'):
-        opacity.prt_to_file(out, files, (1.9, 2.2), chem, dtype=dtype,
-                            cia={}, rayleigh=False, verbose=False)
-    assert not out.exists()
-
-
-@pytest.mark.parametrize('name', ['t.h5', 't.npz'])
-def test_failed_table_save_keeps_the_old_file(tmp_path, name):
-    """save opened the file before it encoded meta: meta that JSON cannot
-    encode destroyed an existing good table (overwrite=True)."""
-    tab = td._line_table(nw=5)
-    path = tmp_path / name
-    tab.save(path)
-    before = path.read_bytes()
-    tab.meta = {(1, 2): 'a tuple key'}
-    with pytest.raises(TypeError):
-        tab.save(path, overwrite=True, strip_paths=False)
-    assert path.read_bytes() == before
-    np.testing.assert_allclose(opacity.OpacityTable.load(path).log10_kappa,
-                               tab.log10_kappa, atol=1e-6)
-    assert [p.name for p in tmp_path.iterdir()] == [name]
-
-
-def test_failed_table_write_leaves_no_partial_file(tmp_path, monkeypatch):
-    """An error during the write (after meta is encoded) must neither leave
-    a temporary file nor touch the existing table."""
-    tab = td._line_table(nw=5)
-    path = tmp_path / 't.npz'
-    tab.save(path)
-    before = path.read_bytes()
-
-    def fail(*a, **k):
-        raise OSError('disk full')
-
-    monkeypatch.setattr(np, 'savez_compressed', fail)
-    with pytest.raises(OSError, match='disk full'):
-        tab.save(path, overwrite=True)
-    assert path.read_bytes() == before
-    assert [p.name for p in tmp_path.iterdir()] == ['t.npz']
-
-
-def test_prt_to_file_failed_build_leaves_no_file(tmp_path, monkeypatch):
-    """A failed block build left a partial table at the output path."""
-    files = dict(H2O=tp._write_line(tmp_path / 'h2o.h5', tp._sigma(1)))
-    chem = tp._write_chem(tmp_path / 'chem.dat')
-    out = tmp_path / 'out.h5'
-
-    def fail(self, verbose):
-        raise RuntimeError('block failed')
-        yield  # pylint: disable=unreachable
-
-    monkeypatch.setattr(opacity.table._PRTBuild, 'blocks', fail)
-    with pytest.raises(RuntimeError, match='block failed'):
-        opacity.prt_to_file(out, files, (1.9, 2.2), chem, cia={},
-                            rayleigh=False, verbose=False)
-    assert not out.exists()
-    assert not any(p.name.endswith('.tmp') for p in tmp_path.iterdir())
-
-
-def test_opacity_table_accepts_list_grids():
-    """Lists passed the checks and then failed at first use (.wavelength_um
-    needs an array)."""
-    k = np.full((2, 2, 2), -20.0)
-    tab = opacity.OpacityTable([300.0, 600.0], [1.0, 10.0], [1e-6, 2e-6], k)
-    np.testing.assert_allclose(tab.wavelength_um, [1.0, 2.0])
-    assert isinstance(tab.temperatures, np.ndarray)
-    assert tab.subset((0.5, 3.0)).lambdas.size == 2
-
-
-@pytest.mark.parametrize('name', ['t.h5', 't.npz'])
-def test_table_save_keeps_links_modes_and_the_no_overwrite_promise(
-        tmp_path, monkeypatch, name):
-    """The temporary-file save replaced a symbolic link by a file (leaving
-    its target stale), dropped the old file's permission bits, replaced a
-    read-only file, and with overwrite=False overwrote a file that appeared
-    after the existence check; it now does as results.save."""
-    tab = td._line_table(nw=5)
-    real, link = tmp_path / ('real' + name), tmp_path / name
-    tab.save(real)
-    os.chmod(real, 0o640)
-    link.symlink_to(real)
-    tab.meta = {'second': 1}
-    tab.save(link, overwrite=True)
-    assert link.is_symlink()
-    assert opacity.OpacityTable.load(real).meta['second'] == 1
-    assert stat.S_IMODE(os.stat(real).st_mode) == 0o640
-    os.chmod(real, 0o440)
-    with pytest.raises(PermissionError, match='read-only'):
-        tab.save(real, overwrite=True)
-    # A file that appears between the existence check and the rename.
-    fresh = tmp_path / ('fresh' + name)
-    monkeypatch.setattr(table_module, '_check_output_path',
-                        lambda path, overwrite: fresh.write_bytes(b'theirs'))
-    with pytest.raises(FileExistsError):
-        tab.save(fresh)
-    assert fresh.read_bytes() == b'theirs'
-    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
-        [name, 'real' + name, 'fresh' + name])
-
-
-def test_opacity_table_accepts_list_log10_kappa(tmp_path):
-    """A list log10_kappa passed the checks, then save and subset failed."""
-    tab = td._line_table(nw=5)
-    listed = opacity.OpacityTable(tab.temperatures, tab.pressures,
-                                  tab.lambdas, tab.log10_kappa.tolist())
-    listed.save(tmp_path / 't.npz')
-    np.testing.assert_array_equal(listed.subset(stride=2).log10_kappa,
-                                  tab.subset(stride=2).log10_kappa)

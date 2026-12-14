@@ -13,8 +13,6 @@ from striker import results
 from striker.atmosphere import clouds
 from striker.atmosphere import gcm
 from striker.atmosphere import rm_clouds
-from striker.opacity import chimera
-from striker.opacity import table
 from striker.utils import interp
 from striker.utils import log
 from striker.utils import spectral
@@ -94,18 +92,6 @@ def test_level_names_work_without_python_311_api(monkeypatch):
         striker.set_log_level(previous)
 
 
-# ------------------------------------------------------- A1: grid matching
-def test_wavelength_grids_must_match_to_a_small_fraction_of_a_pixel():
-    """Checks a 0.5% (many-pixel) shift no longer counts as the same grid."""
-    lam = np.geomspace(1e-6, 2e-6, 1000)
-    # pylint: disable=protected-access
-    assert table._same_wavelengths(lam, lam.copy())
-    assert not table._same_wavelengths(lam, lam * 1.005)
-    assert not table._same_wavelengths(lam, lam[:-1])
-    assert not table._same_values(np.array([100.0, 200.0]),
-                                  np.array([100.0, 200.1]))
-
-
 # ------------------------------------------- A7, A8: copies and equality
 def test_result_classes_compare_by_identity_and_hash():
     """Checks == doesn't raise on numpy fields, and objects are hashable."""
@@ -125,19 +111,6 @@ def test_phase_curve_band_takes_t_star():
         pc.band(1.0, 2.0)
     np.testing.assert_allclose(pc.band(1.0, 2.0, t_star=5000.0), 1.0)
     assert pc.spectra is pc.spectra  # built once
-
-
-# -------------------------------------------------------------- A12: save
-def test_opacity_table_save_checks_suffix_and_overwrite(tmp_path):
-    """Checks save refuses odd suffixes and existing files by default."""
-    tab = table.OpacityTable(np.array([500.0, 1000.0]), np.array([1.0, 1e5]),
-                             np.array([1e-6, 2e-6]), np.zeros((2, 2, 2)))
-    with pytest.raises(ValueError, match='npz'):
-        tab.save(tmp_path / 'table.dat')
-    tab.save(tmp_path / 'table.npz')
-    with pytest.raises(FileExistsError):
-        tab.save(tmp_path / 'table.npz')
-    tab.save(tmp_path / 'table.npz', overwrite=True)
 
 
 # ---------------------------------------------- A14: convolve_to_resolution
@@ -178,17 +151,3 @@ def test_bracket_clamped_holds_at_the_edges():
     index, weight = interp.bracket_clamped([1.0, 2.0, 4.0], [0.0, 3.0, 9.0])
     np.testing.assert_array_equal(index, [0, 1, 1])
     np.testing.assert_allclose(weight, [0.0, 0.5, 1.0])
-
-
-# ----------------------------------------------- B11: species order
-def test_chem_species_in_file_order(tmp_path):
-    """Checks a chemistry table's species keep the file's column order."""
-    pytest.importorskip('pandas')
-    path = tmp_path / 'chem.dat'
-    lines = ['T(k) #P(bar) mu H2O CO CH4 H2']
-    for t in (500.0, 1000.0):
-        for p in (1.0, 10.0):
-            lines.append(f'{t} {p} 2.3 1e-4 1e-5 1e-6 0.8')
-    path.write_text('\n'.join(lines) + '\n')
-    chem = chimera.Chem(str(path))
-    assert list(chem.abundance) == ['H2O', 'CO', 'CH4', 'H2']

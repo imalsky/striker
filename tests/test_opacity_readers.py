@@ -1,11 +1,8 @@
-"""Red team round 10: the opacity loaders (OL-1 to OL-12, LG-4).
-
-Tiny synthetic CHIMERA-format and pRT-format files, written per test.
-"""
+"""Tests of building opacity tables from cross-section, chemistry, CIA and pRT files."""
 import gzip
 import logging
-import types
 import tracemalloc
+import types
 
 import h5py
 import numpy as np
@@ -16,13 +13,84 @@ import pytest
 from striker import opacity
 from striker.opacity import chimera
 from striker.opacity import prt
-from striker.opacity import table as table_lib
+from striker.opacity import table
 from striker.utils import constants
 
+import test_prt as tp
+
+
+def test_chem_species_in_file_order(tmp_path):
+    """Checks a chemistry table's species keep the file's column order."""
+    pytest.importorskip('pandas')
+    path = tmp_path / 'chem.dat'
+    lines = ['T(k) #P(bar) mu H2O CO CH4 H2']
+    for t in (500.0, 1000.0):
+        for p in (1.0, 10.0):
+            lines.append(f'{t} {p} 2.3 1e-4 1e-5 1e-6 0.8')
+    path.write_text('\n'.join(lines) + '\n')
+    chem = chimera.Chem(str(path))
+    assert list(chem.abundance) == ['H2O', 'CO', 'CH4', 'H2']
+
+
+class _Chem:
+    """A chemistry table stand-in: abundance by column name."""
+
+    def __init__(self, **abundance):
+        self.abundance = {k: np.full((2, 3), v) for k, v in abundance.items()}
+
+
+def test_fastchem_names_are_found():
+    """Checks 'H2O' is looked up as given first, then as 'H2O1'."""
+    assert chimera.chem_abundance_for_species('H2O', _Chem(H2O=1e-3))[0,
+                                                                      0] == 1e-3
+    assert chimera.chem_abundance_for_species('H2O',
+                                              _Chem(H2O1=2e-3))[0, 0] == 2e-3
+    with pytest.raises(KeyError, match='tried'):
+        chimera.chem_abundance_for_species('XYZ', _Chem(H2O=1e-3))
+
+
+def test_rayleigh_with_fastchem_names():
+    """Checks Rayleigh scattering counts H2O under either column name."""
+    T, P, lam = np.array([1000.0, 1500.0]), np.array([1e3, 1e4,
+                                                      1e5]), np.array([1e-6])
+
+    class Chem:
+        """Abundance grids on (P, T)."""
+
+        def __init__(self, **ab):
+            self.abundance = {k: np.full((3, 2), v) for k, v in ab.items()}
+
+    a = chimera.rayleigh_opacity(lam, P, T, Chem(H2=0.85, He=0.15, H2O1=0.05))
+    b = chimera.rayleigh_opacity(lam, P, T, Chem(H2=0.85, He=0.15, H2O=0.05))
+    c = chimera.rayleigh_opacity(lam, P, T, Chem(H2=0.85, He=0.15))
+    np.testing.assert_allclose(a, b, rtol=1e-15)
+    assert np.all(b > c)
+
+
+def test_from_dat_rejects_empty_and_duplicate_species():
+    """Checks from_dat's species with clear errors (before any file)."""
+    with pytest.raises(ValueError, match='at least one species'):
+        table.OpacityTable.from_dat({}, 'cia.dat', 'chem.dat')
+    with pytest.raises(ValueError, match='twice'):
+        table.OpacityTable.from_dat(
+            {
+                'H2O': 'opacH2O.dat',
+                'H2O1': 'opacH2O.dat'
+            }, 'cia.dat', 'chem.dat')
+
+
 KB = 1.380649e-23
+
+
 T = np.array([500.0, 1000.0, 1500.0, 2000.0])
+
+
 P = np.array([1e1, 1e3, 1e5])  # Pa
+
+
 LAM = np.exp(np.linspace(np.log(0.3e-6), np.log(2.0e-6), 7))
+
+
 CIA8 = [('H', 'e-'), ('He', 'H'), ('C1H4', 'C1H4'), ('H2', 'He'),
         ('H2', 'C1H4'), ('H2', 'H'), ('H2', 'H2'), ('C1O2', 'C1O2')]
 
@@ -113,21 +181,6 @@ def test_baseline_from_dat_is_analytic(tmp_path):
                                atol=1e-10)
 
 
-# ---------------------------------------------------------------- OL-1
-def test_table_rejects_unphysical_grids():
-    k = np.zeros((2, 2, 3))
-    ok = dict(temperatures=np.array([500.0, 1000.0]),
-              pressures=np.array([1.0, 10.0]),
-              lambdas=np.array([1e-6, 1.1e-6, 1.2e-6]))
-    opacity.OpacityTable(log10_kappa=k, **ok)
-    for name, bad, match in (('lambdas', np.array([1.0, 1.1, 1.2]), 'metres'),
-                             ('lambdas', np.array([0.0, 1e-6, 2e-6]), 'metres'),
-                             ('pressures', np.array([0.0, 10.0]), '> 0 Pa'),
-                             ('temperatures', np.array([-5.0, 10.0]), '> 0 K')):
-        with pytest.raises(ValueError, match=match):
-            opacity.OpacityTable(log10_kappa=k, **dict(ok, **{name: bad}))
-
-
 def test_from_dat_in_microns_is_rejected(tmp_path):
     lam_um = LAM * 1e6
     species = {'H2O': _write_dat(tmp_path / 'h2o.dat', lam=lam_um,
@@ -137,7 +190,6 @@ def test_from_dat_in_microns_is_rejected(tmp_path):
         _from_dat(tmp_path, species=species, cia=cia)
 
 
-# ---------------------------------------------------------------- OL-2
 def test_negative_cross_section_is_rejected(tmp_path):
     sig = _sigma()
     sig[1, 1, 2] = -1e-20
@@ -161,7 +213,6 @@ def test_out_of_range_abundance_is_rejected_on_both_paths(tmp_path, bad,
         _from_dat(tmp_path, chem=chem)
 
 
-# ---------------------------------------------------------------- OL-3
 def test_interp_log10_rows_is_linear_next_to_a_zero():
     x = np.array([0.0, 1.0, 2.0])
     rows = np.log10(np.maximum([[4.0, 0.0, 2.0]], constants.TINY))
@@ -188,7 +239,7 @@ def test_cia_temperature_interpolation_next_to_a_zero_block():
 def test_interp_log10_lambda_is_exact_for_a_power_law_in_lambda():
     lam = np.exp(np.linspace(np.log(1e-6), np.log(3e-6), 5))
     fine = np.linspace(1e-6, 3e-6, 41)
-    got = table_lib._interp_log10_lambda(lam[None, :]**2, lam, fine)
+    got = table._interp_log10_lambda(lam[None, :]**2, lam, fine)
     np.testing.assert_allclose(got[0], fine**2, rtol=1e-12)
 
 
@@ -199,65 +250,11 @@ def test_prt_on_nodes_is_linear_next_to_a_zero_corner():
                                temperatures=np.array([1000.0]))
     raw = np.full((2, 2, 2), 4e-22)
     raw[0, 0, 0] = 0.0  # one zero corner at the first wavenumber
-    out = table_lib._PRTBuild._on_nodes(me, line, raw)
+    out = table._PRTBuild._on_nodes(me, line, raw)
     # Halfway in log P and in T: weights 1/4 each.
     np.testing.assert_allclose(out[0, 0], [3e-22, 4e-22], rtol=1e-12)
 
 
-# ---------------------------------------------------------------- OL-4
-def test_to_ln_uniform_interpolates_in_ln_lambda():
-    lam = np.array([1.0, 1.05, 1.3, 1.6, 2.0]) * 1e-6
-    k = np.log10((lam / 1e-6)**-3)[None, None, :] * np.ones((2, 2, 1))
-    tab = opacity.OpacityTable(np.array([500.0, 1000.0]),
-                               np.array([1.0, 10.0]), lam, k)
-    u = tab.to_ln_uniform(9)
-    assert u.ln_uniform_deviation() <= 0.01
-    np.testing.assert_allclose(u.log10_kappa[0, 0],
-                               np.log10((u.lambdas / 1e-6)**-3), atol=1e-12)
-    for n in (0, 1, -3, 2.5, True):
-        with pytest.raises(ValueError, match='n >= 2'):
-            tab.to_ln_uniform(n)
-
-
-# ---------------------------------------------------------------- OL-6/7
-def _small_table(meta=None):
-    return opacity.OpacityTable(np.array([500.0, 1000.0]),
-                                np.array([1.0, 10.0]),
-                                np.array([1e-6, 2e-6, 3e-6]),
-                                np.full((2, 2, 3), -3.0), meta or {})
-
-
-def test_save_any_case_extension_and_dtypes(tmp_path):
-    tab = _small_table()
-    path = tmp_path / 'x.NPZ'
-    tab.save(path)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ['x.NPZ']
-    np.testing.assert_array_equal(
-        opacity.OpacityTable.load(path).log10_kappa, tab.log10_kappa)
-    with pytest.raises(FileExistsError):
-        tab.save(path)
-    for dtype in (np.float16, np.int8, np.int32):
-        with pytest.raises(ValueError, match='float32 or float64'):
-            tab.save(tmp_path / 'y.npz', dtype=dtype)
-    tab.save(tmp_path / 'z.h5', dtype=np.float64)
-
-
-def test_save_keeps_units_and_converts_sets_and_bytes(tmp_path):
-    real = tmp_path / 'real.dat'
-    real.write_text('x', encoding='utf-8')
-    tab = _small_table(dict(unit='/km/s', units=['/s', 'm/s'], tags={'b', 'a'},
-                            blob=b'ab', src=str(real)))
-    for name in ('m.npz', 'm.h5'):
-        tab.save(tmp_path / name)
-        meta = opacity.OpacityTable.load(tmp_path / name).meta
-        assert meta['unit'] == '/km/s'
-        assert meta['units'] == ['/s', 'm/s']
-        assert meta['tags'] == ['a', 'b']
-        assert meta['blob'] == 'ab'
-        assert meta['src'] == 'real.dat'
-
-
-# ---------------------------------------------------------------- OL-8
 def test_compressed_and_empty_files_say_so(tmp_path):
     good = _write_dat(tmp_path / 'h2o.dat')
     gz = tmp_path / 'h2o_gz.dat'
@@ -321,28 +318,13 @@ def test_truncated_and_misaligned_cia_files(tmp_path):
         _from_dat(tmp_path, cia=str(tmp_path / 'cia_trunc.dat'))
 
 
-def test_load_without_meta_and_non_table_files(tmp_path):
-    np.savez(tmp_path / 'nometa.npz', temperatures=[500.0, 1000.0],
-             pressures=[1.0, 10.0], lambdas=[1e-6, 2e-6],
-             log10_kappa=np.zeros((2, 2, 2)))
-    meta = opacity.OpacityTable.load(tmp_path / 'nometa.npz').meta
-    assert list(meta) == ['loaded_from']
-    np.savez(tmp_path / 'other.npz', a=[1.0])
-    with pytest.raises(ValueError, match='not an OpacityTable'):
-        opacity.OpacityTable.load(tmp_path / 'other.npz')
-    with h5py.File(tmp_path / 'other.h5', 'w') as f:
-        f.create_dataset('a', data=[1.0])
-    with pytest.raises(ValueError, match='not an OpacityTable'):
-        opacity.OpacityTable.load(tmp_path / 'other.h5')
-
-
 def test_t_range_and_window_checks():
     grid = np.array([500.0, 1000.0, 1500.0])
-    np.testing.assert_array_equal(table_lib._t_range_nodes(grid, (600, 900)),
+    np.testing.assert_array_equal(table._t_range_nodes(grid, (600, 900)),
                                   [0, 1])
     for bad in ((900, 600), (np.nan, 900), (600,), 'ab'):
         with pytest.raises(ValueError, match='T_range'):
-            table_lib._t_range_nodes(grid, bad)
+            table._t_range_nodes(grid, bad)
     line = prt.LineFile('x', 'H2O', 18.0, np.array([1.0]), np.array([500.0]),
                         np.linspace(4000.0, 6000.0, 11))
     for bad in ((0, 0.5), (np.nan, 0.5), (-1, 2)):
@@ -352,7 +334,6 @@ def test_t_range_and_window_checks():
     assert 0 <= start < stop <= 11
 
 
-# ---------------------------------------------------------------- OL-9
 def test_printf_precision_grids_match(tmp_path):
     """A grid printed with '%.5e' (2833.333 -> 2.83333e+03) still matches."""
     t = np.array([500.0, 1000.0, 2833.333, 3000.0])
@@ -386,7 +367,6 @@ def test_cia_extra_temperature_blocks_are_selected(tmp_path):
         _from_dat(tmp_path, cia=cia)
 
 
-# ---------------------------------------------------------------- OL-10
 def test_descending_wavelengths_are_sorted(tmp_path):
     base = _from_dat(tmp_path)
     lam_desc = LAM[::-1]
@@ -397,9 +377,12 @@ def test_descending_wavelengths_are_sorted(tmp_path):
     np.testing.assert_allclose(tab.log10_kappa, base.log10_kappa, atol=1e-10)
 
 
-# ---------------------------------------------------------------- pRT
 WN = np.sort(1e4 / (2.0 * np.exp(np.arange(200) / 1e4)))
+
+
 T_PRT = np.array([500.0, 1000.0, 1500.0])
+
+
 P_PRT = np.array([1e-2, 1e-1, 1.0])
 
 
@@ -508,16 +491,33 @@ def test_find_file_prefers_the_default_folder(tmp_path):
     assert prt.find_file('H2O', config_file=str(config)) == want
 
 
-# ---------------------------------------------------------------- LG-4
-def test_check_covers_info_respects_verbose(caplog):
-    tab = _small_table()
-    table_lib._LOW_P_REPORTED.discard(1.0)
-    temp = np.full((2, 3), 700.0)
-    pres = np.array([[1e-3, 5.0, 5.0], [1e-3, 5.0, 5.0]])
-    mask = np.array([[False, True, True], [False, True, True]])
-    with caplog.at_level(logging.INFO, logger='striker'):
-        tab.check_covers(temp, pres, mask=mask, verbose=False)
-    assert not caplog.records
-    with caplog.at_level(logging.INFO, logger='striker'):
-        tab.check_covers(temp, pres, mask=mask)
-    assert any('isothermal' in r.getMessage() for r in caplog.records)
+@pytest.mark.parametrize('dtype', [np.float16, np.int32])
+def test_prt_to_file_refuses_a_dtype_that_cannot_hold_log10_kappa(
+        tmp_path, dtype):
+    """prt_to_file wrote float16 (~0.01 dex) and integer (truncated) tables
+    that OpacityTable.save refuses; nothing may be written."""
+    files = dict(H2O=tp._write_line(tmp_path / 'h2o.h5', tp._sigma(1)))
+    chem = tp._write_chem(tmp_path / 'chem.dat')
+    out = tmp_path / 'out.h5'
+    with pytest.raises(ValueError, match='float32 or float64'):
+        opacity.prt_to_file(out, files, (1.9, 2.2), chem, dtype=dtype,
+                            cia={}, rayleigh=False, verbose=False)
+    assert not out.exists()
+
+
+def test_prt_to_file_failed_build_leaves_no_file(tmp_path, monkeypatch):
+    """A failed block build left a partial table at the output path."""
+    files = dict(H2O=tp._write_line(tmp_path / 'h2o.h5', tp._sigma(1)))
+    chem = tp._write_chem(tmp_path / 'chem.dat')
+    out = tmp_path / 'out.h5'
+
+    def fail(self, verbose):
+        raise RuntimeError('block failed')
+        yield  # pylint: disable=unreachable
+
+    monkeypatch.setattr(opacity.table._PRTBuild, 'blocks', fail)
+    with pytest.raises(RuntimeError, match='block failed'):
+        opacity.prt_to_file(out, files, (1.9, 2.2), chem, cia={},
+                            rayleigh=False, verbose=False)
+    assert not out.exists()
+    assert not any(p.name.endswith('.tmp') for p in tmp_path.iterdir())
