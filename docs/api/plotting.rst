@@ -28,11 +28,13 @@ Style
 
 All these plots share one matplotlib style file,
 ``striker/plotting/striker.mplstyle`` (its path is ``plotting.STYLE``). Edit
-that file to change how every striker figure looks. It starts with
-commented-out examples, grouped by section. Each plotting function draws
-inside the style for the duration of the call only. So the plots are styled
-even if you never ask for it, and your global matplotlib settings are left
-unchanged. To use the style for your own figures as well::
+that file to change how every striker figure looks. It starts with notes.
+Its settings are grouped by section, and most are commented-out examples.
+Each function that draws a figure does so inside the style, for the duration
+of the call only. So the plots are styled even if you never ask for it, and
+your global matplotlib settings are left unchanged. (``field_on_pressure``
+and ``limb_velocities`` return arrays and draw nothing.) To use the style for
+your own figures as well::
 
     plotting.use_style()           # for the rest of the session
     with plotting.style_context():  # or just for this block

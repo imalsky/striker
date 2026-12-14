@@ -6,6 +6,7 @@ The public modules. Start with :mod:`striker.spectra`.
 .. toctree::
    :maxdepth: 1
 
+   striker
    spectra
    gcm
    opacity

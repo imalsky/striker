@@ -2,7 +2,8 @@ Internals
 =========
 
 Lower-level modules: the transmission and emission machinery (striker.rt), the
-opacity lookups and file readers (striker.opacity). Most users do not need these directly.
+opacity lookups and file readers (striker.opacity), and shared helpers
+(striker.utils). Most users do not need these directly.
 
 .. toctree::
    :maxdepth: 1
