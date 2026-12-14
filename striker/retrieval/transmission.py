@@ -114,7 +114,8 @@ class Transmission3D:
 
     Doppler shifts are set by a DopplerSettings. Make its reference phases
     nodes themselves (those need no expansion), about 15 deg apart: mode
-    'second' is then within 0.3% of 'exact' on the line signal.
+    'second' is then within 0.31% of 'exact' on the line signal (see
+    docs/retrievals.rst).
 
     Attributes:
       grid: The Grid.

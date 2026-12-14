@@ -12,6 +12,7 @@ Modules:
 - lookup: interpolating log10 kappa at (T, P, wavelength).
 - chimera: CHIMERA cross-section, CIA and chemistry readers; abundance_at.
 - prt: readers for petitRADTRANS (pRT 3) line-by-line and CIA files.
+- providers: PCAOpacity and GridOpacity, opacity providers for retrievals.
 """
 from striker.opacity import table
 

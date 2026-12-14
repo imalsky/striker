@@ -106,8 +106,7 @@ def check_grid(grid):
       grid: The first argument of a model.
 
     Raises:
-      TypeError: If grid is not a Grid (the models took lat, lon, n_levels,
-        ... before: put those in a Grid).
+      TypeError: If grid is not a Grid.
     """
     if not isinstance(grid, Grid):
         raise TypeError(

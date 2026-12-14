@@ -13,7 +13,7 @@ import numpy as np
 from striker.utils import constants
 
 # Slope of log10 kappa in log10 P below the table's lowest pressure (kappa
-# per volume proportional to the number density; see the module docstring).
+# per volume proportional to the number density; see docs/inputs.rst).
 LOW_PRESSURE_SLOPE = 1.0
 # Rounding slack [dex] at the lowest pressure node (float32 log10 P).
 _LOW_P_TOLERANCE_DEX = 1e-6
