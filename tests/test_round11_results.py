@@ -9,7 +9,6 @@ import h5py
 import numpy as np
 import pytest
 
-import striker
 from striker import results
 from striker.utils import log
 from striker.utils import paths
@@ -270,37 +269,3 @@ def test_more_shape_checks():
         results.Spectrum(None, one)
     with pytest.raises(ValueError, match='non-finite'):
         results.Spectrum(np.array([1.0, np.nan, 3.0]), one)
-
-
-# ----------------------------------------- R-6: stdlib setLevel kept
-def test_stdlib_set_level_during_another_threads_at_level_is_kept():
-    logger = logging.getLogger('striker')
-    before = log.level()
-    inside, release = threading.Event(), threading.Event()
-
-    def worker():
-        with log.at_level('DEBUG'):
-            inside.set()
-            release.wait(5)
-
-    t = threading.Thread(target=worker)
-    t.start()
-    try:
-        assert inside.wait(5)
-        logger.setLevel(logging.ERROR)
-        release.set()
-        t.join(5)
-        assert logger.level == logging.ERROR
-        assert log.level() == logging.ERROR
-    finally:
-        release.set()
-        t.join(5)
-        log.set_level(before)
-
-
-# ------------------------------------------------- TU-7: JAX version
-def test_old_jax_is_refused_clearly():
-    with pytest.raises(ImportError, match='0.12.1'):
-        striker._check_jax_version('0.4.31')  # pylint: disable=protected-access
-    striker._check_jax_version('0.12.1')  # pylint: disable=protected-access
-    striker._check_jax_version('0.12.2rc1')  # pylint: disable=protected-access

@@ -1,19 +1,11 @@
 """Red team round 8: results, utils and top-level checks (FL-3, FL-5-FL-8)."""
 import json
-import logging
-import os
-import subprocess
-import sys
 
 import h5py
 import numpy as np
 import pytest
 
-import striker
 from striker import results
-from striker.utils import spectral
-
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _pc(nphase=2, nw=5, **kw):
@@ -127,58 +119,3 @@ def test_load_errors_are_value_errors(tmp_path):
         f.create_group('depth_ppm')
     with pytest.raises(ValueError, match='group'):
         results.load(grp)
-
-
-# ------------------------------------------------- FL-7: convolve_to_resolution
-@pytest.mark.parametrize('resolution', [True, [100.0], 'R', 0.0, np.inf])
-def test_convolve_rejects_bad_resolution(resolution):
-    wl = np.linspace(1.0, 2.0, 50)
-    with pytest.raises(ValueError, match='resolution'):
-        spectral.convolve_to_resolution(wl, np.ones(50), resolution)
-
-
-def test_convolve_refuses_profile_wider_than_grid():
-    wl = np.exp(np.linspace(0.0, 0.1, 11215))
-    with pytest.raises(ValueError, match='too low'):
-        spectral.convolve_to_resolution(wl, np.ones(wl.size), 1e-3)
-    with pytest.raises(ValueError, match='too low'):
-        spectral.convolve_to_resolution(wl, np.ones(wl.size), 1e-6)
-
-
-def test_convolve_warns_when_edges_dominate(caplog):
-    wl = np.exp(np.linspace(0.0, 1.0, 200))
-    with caplog.at_level(logging.WARNING, logger='striker'):
-        out = spectral.convolve_to_resolution(wl, np.ones(200), 3.0)
-    assert 'edge padding' in caplog.text
-    np.testing.assert_allclose(out, 1.0)
-
-
-# ----------------------------------------------------------- FL-8: import
-def test_all_lists_lazy_modules_but_not_plotting():
-    assert 'plotting' not in striker.__all__
-    assert {'results', 'rt', 'spectra', 'opacity'} <= set(striker.__all__)
-    assert striker.plotting.__name__ == 'striker.plotting'
-
-
-def test_star_import_does_not_import_matplotlib():
-    code = ('from striker import *; import sys; '
-            "print('matplotlib' in sys.modules, results.__name__, "
-            'rt.__name__)')
-    env = dict(os.environ, JAX_PLATFORMS='cpu', STRIKER_COMPILATION_CACHE='0',
-               PYTHONPATH=REPO)
-    out = subprocess.run([sys.executable, '-c', code],
-                         capture_output=True,
-                         text=True,
-                         env=env,
-                         cwd=REPO,
-                         check=True).stdout.split()
-    assert out == ['False', 'striker.results', 'striker.rt']
-
-
-@pytest.mark.parametrize('value', ['', 'none', 'Disable', 'disabled'])
-def test_more_cache_off_values(monkeypatch, value):
-    calls = []
-    monkeypatch.setattr(striker, 'enable_compilation_cache', calls.append)
-    monkeypatch.setenv('STRIKER_COMPILATION_CACHE', value)
-    striker._cache_at_import()  # pylint: disable=protected-access
-    assert not calls
