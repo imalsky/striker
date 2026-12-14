@@ -46,6 +46,9 @@ _check_jax_version(jax.__version__)
 # GPUs use JAX_PLATFORMS=cpu: Metal has no float64.
 jax.config.update('jax_enable_x64', True)
 
+# The atmosphere and utility modules keep their short top-level names: `from
+# striker import gcm` and `import striker.gcm` (striker/gcm.py and friends,
+# which hand back these same module objects).
 # pylint: disable=wrong-import-position
 from striker.atmosphere import clouds
 from striker.atmosphere import gcm
@@ -101,11 +104,8 @@ def __getattr__(name):
 def __dir__():
     return sorted(set(globals()) | set(_LAZY))
 
-set_log_level = log.set_level
 
-# The atmosphere and utility modules keep their short top-level names: `from
-# striker import gcm` (bound above) and `import striker.gcm` (striker/gcm.py
-# and friends, which hand back these same module objects).
+set_log_level = log.set_level
 
 # Compiled programs smaller or faster to build than this are not worth a disk
 # write; the cap bounds the cache directory [bytes].
