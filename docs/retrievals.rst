@@ -95,9 +95,10 @@ their geometry is float64. Importing striker turns it on. A model refuses to be
 built if it was turned off afterwards, with a ``RuntimeError`` that names the
 fix (``jax.config.update('jax_enable_x64', True)``). Without the check a
 float64 provider would run in float32, silently. ``chunk`` is the number of
-wavelengths per batch. ``Transmission3D`` needs a positive integer (default
-2048) and raises ``ValueError`` for anything else, ``None`` and a ``bool``
-included. ``Emission3D`` also accepts ``None``, which picks the most that fits
+wavelengths per batch. ``Transmission3D`` needs a positive whole number
+(default 2048): an integral float such as ``8.0`` and a 0-d array count as
+their number. It raises ``ValueError`` for anything else, ``None`` and a
+``bool`` included. ``Emission3D`` also accepts ``None``, which picks the most that fits
 its memory budget (see below). ``Transmission3D`` also takes ``precision``
 (``'highest'``, the default, ``'high'`` or ``'default'``), the precision of
 its matrix products. On a GPU, float32 products at ``'high'`` and
@@ -159,8 +160,8 @@ Vertical scheme
 
 The scheme is ``shell='linear'``. kappa is evaluated at the levels and is
 linear in radius between them. Chord segments are integrated exactly, and the
-disc integral uses the trapezoid rule in r^2. In the convergence study made
-with tran3d.py (a toy ultra-hot Jupiter), 30 levels gave 0.7% of the line
+disc integral uses the trapezoid rule in r^2. In a convergence study on a
+toy ultra-hot Jupiter, 30 levels gave 0.7% of the line
 signal, where the C code's scheme needed more than 120 levels for the same
 accuracy.
 
@@ -188,8 +189,8 @@ finite, positive and below ``doppler.MAX_SPEED_FRACTION`` of c.
   first or second order, which avoids a gather per phase.
 
 Phases are periodic: a node at 350 deg is 2.5 deg from a reference at -7.5.
-Choose reference phases that are nodes themselves, about 15 deg apart. In the
-tran3d.py study, with references at +-7.5 deg, second order was within 0.31%
+Choose reference phases that are nodes themselves, about 15 deg apart. In
+that study, with references at +-7.5 deg, second order was within 0.31%
 of the line signal at every node. The test suite checks second order against
 exact shifts on a synthetic table (0.18% of the Doppler signal).
 
@@ -314,6 +315,16 @@ Agreement with Transit3D
 ``fast_transit.Transit3D`` built with ``shell='linear'``,
 ``kappa_blend='linear'`` and ``latitude_drift=False`` matches
 ``Transmission3D`` without Doppler. The test suite checks this to 1e-10.
+
+Not in Transmission3D yet
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The forward transmission has these. Transmission3D does not.
+
+- The ``'state'`` and ``'log'`` blends of ``kappa_blend``. Transmission3D
+  blends kappa linearly.
+- Latitude drift (``latitude_drift``). Each ray reads its tangent row.
+- Smooth decks. ``cloud_top_pa`` is a gray deck on whole cells.
 
 Units
 -----
@@ -517,8 +528,8 @@ or NaN (it can be nonzero without a NaN).
 On the HAT-P-32b clear case (48 x 96 x 60 cells, 31783 wavelengths, one
 phase, float32, RTX 6000 Ada, median of 10 calls) a call takes 81.7 ms on
 the kernel path with the budget of 700-2800 K and 1127 ms on the JAX path.
-With every row the kernel path is about 2 times slower (146 ms, from an
-earlier measurement of the same case that was not repeated). A vmap over
+With every row the kernel path is about 2 times slower (146 ms, measured
+once). A vmap over
 samples is no faster per sample: the kernels run one after another.
 
 Agreement with the forward code

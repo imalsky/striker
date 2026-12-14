@@ -62,7 +62,7 @@ The tests that need the data skip without it.
 
 | | contents |
 |---|---|
-| `spectra` | the entry points: `transmission`, `TransmissionModel` (build once, call many times), `emission`, `phase_curve`, `transmission_contribution`, `emission_contribution`, `load`, `convolve_to_resolution` |
+| `spectra` | the entry points: `transmission`, `TransmissionModel` (build once, call many times), `emission`, `EmissionModel` (the same for emission), `phase_curve`, `transmission_contribution`, `emission_contribution`, `load`, `convolve_to_resolution` |
 | `results` | `Spectrum`, `EmissionSpectrum`, `PhaseCurve`, `Contribution`, saved and loaded as HDF5 |
 | `atmosphere/` | `gcm`: `Atmosphere` (lat, lon, altitude grid, P, T, winds, clouds), `read_rm`, `read_tp_table`, `with_temperature` (re-balances hydrostatically); `clouds`: `Cloud`, `BinnedCloud`, `gray_deck`, `power_law_haze`; `rm_clouds`: Roman & Rauscher condensate clouds from an RM run. Also importable as `striker.gcm`, `striker.clouds`, `striker.rm_clouds` |
 | `opacity/` | `OpacityTable`: log₁₀ κ(T, P, λ) with equilibrium chemistry, built `from_dat`, `from_pca` or `from_prt`, `save` / `load` (`.h5` loads a wavelength window lazily), `subset`; `prt_to_file`. Readers: `chimera` (CHIMERA .dat, CIA, chemistry), `prt` (petitRADTRANS, read a window and stride at a time); `lookup` (interpolation) |
@@ -145,7 +145,7 @@ window (2,598 wavelengths), against the original C codes (before the clear-sky s
 | emission (two-stream, clear) | 49.8 s | 2.8 s (9.5 core-s) | 0.30 s |
 | emission + Doppler | 60.0 s | 5.7 s (22.9 core-s) | 0.23 s |
 
-The transmission rows predate the per-crossing engine and the `'state'` blend (both since round 8–9); a recent
+The transmission rows predate the per-crossing engine and the `'state'` blend; a recent
 CPU check gave ~1.1–1.5 s for the first two rows on a busy machine, and the GPU rows have not been re-measured.
 Transmission times are calls of a `TransmissionModel` with its geometry reused. A one-off `spectra.transmission`
 call also builds the geometry and compiles: ~0.8–1.8 s on either device, ~0.25 s on the GPU once JAX's compilation

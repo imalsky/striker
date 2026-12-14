@@ -13,7 +13,7 @@ Quickstart
 
 The entry points are in :mod:`striker.spectra`: ``transmission``,
 ``TransmissionModel`` (build once, call many times), ``emission``,
-``phase_curve``, ``transmission_contribution``, ``emission_contribution`` and
+``EmissionModel`` (the same for emission), ``phase_curve``, ``transmission_contribution``, ``emission_contribution`` and
 ``load``. Atmospheres come from :mod:`striker.atmosphere.gcm`, opacities from
 :mod:`striker.opacity`, clouds from :mod:`striker.atmosphere.clouds` and
 :mod:`striker.atmosphere.rm_clouds`, and quick-look plots from
@@ -42,12 +42,14 @@ Both backends trace the same rays through the 3D atmosphere (the C code's
 
 The fast backend converges to a brute-force ray tracer as the grid is
 refined; reading only the tangent row leaves a systematic error of ~1-2% of
-a scale height. With ``latitude_drift=False`` the two backends agree to
-~0.1 ppm with the same shell scheme.
+a scale height. With ``latitude_drift=False`` and the same shell scheme the
+two backends agree closely; README.md gives the measured differences.
 
-Limitations: no limb darkening, no ingress or egress, and Doppler shifts
-are the planet's winds and rotation only (apply the orbital and systemic
-velocities yourself).
+Limitations: no limb darkening, and Doppler shifts are the planet's winds
+and rotation only (apply the orbital and systemic velocities yourself).
+The depths are for the planet fully on the stellar disc; for ingress and
+egress, ``TransmissionModel.limb_map`` gives each ray's transmittance and
+position on the sky.
 
 Conventions
 -----------

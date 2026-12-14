@@ -54,3 +54,11 @@ Functions
 .. autofunction:: striker.plotting.limb_velocity
 .. autofunction:: striker.plotting.limb_velocities
 .. autofunction:: striker.plotting.contribution
+
+Style functions
+---------------
+
+.. autofunction:: striker.plotting.set_style
+.. autofunction:: striker.plotting.get_style
+.. autofunction:: striker.plotting.use_style
+.. autofunction:: striker.plotting.style_context
