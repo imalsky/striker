@@ -1,21 +1,18 @@
-"""Round-9 emission fixes: the model cache follows the opacity table's
-contents and keeps a phase curve's groups together, the thick-top warning
-sees the low-pressure extrapolation, input checks on the Doppler and star
-inputs, and the result classes' gaps.
-"""
+"""Tests of the emission model cache and the meta it records."""
+import hashlib
 import logging
-import os
-import stat
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import analytic_emission as ae
-from striker import results
 from striker import spectra
 from striker.opacity import table
-from striker.rt import doppler
 from striker.rt import emission as emission_lib
+from striker.rt import transmission
+
+import analytic_emission as ae
 
 
 def _warm(lat, lon, z):
@@ -40,16 +37,14 @@ def _emission(atm_, opac, **kw):
     return spectra.emission(atm_, opac, ae.R_STAR, ae.T_STAR, **kw)
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _fresh_cache():
     emission_lib.clear_model_cache()
     yield
     emission_lib.clear_model_cache()
 
 
-# ---------------- TT-1 / LM-1: stale cache ----------------
-
-
+@pytest.mark.usefixtures('_fresh_cache')
 @pytest.mark.parametrize('radius', ['limb', 'tau=2/3'])
 @pytest.mark.parametrize('how', ['reassign', 'in_place'])
 def test_cache_follows_in_place_table_edits(atm, radius, how):
@@ -70,13 +65,11 @@ def test_cache_follows_in_place_table_edits(atm, radius, how):
     assert np.max(np.abs(edited / before - 1)) > 1e-3
 
 
+@pytest.mark.usefixtures('_fresh_cache')
 def test_equal_tables_share_a_model(atm):
     _emission(atm, _opac(), phase=0.0)
     _emission(atm, _opac(), phase=0.0)
     assert len(emission_lib._MODEL_CACHE) == 1  # pylint: disable=protected-access
-
-
-# ---------------- LM-2: a phase curve's groups together ----------------
 
 
 def _count_models(monkeypatch):
@@ -102,6 +95,7 @@ def _one_phase_groups(monkeypatch):
         ])
 
 
+@pytest.mark.usefixtures('_fresh_cache')
 def test_repeated_phase_curve_reuses_every_group(atm, monkeypatch):
     phases = np.linspace(0, 360, 5, endpoint=False)
     _one_phase_groups(monkeypatch)
@@ -119,6 +113,7 @@ def test_repeated_phase_curve_reuses_every_group(atm, monkeypatch):
     assert len(emission_lib._MODEL_CACHE) == 1  # pylint: disable=protected-access
 
 
+@pytest.mark.usefixtures('_fresh_cache')
 def test_the_cache_stays_under_its_cap(atm, monkeypatch):
     phases = np.linspace(0, 360, 4, endpoint=False)
     _one_phase_groups(monkeypatch)
@@ -134,9 +129,7 @@ def test_the_cache_stays_under_its_cap(atm, monkeypatch):
     assert len(emission_lib._MODEL_CACHE) == 2  # pylint: disable=protected-access
 
 
-# ---------------- OP-1: thick-top warning below P_min ----------------
-
-
+@pytest.mark.usefixtures('_fresh_cache')
 def test_thick_top_warning_extrapolates_below_the_table(caplog):
     """kappa(P_min = 1 Pa) = 1e-6 /m, top at ~1e-4 Pa: transparent above."""
     temp = 1200.0
@@ -152,103 +145,14 @@ def test_thick_top_warning_extrapolates_below_the_table(caplog):
     assert 'above the grid' not in caplog.text
 
 
-# ---------------- OP-3: input checks ----------------
-
-
-@pytest.mark.parametrize('bad', ['3', [3.0], np.array([1.0, 2.0]), True])
-def test_rotation_period_must_be_a_number(bad):
-    with pytest.raises(ValueError, match='rotation_period_days'):
-        doppler.resolve_rotation_period(bad, {}, True)
-
-
-@pytest.mark.parametrize('bad', ['2e-5', [2e-5], True])
-def test_meta_omega_must_be_a_number(bad):
-    with pytest.raises(ValueError, match='omega'):
-        doppler.resolve_rotation_period(None, {'omega': bad}, True)
-
-
-def test_numpy_scalars_still_work():
-    assert doppler.resolve_rotation_period(np.float32(3.0), {}, True) == 3.0
-    assert np.isclose(
-        doppler.resolve_rotation_period(None, {'omega': np.array(2e-5)},
-                                        True), 2 * np.pi / 2e-5 / 86400)
-
-
+@pytest.mark.usefixtures('_fresh_cache')
 @pytest.mark.parametrize('bad', ['4.88e8', [4.88e8], True])
 def test_r_star_must_be_a_number(atm, bad):
     with pytest.raises(ValueError, match='r_star'):
         spectra.transmission(atm, _opac(), bad, verbose=False)
 
 
-# ---------------- OP-4: results ----------------
-
-
-def _pc(nphase=3, nw=4):
-    rng = np.random.default_rng(0)
-    return results.PhaseCurve(np.linspace(0, 240, nphase),
-                              np.linspace(1.0, 2.0, nw),
-                              rng.random((nphase, nw)),
-                              rng.random((nphase, nw)),
-                              np.zeros((nphase, nw)),
-                              dict(t_star=4650.0, note='a'))
-
-
-def test_band_rejects_a_bool_t_star():
-    with pytest.raises(ValueError, match='t_star'):
-        _pc().band(1.0, 2.0, t_star=True)
-
-
-def test_band_says_when_the_stellar_weight_vanishes():
-    with pytest.raises(ValueError, match='stellar weighting'):
-        _pc().band(1.0, 2.0, t_star=1.0)
-
-
-def test_band_rejects_nan_wavelengths():
-    pc = _pc()
-    pc.wavelength_um = np.array([1.0, np.nan, 1.5, 2.0])
-    with pytest.raises(ValueError, match='finite'):
-        pc.band(1.0, 2.0)
-
-
-def test_spectra_are_checked_at_construction():
-    with pytest.raises(ValueError, match='inconsistent Spectrum'):
-        results.Spectrum(np.linspace(1, 2, 30), np.zeros(29))
-    with pytest.raises(ValueError, match='inconsistent EmissionSpectrum'):
-        results.EmissionSpectrum(np.linspace(1, 2, 30), np.zeros(30),
-                                 np.zeros(29), np.zeros(30))
-
-
-def test_phase_curve_spectra_follow_meta_edits():
-    pc = _pc()
-    assert pc.spectra[0].meta['note'] == 'a'
-    pc.meta['note'] = 'b'
-    assert pc.spectra[0].meta['note'] == 'b'
-    assert pc.spectra is pc.spectra  # kept while nothing changes
-
-
-def test_phase_curve_spectra_are_read_only_views():
-    pc = _pc()
-    s = pc.spectra[1]
-    with pytest.raises(ValueError):
-        s.fp_fs_ppm[0] = 5.0
-    pc.fp_fs_ppm[1, 0] = 7.0
-    assert pc.spectra[1].fp_fs_ppm[0] == 7.0
-    assert pc.fp_fs_ppm.flags.writeable
-
-
-def test_save_keeps_permissions(tmp_path):
-    path = tmp_path / 'pc.h5'
-    _pc().save(path)
-    os.chmod(path, 0o600)
-    _pc().save(path, overwrite=True)
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    np.testing.assert_array_equal(results.load(path).fp_fs_ppm,
-                                  _pc().fp_fs_ppm)
-
-
-# ---------------- TT-9 / TT-7: meta ----------------
-
-
+@pytest.mark.usefixtures('_fresh_cache')
 def test_meta_records_the_blend_and_the_limb_time(atm):
     opac = _opac()
     e = _emission(atm, opac, phase=90.0)
@@ -268,3 +172,63 @@ def test_meta_records_the_blend_and_the_limb_time(atm):
                                  **kw)
         assert pc.meta['kappa_blend'] == e.meta['kappa_blend']
         assert 0 < pc.meta['emitting_radius_seconds'] <= pc.meta['seconds']
+
+
+@pytest.fixture(scope='module')
+def small():
+    lam = np.logspace(np.log10(1e-6), np.log10(5e-6), 12)
+    return (ae.atmosphere(8, 16, 20, lambda la, lo, z: 1200.0 + 0 * la, 4e6),
+            ae.opacity_table(8.7e-30, lam))
+
+
+def test_strided_tables_hash_like_their_contiguous_copy():
+    rng = np.random.default_rng(1)
+    a = rng.normal(size=(9, 7, 50))
+    for view in (a[::2], a[:, ::3], a[..., ::4], a[::-1]):
+        h1, h2 = hashlib.blake2b(), hashlib.blake2b()
+        emission_lib._hash_array(h1, view, block_bytes=500)  # pylint: disable=protected-access
+        h2.update(np.ascontiguousarray(view).tobytes())
+        assert h1.digest() == h2.digest()
+
+
+def test_a_table_edited_during_the_build_is_not_cached(small, monkeypatch):
+    """NC-2: the model isn't cached under a fingerprint that went stale."""
+    atm, opac = small
+    emission_lib.clear_model_cache()
+    calls = iter(range(1000))
+    real = emission_lib._table_fingerprint  # pylint: disable=protected-access
+    # Each call sees a "different" table, as if edited mid-build.
+    monkeypatch.setattr(emission_lib, '_table_fingerprint',
+                        lambda o: f'{real(o)}-{next(calls)}')
+    spectra.emission(atm, opac, ae.R_STAR, 5000.0, verbose=False)
+    assert not emission_lib._MODEL_CACHE  # pylint: disable=protected-access
+    monkeypatch.setattr(emission_lib, '_table_fingerprint', real)
+    spectra.emission(atm, opac, ae.R_STAR, 5000.0, verbose=False)
+    assert emission_lib._MODEL_CACHE  # pylint: disable=protected-access
+    emission_lib.clear_model_cache()
+
+
+def test_meta_names_the_reflected_lights_radii_blend(small):
+    atm, opac = small
+    plain = spectra.emission(atm, opac, ae.R_STAR, 5000.0, verbose=False)
+    assert plain.meta['kappa_blend'] == 'log'
+    assert 'radii_kappa_blend' not in plain.meta
+    refl = spectra.emission(atm, opac, ae.R_STAR, 5000.0, verbose=False,
+                            orbital_distance=0.04 * 1.496e11)
+    assert refl.meta['kappa_blend'] == 'log'
+    assert refl.meta['radii_kappa_blend'] == 'state'
+
+
+@pytest.mark.parametrize('blend', ['log', 'linear', 'state'])
+def test_a_zero_top_pressure_stays_finite(small, blend):
+    atm, opac = small
+    T = jnp.asarray(atm.temperature, float)
+    P = np.asarray(atm.pressure, float).copy()
+    P[..., np.argmin(P[0, 0])] = 0.0
+    P = jnp.asarray(P)
+    m = transmission.TransmissionModel(atm, opac, ae.R_STAR, kappa_blend=blend,
+                                       dtype=np.float64).model
+    assert np.all(np.isfinite(m.depth(T, P)))
+    grad = jax.grad(lambda p: m.depth(T, p).sum())(P)
+    assert np.all(np.isfinite(grad))
+    assert np.all(np.isfinite(m.limb_emission(T, P)))

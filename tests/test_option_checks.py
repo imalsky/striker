@@ -1,17 +1,31 @@
-"""Round-8 red-team fixes: low-pressure opacity, option checks, result meta."""
+"""Tests of the option and number checks of the transmission and emission
+front ends, and of the opacity below the lowest table pressure."""
 import logging
 
 import jax
 import numpy as np
 import pytest
 
-import analytic_3d as a3
 from striker import spectra
 from striker.opacity import lookup
 from striker.opacity import table as table_mod
 from striker.rt import doppler as doppler_lib
 from striker.rt import fast_transit as ft
 from striker.rt import transmission as trm
+from striker.utils import checks
+from striker.utils import log
+
+import analytic_3d as a3
+from test_emission_model_cache import _fresh_cache
+from test_plotting_maps import _close_figures
+
+
+@pytest.mark.usefixtures('_close_figures')
+def test_nan_rotation_rate_warns(caplog):
+    log.reset_once()
+    with caplog.at_level(logging.WARNING, logger='striker'):
+        checks.warn_if_omega_implausible(float('nan'))
+    assert 'not finite' in caplog.text
 
 
 @pytest.fixture(scope='module')
@@ -34,7 +48,6 @@ def small():
     return a3.atmosphere(8, 16, 24, dt=300.0)
 
 
-# ------------------------------------------------- MS-6: below P_min
 def test_lookup_extrapolates_as_p_below_the_table(cut):
     """Checks kappa(P) = kappa(P_min) P / P_min below the lowest node."""
     args = (cut.temperatures, cut.pressures_log10, cut.lambdas,
@@ -93,7 +106,6 @@ def test_check_covers_low_pressure_wording(cut, small, caplog):
     assert 'clamped' not in caplog.text
 
 
-# ------------------------------------------- FL-1 / FL-2: shell, convention
 @pytest.mark.parametrize('shell', ['Linear', 'LINEAR', 'C', 'Mid', 'lin', '',
                                    'bogus', None])
 def test_unknown_shell_raises(gray, small, shell):
@@ -126,7 +138,6 @@ def test_unknown_convention_raises(gray, small, convention):
                         rotation=False)
 
 
-# ------------------------------------------------------ FL-3: result meta
 def test_result_meta_is_not_shared(gray, small):
     """Checks editing one result's meta changes nothing else."""
     model = trm.TransmissionModel(small, gray, a3.R_STAR, phase=[0.0, 1.0])
@@ -145,7 +156,6 @@ def test_result_meta_is_not_shared(gray, small):
     assert model.meta['phase'] == [0.0, 1.0]
 
 
-# ------------------------------------------------- FL-4: argument checks
 @pytest.mark.parametrize('kw, match', [
     (dict(phase=[]), 'phase must be'),
     (dict(phase=[[0.0, 1.0]]), 'phase must be'),
@@ -181,7 +191,6 @@ def test_contribution_names_unknown_keywords(gray, small):
         spectra.transmission_contribution(small, gray, a3.R_STAR, bogus=1)
 
 
-# -------------------------------------------------------------- MS-8
 def test_rotation_error_mentions_omega():
     """Checks the missing-period error points to meta['omega']."""
     with pytest.raises(ValueError, match="meta\\['omega'\\]"):
@@ -194,3 +203,25 @@ def test_no_duplicate_constants():
     assert constants.C_M_S == float(constants.C)
     assert not hasattr(ft, 'C_M_S') and not hasattr(trm, 'C_LIGHT')
     assert not hasattr(ft, 'G_NEWTON')
+
+
+@pytest.mark.usefixtures('_fresh_cache')
+@pytest.mark.parametrize('bad', ['3', [3.0], np.array([1.0, 2.0]), True])
+def test_rotation_period_must_be_a_number(bad):
+    with pytest.raises(ValueError, match='rotation_period_days'):
+        doppler_lib.resolve_rotation_period(bad, {}, True)
+
+
+@pytest.mark.usefixtures('_fresh_cache')
+@pytest.mark.parametrize('bad', ['2e-5', [2e-5], True])
+def test_meta_omega_must_be_a_number(bad):
+    with pytest.raises(ValueError, match='omega'):
+        doppler_lib.resolve_rotation_period(None, {'omega': bad}, True)
+
+
+@pytest.mark.usefixtures('_fresh_cache')
+def test_numpy_scalars_still_work():
+    assert doppler_lib.resolve_rotation_period(np.float32(3.0), {}, True) == 3.0
+    assert np.isclose(
+        doppler_lib.resolve_rotation_period(None, {'omega': np.array(2e-5)},
+                                        True), 2 * np.pi / 2e-5 / 86400)
