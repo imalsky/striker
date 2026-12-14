@@ -5,8 +5,7 @@ striker.spectra
 
 The names collected here:
 
-``transmission``, ``TransmissionModel``, ``LimbMap``,
-``transmission_contribution``
+``transmission``, ``TransmissionModel``, ``LimbMap``, ``transmission_contribution``
    From ``striker.rt.transmission``.
 ``emission``, ``EmissionModel``, ``phase_curve``, ``emission_contribution``
    From ``striker.rt.emission``.

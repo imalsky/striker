@@ -2,10 +2,10 @@
 
 NumPy, except interp_columns, which also runs and traces in JAX.
 
-    interp_columns: np.interp along the last axis of many columns at once
-        (traceable with JAX arrays).
-    bracket_clamped: linear-interpolation brackets, held at a grid's edges.
-    bilinear: combines two bracket_clamped brackets on a 2-D table.
+- interp_columns: np.interp along the last axis of many columns at once
+  (traceable with JAX arrays).
+- bracket_clamped: linear-interpolation brackets, held at a grid's edges.
+- bilinear: combines two bracket_clamped brackets on a 2-D table.
 
 opacity.lookup.bracket is a different function (for the JAX opacity lookup):
 it returns only the index, and the lookup clamps its weights to the edges.

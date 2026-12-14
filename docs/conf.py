@@ -41,6 +41,9 @@ exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store', '**.ipynb_checkpoints']
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False
 napoleon_use_rtype = False
+# An Attributes section becomes a field list: autodoc already lists the
+# attributes, and a second entry for each is a duplicate.
+napoleon_use_ivar = True
 
 autodoc_default_options = {
     'members': True,

@@ -1,15 +1,15 @@
 """Inverse models for retrievals: pure JAX, jit- and vmap-able over samples.
 
-    grid: Grid, the grid both models are built on.
-    state: AtmosphereState and the hydrostatic level builders.
-    clouds: RMClouds, the condensate clouds of each sample's temperature.
-    geometry: the ray geometry rebuilt in every call.
-    doppler: the Doppler pixel shift both models share.
-    transmission: Transmission3D.
-    emission: Emission3D. Its parts are emission_disc, emission_limb,
-        emission_doppler and emission_kernels (the CUDA kernels).
-    results: the result tuples and depth_ppm.
-    settings: DopplerSettings, Starlight and the checks shared by the models.
+- grid: Grid, the grid both models are built on.
+- state: AtmosphereState and the hydrostatic level builders.
+- clouds: RMClouds, the condensate clouds of each sample's temperature.
+- geometry: the ray geometry rebuilt in every call.
+- doppler: the Doppler pixel shift both models share.
+- transmission: Transmission3D.
+- emission: Emission3D. Its parts are emission_disc, emission_limb,
+  emission_doppler and emission_kernels (the CUDA kernels).
+- results: the result tuples and depth_ppm.
+- settings: DopplerSettings, Starlight and the checks shared by the models.
 
 See docs/retrievals.rst.
 """

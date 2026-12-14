@@ -1887,7 +1887,7 @@ def scattering_solve(k_gas, cloud_sums, dl, temperature_solve, wl, phase,
     """Solves columns of gas plus clouds with the full two-stream.
 
     Every cell's extinction is gas + clouds, and its single-scattering
-    albedo and asymmetry are
+    albedo and asymmetry are::
 
         w0 = sum_c kappa_c albedo_c / kappa_total
              (the gas absorbs; capped at two_stream.W0_MAX = 1 - 1e-6,

@@ -52,7 +52,7 @@ class Pairs(NamedTuple):
 def phase_distance_deg(phase_a_deg, phase_b_deg):
     """Returns the angular distance between phases, periodic in 360 deg.
 
-    For phases at most 180 deg apart it is |a - b| to the last bit.
+    For phases at most 180 deg apart it is ``|a - b|`` to the last bit.
 
     Args:
       phase_a_deg, phase_b_deg: Phases [deg], broadcastable.

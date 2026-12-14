@@ -20,7 +20,7 @@ def sqrt_pos(x):
 
 
 def arccos_le1(x):
-    """arccos(clip(x, -1, 1)) with a finite gradient (0) where |x| >= 1.
+    """arccos(clip(x, -1, 1)) with a finite gradient (0) where ``|x| >= 1``.
 
     A NaN x gives pi (it is not inside): callers check their inputs.
     """
@@ -31,7 +31,7 @@ def arccos_le1(x):
 
 
 def arcsin_le1(x):
-    """arcsin(clip(x, -1, 1)) with a finite gradient (0) where |x| >= 1.
+    """arcsin(clip(x, -1, 1)) with a finite gradient (0) where ``|x| >= 1``.
 
     A NaN x gives -pi / 2 (it is not inside): callers check their inputs.
     """
