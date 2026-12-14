@@ -209,9 +209,10 @@ fixed `chunk` on a full GCM grid at high resolution: each wavelength costs ~2 MB
 - **What a transit depth includes.** One depth per phase, for the whole planet on the stellar disc: no limb darkening,
   and no ingress or egress (when only one limb covers the star; `TransmissionModel.limb_map` gives what you need to
   model them, see below). The orbit is edge-on (impact parameter 0): for b ≳ 0.9
-  with pole–equator contrast the depth itself is off by a few ppm. `phase` is the planet's rotation angle since
-  mid-transit, 360 (t − t0) / P_rot (for an eccentric orbit, not the true anomaly); a transit spans only a few degrees
-  of it. On the tutorial GCM the phase-0 spectrum differs from the transit-averaged one by < 1 ppm rms at R ~ 1000,
+  with pole–equator contrast the depth itself is off by a few ppm. `phase` is the orbital phase since mid-transit in
+  degrees, 360 (t − t0) / P_orbit; a transit spans only a few degrees of it. It enters only as the angle the planet
+  has turned (the east limb is at longitude 90 − phase), which takes the rotation as synchronous: for another rotation
+  period or an eccentric orbit, pass the rotation angle 360 (t − t0) / P_rot. On the tutorial GCM the phase-0 spectrum differs from the transit-averaged one by < 1 ppm rms at R ~ 1000,
   so `phase=0` is fine for a transit-averaged spectrum there.
 - **Gravity follows the GCM.** `read_rm` uses the GCM's constant gravity by default (as the RM GCM does);
   `vary_gravity=True` rebuilds the columns with g = GM/r² (mass from fort.7). For extended atmospheres the difference is
