@@ -204,11 +204,6 @@ class PCAOpacity:
         self.arrs = dict(cs=cs, vec=self.vec, tonly=to)
         return self.arrs
 
-    @property
-    def cs(self):
-        """The padded coefficients, (S, c, nlay, total)."""
-        return self.arrs['cs']
-
     def __call__(self,
                  temperature,
                  pressure_pa,
