@@ -381,6 +381,29 @@ def test_state_memory_estimate_counts_the_crossings():
                               (4 + fast_transit._ROW_ARRAYS))  # pylint: disable=protected-access
 
 
+def _built_layout(nlat, nlon, nz):
+    """One phase's built crossing layout: its (rows, width) and its bytes."""
+    model = transmission.TransmissionModel(a3.atmosphere(nlat, nlon, nz, **_KW),
+                                           a3.opacity_table(),
+                                           a3.R_STAR,
+                                           phase=0.0,
+                                           dtype=np.float32)
+    xing = model.model.arrs['xing']
+    idx, wts = xing['idx'][0], xing['wts'][0]
+    return idx.shape, idx.nbytes + wts.nbytes
+
+
+def test_crossing_layout_size_follows_latitudes_and_levels_only():
+    """The README's sizes: ~11 MB per phase at 48 x 96 x 60 in float32,
+    whatever the longitude grid, growing as nlat x levels^2."""
+    shape, size = _built_layout(48, 96, 60)
+    assert size == pytest.approx(11e6, rel=0.05)
+    assert _built_layout(48, 48, 60) == (shape, size)
+    assert _built_layout(24, 96, 60)[1] * 2 == size
+    # (levels / 2) x (levels + 1) crossings per latitude and limb: 3.97x.
+    assert _built_layout(48, 96, 120)[1] == pytest.approx(4 * size, rel=0.02)
+
+
 def _observer(phase):
     """Unit vector toward the observer in the planet frame (x toward lon 0,
     y toward lon 90, z the north pole): the observer sits over longitude
