@@ -18,15 +18,20 @@ The disc
 
 ``striker.rt.emission`` solves each visible column with the two-stream method
 (``two_stream``), and sums the columns over the planet's disc by their
-projected areas (``flux.projected_area_weights``). Each column's cells are
-sampled where its line of sight crosses each level, as the C code
-``rt_emission_2stream_multiphase.c`` does. Only the visible longitude columns
-are solved: the others have disc weight 0.
+projected areas (``flux.projected_area_weights``). With ``slant_sampling=True``
+(the default), each column's cells are sampled where its line of sight crosses
+each level, as the C code ``rt_emission_2stream_multiphase.c`` does. Only the
+visible longitude columns are solved: the others have disc weight 0. With the
+default ``emitting_radius='limb'``, the limb rays above the grid add their
+emission (``Transit3D.limb_emission``). With another ``emitting_radius``, the
+disc flux is scaled to that radius.
 
-The visible set is padded to a fixed size (``visible_size``), and the last
-chunk of wavelengths to the chunk size. So the kernels compile once, whatever
-the phase. The padding's results are dropped. The disc sum is done chunk by
-chunk, so only the spectra are kept, not every column's intensity.
+The visible set is padded to a fixed size (``visible_size``). The point kernel
+pads its last chunk of wavelengths to the chunk size. The block kernel moves
+its last block back so that it ends at the table's end. So the kernels compile
+once, whatever the phase. The padding's results are dropped. The disc sum is
+done chunk by chunk, so only the spectra are kept, not every column's
+intensity (unless ``return_columns`` asks for them).
 
 Which kernel runs, and on which device, is on :doc:`gpu`.
 
@@ -40,10 +45,10 @@ Precision
 The opacity lookup follows ``dtype`` (float32 by default), and so does the
 solve without clouds. The thin-layer terms of the solve are written without
 cancellation (``two_stream._thin_layer_terms``), which float32 needs. Written
-out directly, they lost up to 1% of a column's intensity in float32. With the
-series, float32 matched float64 to ~1e-6 relative on a GCM grid. With clouds
-the solve is always float64: the scattering solve in float32 lost several %
-on some columns.
+out directly, they lose up to 1% of a column's intensity in float32. With the
+series, float32 agrees with float64 to ~1e-6 relative on a GCM grid. With
+clouds the solve is always float64: the scattering solve in float32 loses
+several % on some columns.
 
 The two-stream solver
 ---------------------
