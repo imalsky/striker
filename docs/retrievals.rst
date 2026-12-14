@@ -64,7 +64,7 @@ deepest first; and the numbers ``r_star``, ``r_planet``, ``mass`` and
                 zmax_ratio=0.6)
     model = Transmission3D(grid, r_star, opacity, doppler=doppler)
 
-    def sample(temperature, wind_ew, wind_ns, ln_abundances):
+    def sample(temperature, wind_ew, wind_ns, ln_abundances, arrs):
         # temperature: (nlat, nlon, nP) on the native pressure levels,
         # deepest first. wind_*: (nlat, nlon, 30) on the model's levels (put
         # real winds on them the way you put the temperature).
@@ -74,10 +74,11 @@ deepest first; and the numbers ``r_star``, ``r_planet``, ``mass`` and
         t, p = on_altitude_levels(temperature, pressure_pa, altitude,
                                   r_planet, mass, mu_amu)
         state = AtmosphereState(t, p, wind_ew, wind_ns, altitude, r_planet)
-        return model.model(state, arrs=opacity.arrs,
-                           abundances=ln_abundances, cloud_top_pa=1e4)
+        return model.model(state, arrs=arrs, abundances=ln_abundances,
+                           cloud_top_pa=1e4)
 
-    result = jax.jit(jax.vmap(sample))(...)
+    batched = jax.jit(jax.vmap(sample, in_axes=(0, 0, 0, 0, None)))
+    result = batched(..., opacity.arrs)
     depth = depth_ppm(result)  # (sample, nphase, nw) [ppm]
 
 ``model.cols`` are the longitude columns some ray reaches. The highest column
@@ -168,7 +169,7 @@ accuracy.
 The level geometry is :func:`striker.rt.geometry.level_geometry`. The
 disc weights are :func:`striker.rt.geometry.limb_weights_levels`, which
 runs on traced JAX input as well as on host arrays. A test checks that the two
-give bitwise equal numbers. The longitude weights of the rays are the ones of
+agree: bitwise when run eagerly, and to 1e-12 under ``jit``. The longitude weights of the rays are the ones of
 :func:`striker.rt.geometry.lon_bracket`.
 
 Doppler shifts across phases
@@ -180,7 +181,7 @@ The Doppler options are one frozen
 ``vmax``, ``ref_phases_deg``, ``wind`` and ``rotation``. It checks its values
 when it is built. The default is mode ``'off'``. The rotation period goes
 through :func:`striker.rt.doppler.check_rotation_period`, and ``vmax`` must be
-finite, positive and below ``doppler.MAX_SPEED_FRACTION`` of c.
+finite, positive and below ``striker.rt.doppler.MAX_SPEED_FRACTION`` of c.
 
 - ``'off'`` applies no shift.
 - ``'exact'`` shifts each phase node by its own line-of-sight velocities.
@@ -273,8 +274,10 @@ device. ``PCAOpacity.pad`` frees the host tables, which can take GBs, so it
 cannot be repeated: it raises ``RuntimeError`` the second time, and so does
 ``GridOpacity.pad``, which pads its base. Build one provider per model.
 ``TableOpacity.pad`` keeps nothing, so it can be repeated, and models with
-different padding can share one table. A call before ``pad`` raises
-``RuntimeError`` for all three. ``abundances`` needs one row per species (the
+different padding can share one table. ``PCAOpacity`` and ``GridOpacity`` raise
+``RuntimeError`` when called before ``pad`` without ``arrs``. ``TableOpacity``
+raises it whenever ``arrs`` is missing, because it keeps no padded table.
+``abundances`` needs one row per species (the
 PCA species, then the T-only ones), and a wrong count raises ``ValueError``,
 also inside ``jit``, where shapes are static.
 
@@ -284,7 +287,7 @@ Results and diagnostics
 ``Transmission3D.model`` returns a
 :class:`~striker.retrieval.results.TransmissionResult`, a named tuple of
 arrays: ``sector_area`` ``(nphase, 2, nlat, nw)``, ``level_area`` ``(2, nlat,
-nlev)``, ``core_area`` (the opaque core, ``(r_bottom / r_star)^2``) and
+nlev)`` (at the phase node nearest 0), ``core_area`` (the opaque core, ``(r_bottom / r_star)^2``) and
 ``diagnostics``. ``Emission3D.model`` returns an
 :class:`~striker.retrieval.results.EmissionResult`: ``fp_fs_ppm``,
 ``disc_ppm``, ``limb_ppm``, ``reflected_ppm`` and ``diagnostics``. Both pass
@@ -366,9 +369,9 @@ Clouds that follow each sample
 
 ``RMClouds`` (:mod:`striker.retrieval.clouds`) computes the Roman & Rauscher
 condensate clouds inside the jitted model, so the clouds follow each
-sample's temperature. It calls the same functions as ``gcm.read_rm``
-(``rm_clouds.rm_cloud_tau``, ``remap_species``, ``mie_rows``,
-``clouds.cell_optics``); the forward results are unchanged.
+sample's temperature. It calls the cloud functions of the forward code:
+``rm_clouds.rm_cloud_tau``, ``remap_species`` and ``mie_rows`` (the parts of
+``gcm.read_rm``) and ``clouds.cell_optics`` (used by ``spectra.emission``).
 
 - Build it with the model's ``dtype`` (the default, float32, is the
   providers'; ``dtype=np.float64`` for a float64 provider). Both models look
@@ -376,8 +379,9 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
   dtype, with an error that names both. The disc of ``Emission3D`` still solves
   in float64 with clouds, whatever ``dtype``.
 - Build it once with the Mie table directory, the native pressures [Pa],
-  ``molef`` (finite and non-negative, not all 0), the metallicity settings and
-  the model's wavelengths. ``pad(lo, total)`` moves the tables to the device,
+  ``molef`` (finite and non-negative, not all 0), the settings ``mtlx``,
+  ``aerosol_layers``, ``met_x_solar`` and ``gas_constant``, and the model's
+  wavelengths. ``pad(lo, total)`` moves the tables to the device,
   as for the opacity providers. The model pads it. A call of your own before
   ``pad`` raises ``RuntimeError``.
 - Per sample, ``state(temperature_native, altitude_native, altitude,
@@ -388,7 +392,8 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
   ``RMClouds`` itself) gives the clouds' extinction [1/m], single-scattering
   albedo and asymmetry per cell, each (nlat, nlon, nlev, n). The models call
   ``clouds.cell_sums`` with the same arguments, which gives the summed
-  extinction, scattering and scattering-weighted asymmetry.
+  extinction, the summed scattering and the sum of the asymmetry weighted by
+  scattering (or by extinction, as ``asymmetry_weighting`` says).
 - ``Transmission3D(..., clouds=clouds)`` takes them like ``Emission3D``: build
   the ``RMClouds`` on the model's wavelengths (one per model, because
   ``pad`` frees its tables), and pass the sample's ``CloudState`` to
@@ -399,7 +404,7 @@ sample's temperature. It calls the same functions as ``gcm.read_rm``
   blended linearly). It is not Doppler shifted, as in the forward code. A
   ``cloud_top_pa`` deck adds to it. The depth equals ``Transit3D``'s given
   the same clouds (``shell='linear'``, ``kappa_blend='linear'``, no latitude
-  drift) to the last bit on the test table, and gradients through
+  drift) to 1e-10 on the test table, and gradients through
   ``RMClouds.state`` match central differences.
 
 Emission3D
@@ -428,8 +433,8 @@ geometry computed in the call:
 - **Disc.** Each visible column is solved as in
   ``spectra.emission(slant_sampling=False)``. The cells are centred on the
   levels (``rt.emission.cell_widths``). The line-of-sight path lengths come
-  from ``rt.geometry.emission_path_length``, so limb darkening is right. The
-  intensity is ``rt.emission.thermal_intensity``
+  from ``rt.geometry.emission_path_length``, so limb darkening is right.
+  Without clouds the intensity is ``rt.emission.thermal_intensity``
   (``two_stream.thermal_pure_absorption``). The columns are summed with the
   projected-area weights (``rt.flux``) and spread over ``pi r_planet^2``.
   The visible columns and their weights are fixed when the model is built.
@@ -506,7 +511,7 @@ CUDA kernels
 
 A float32 model whose ``TableOpacity`` is on a GPU runs the disc and the limb
 as CUDA kernels (``striker.retrieval.emission_kernels``) in place of plain
-JAX, if NVRTC is available. A model with clouds, and a call with a gray deck
+JAX, if NVRTC is available. A model with clouds or with Doppler shifts, and a call with a gray deck
 (``cloud_top_pa``) or with abundances, take the JAX path. The model logs once
 why it cannot use the kernels, and runs the JAX path. The gradient of the
 kernel path is the JAX path's, recomputed in the backward pass, so only
@@ -554,7 +559,8 @@ differences over three phases and four wavelengths.
   radius where the chord optical depth is 2/3 moves with the blend. How much
   depends on the table.
 - An isothermal atmosphere gives ``fp_fs_ppm * B(t_star) / B(T)`` equal to
-  the transit depth of ``Transit3D`` on the same crossings, to 1e-5.
+  the transit depth of ``Transit3D`` on the same crossings
+  (``kappa_blend='log'``), to 1e-5.
 - A thin gray atmosphere with B linear in tau gives a disc flux of
   ``pi (B0 + 2 B1 / 3)``. The error falls from 2e-4 at 8 levels to 8e-6 at
   64.
@@ -609,7 +615,8 @@ pressure, an altitude scale and a scale of the native temperatures.
 
 The forward code clips a layer's optical depth at ``two_stream.DTAU_MAX``
 (30; 1e6 in a scattering layer) in its exponentials only. The layer's
-source slope (Delta B / dtau) takes its own optical depth, so the gradient
+source slope (Delta B / dtau) takes the layer's own optical depth, bounded by
+``two_stream.DTAU_MIN`` and ``DTAU_SLOPE_MAX``, so the gradient
 is continuous where a layer reaches the clip, up to a kink of order
 exp(-30) from the exponentials, whose gradient is 0 past the clip.
 
