@@ -131,14 +131,17 @@ extern "C" __global__ void limb_compact(const int* used, int* remap, int* list, 
   n_used[0] = k;
 }
 
-// Packs each crossing for limb_partial: heads[x] = (offset, 1 / T, count) and its slots (row of the tile, weight),
-// the table rows renumbered as the tile's. One thread per crossing x = step * n_rays + ray.
-extern "C" __global__ void limb_pack(Stencils s, const int* __restrict__ remap, int4* __restrict__ heads,
-                                     int2* __restrict__ slots, int n_crossings, int n_rays) {
+// Packs each crossing for limb_partial: heads[x] = (offset, 1 / T, count, gray) and its slots (row of the tile,
+// weight), the table rows renumbered as the tile's. gray[x] is an optical depth added to the gas's (a gray cloud);
+// it is read only with has_gray, and is 0 without. One thread per crossing x = step * n_rays + ray.
+extern "C" __global__ void limb_pack(Stencils s, const float* __restrict__ gray, const int* __restrict__ remap,
+                                     int4* __restrict__ heads, int2* __restrict__ slots, int n_crossings,
+                                     int n_rays, int has_gray) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   if (x >= n_crossings) return;
   const int n = s.count[x];
-  heads[x] = make_int4(__float_as_int(s.offset[x]), __float_as_int(s.inv_temp[x]), n, 0);
+  heads[x] = make_int4(__float_as_int(s.offset[x]), __float_as_int(s.inv_temp[x]), n,
+                       __float_as_int(has_gray ? gray[x] : 0.0f));
   const int step = x / n_rays, ray = x % n_rays;
   for (int c = 0; c < n; ++c) {
     const int k = (step * kSlots + c) * n_rays + ray;
@@ -212,10 +215,11 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
     }
     const float off = __int_as_float(head.x);
     const float inv_t = __int_as_float(head.y);
+    const float gray = __int_as_float(head.w);  // 0 without a gray cloud: the sum below is then the gas's bits
     bool still = false;
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float raw = expf(mix[j] + off);
+      const float raw = expf(mix[j] + off) + gray;
       const float d = raw > kDtauMax ? kDtauMax : raw;  // NaN stays NaN, as in jnp.minimum (not so fminf)
       // B = pref / expm1(x), x = h nu / k T; from x = 1 on as pref e / (1 - e), e = exp(-x), whose 1 - e
       // keeps float32 accuracy there (as 1 - exp(-d) below).

@@ -86,7 +86,7 @@ def temperature_outside_range(temperature, temperature_range):
 
 
 def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows,
-              sampled=None):
+              sampled=None, deck=None):
     """Computes the thermal flux of the visible disc at each phase.
 
     Args:
@@ -101,8 +101,11 @@ def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows,
       nw: Number of wavelengths, at most nw_pad.
       max_table_rows: Most table rows a phase's columns may use, or None.
       sampled: With slant sampling, (TableOpacity.prepare, temperature
-        [K] float32) of the sampled cells, each (nphase, nlat, ncol, nlev);
-        the grid's prep and temperature are then not read. Else None.
+        [K] float32, gray kappa [1/m] or None) of the sampled cells, each
+        (nphase, nlat, ncol, nlev); the grid's prep, temperature and deck
+        are then not read. Else None.
+      deck: None, or (nlat, nlon, nlev) gray-cloud kappa [1/m] of the
+        grid's cells.
 
     Returns:
       (nphase, nw) float64 flux [W m^-2 Hz^-1], pi times the weighted mean
@@ -114,22 +117,24 @@ def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows,
         if cells is None:
             brackets = tuple(a[:, columns] for a in prep)
             visible = temperature[:, columns]
+            gray = None if deck is None else deck[:, columns]
         else:
-            brackets, visible = cells
+            brackets, visible, gray = cells
         m, wt, q, wp, shift = brackets
         # The column kernel takes _pair_lookup's bracket: the shift in log10
         # (prepare's is ln) and a trailing axis on the weights and shift.
         bracket = (m, q, wt[..., None], wp[..., None],
                    (shift / constants.LN10)[..., None])
         flux = column_cuda.flux_ffi(bracket, path, visible, tab, weight, real,
-                                    solid, max_table_rows=max_table_rows)
+                                    solid, max_table_rows=max_table_rows,
+                                    gray=gray)
         return flux[:nw]
 
     return lax.map(phase_flux, (per_phase, sampled))
 
 
 def limb_sums(prep, temperature, table, planck, crossings, first, nw,
-              max_table_rows):
+              max_table_rows, deck=None):
     """Sums the limb rays' emission at each phase.
 
     Args:
@@ -145,6 +150,7 @@ def limb_sums(prep, temperature, table, planck, crossings, first, nw,
       first: (nf, nlev + 1) bool numpy array, the folded rows' first rays.
       nw: Number of wavelengths.
       max_table_rows: Most table rows a phase's crossings may use, or None.
+      deck: As disc_flux's.
 
     Returns:
       (nphase, nw) float64 sums of I * area / r_star^2 [W m^-2 Hz^-1 sr^-1].
@@ -154,6 +160,7 @@ def limb_sums(prep, temperature, table, planck, crossings, first, nw,
     def phase_sums(x):
         return limb_cuda.sums_ffi(table, prep, temperature, *planck, x[0],
                                   x[1], area2, first,
-                                  max_table_rows=max_table_rows)[:nw]
+                                  max_table_rows=max_table_rows,
+                                  gray=deck)[:nw]
 
     return lax.map(phase_sums, (idx, wts))

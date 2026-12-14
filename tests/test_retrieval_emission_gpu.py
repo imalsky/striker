@@ -171,6 +171,58 @@ def test_slant_sampling_on_the_kernel_path_equals_the_jax_path(atm, opac):
         assert _peak_rtol(mine, reference) < GRAD_RTOL
 
 
+@pytest.mark.parametrize('slant_sampling', [False, True])
+def test_a_gray_deck_on_the_kernel_path_equals_the_jax_path(
+        atm, opac, slant_sampling):
+    """With cloud_top_pa the kernels add the deck's kappa to the disc's cells
+    and its optical depth to the limb's crossings: the values for a deck in
+    the middle of the atmosphere, above its top and below its bottom, a vmap
+    over states and tops, and the gradients of a chi-square agree with plain
+    JAX. A NaN top gives NaN, as there."""
+    kernel = _model(atm, opac, temperature_range=T_RANGE,
+                    slant_sampling=slant_sampling)
+    plain = _model(atm, opac, temperature_range=T_RANGE,
+                   slant_sampling=slant_sampling)
+    plain.uses_kernels = False
+    state = _state(atm)
+    pressure = np.asarray(state.pressure_pa)
+    tops = np.asarray([np.median(pressure), 0.1 * pressure.min(),
+                       10.0 * pressure.max()], np.float32)
+    run = lambda model: jax.jit(
+        lambda s, top: model.model(s, cloud_top_pa=top))
+    clear = jax.jit(kernel.model)(state)
+    for top in tops:
+        got, want = run(kernel)(state, top), run(plain)(state, top)
+        assert np.all(np.isfinite(got.fp_fs_ppm))
+        for name in ('disc_ppm', 'limb_ppm', 'fp_fs_ppm'):
+            np.testing.assert_allclose(getattr(got, name),
+                                       getattr(want, name), rtol=PATH_RTOL)
+        moved = np.abs(got.fp_fs_ppm / clear.fp_fs_ppm - 1).max()
+        # The test can fail: a deck in the atmosphere moves the spectrum by
+        # 1000 tolerances; one below the bottom leaves the clear call's.
+        assert (moved < PATH_RTOL if top > pressure.max()
+                else moved > 1000 * PATH_RTOL)
+    assert np.all(np.isnan(run(kernel)(state, np.float32(np.nan)).fp_fs_ppm))
+    states = _stack([_state(atm, f) for f in T_FACTORS[:len(tops)]])
+    singles = np.stack([
+        np.asarray(run(kernel)(_state(atm, f), top).fp_fs_ppm)
+        for f, top in zip(T_FACTORS, tops)])
+    batched = jax.jit(jax.vmap(
+        lambda s, top: kernel.model(s, cloud_top_pa=top)))(states, tops)
+    np.testing.assert_allclose(batched.fp_fs_ppm, singles, rtol=BATCH_RTOL)
+    target = jax.jit(plain.model)(_state(atm, 1.04)).fp_fs_ppm
+    sigma = 0.05 * jnp.mean(target)
+    args = (state.temperature, state.pressure_pa, state.altitude,
+            plain.arrs['tab'], state)
+    grads = [jax.jit(jax.grad(_chi_square(model, target, sigma,
+                                          cloud_top_pa=tops[0]),
+                              argnums=(0, 1, 2, 3)))(*args)
+             for model in (kernel, plain)]
+    for mine, reference in zip(*grads):
+        assert np.all(np.isfinite(mine)) and np.abs(reference).max() > 0
+        assert _peak_rtol(mine, reference) < GRAD_RTOL
+
+
 def test_jit_vmap_and_lax_map_equal_single_calls(models, atm):
     kernel, _ = models
     states = _stack([_state(atm, f) for f in T_FACTORS])
@@ -186,12 +238,13 @@ def test_jit_vmap_and_lax_map_equal_single_calls(models, atm):
         np.testing.assert_allclose(got, want, rtol=BATCH_RTOL)
 
 
-def _chi_square(model, target, sigma):
+def _chi_square(model, target, sigma, **call):
     def loss(temperature, pressure_pa, altitude, table, state):
         sample = state_lib.AtmosphereState(
             temperature, pressure_pa, state.vel_ew, state.vel_ns, altitude,
             state.r_planet)
-        result = model.model(sample, arrs={**model.arrs, 'tab': table})
+        result = model.model(sample, arrs={**model.arrs, 'tab': table},
+                             **call)
         return jnp.sum(((result.fp_fs_ppm - target) / sigma)**2)
 
     return loss

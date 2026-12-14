@@ -68,19 +68,21 @@ struct Layers {
   const int4* corner;   // tile offsets of the table rows (m, q), (m, q + 1), (m + 1, q), (m + 1, q + 1)
   const float4* cell;   // (w_temp, w_pres, log10 kappa shift, path length [m])
   const float2* iface;  // [ntau + 1, column] interface (T [K], 1 / T) with T floored at 1 K
+  const float* gray;    // gray kappa added to the table's [1/m]; read only with has_gray
 };
 
 // partial[blockIdx.y, lam] = sum over the block's columns of weight x I_up(top), in the weights' unit times
 // W m^-2 Hz^-1 sr^-1: two_stream.thermal_pure_absorption (mu = 1) with emission._block_kappa's lookup. Each block
 // stages the used table rows for its kWave wavelengths in shared memory; each lane walks one column from the bottom
-// up. Grid (ceil(nw / kWave), ceil(ncol / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
+// up. has_gray: add ly.gray (a gray cloud deck) to each cell's kappa.
+// Grid (ceil(nw / kWave), ceil(ncol / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
 // max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. max_rows is
 // the most rows the launch may have memory for (the FFI launcher's limit): partial is NaN instead if n_used[0] is more.
 extern "C" __global__ void column_partial(const float* __restrict__ table, const int* __restrict__ list, Layers ly,
                                           const double* __restrict__ weight, const float* __restrict__ scale_all,
                                           const float* __restrict__ x0_all, const int* __restrict__ n_used_ptr,
                                           double* __restrict__ partial, int ncol, int ntau, int nw, int nw_pad,
-                                          int max_rows) {
+                                          int max_rows, int has_gray) {
   extern __shared__ float smem[];
   __shared__ float scale[kWave], x0[kWave];
   float* tile = smem;  // [n_used, kStride] log10 kappa
@@ -107,13 +109,14 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
   const bool live = g < ncol;
   const int c = live ? g : ncol - 1;
 
-  // The layer's dtau at wavelength j: the bilinear log10 kappa (P first, then T), 10^, times the path. x: clipped
-  // for the exponentials; y: for the slope b1 = Delta B / dtau, the layer's own dtau (both floored at kDtauMin).
-  // The clips keep a NaN, as jnp.clip does (fmaxf and fminf would return the bound).
-  auto dtau = [&](const int4& at, const float4& cl, int j) {
+  // The layer's dtau at wavelength j: the bilinear log10 kappa (P first, then T), 10^, plus the gray kappa, times
+  // the path. x: clipped for the exponentials; y: for the slope b1 = Delta B / dtau, the layer's own dtau (both
+  // floored at kDtauMin). The clips keep a NaN, as jnp.clip does (fmaxf and fminf would return the bound).
+  auto dtau = [&](const int4& at, const float4& cl, float gray, int j) {
     const float c0 = tile[at.x + j] * (1.0f - cl.y) + tile[at.y + j] * cl.y;
     const float c1 = tile[at.z + j] * (1.0f - cl.y) + tile[at.w + j] * cl.y;
-    const float raw = exp10f(c0 * (1.0f - cl.x) + c1 * cl.x + cl.z) * cl.w;
+    const float gas = exp10f(c0 * (1.0f - cl.x) + c1 * cl.x + cl.z);
+    const float raw = (has_gray ? gas + gray : gas) * cl.w;
     const float d = raw < kDtauMin ? kDtauMin : raw;
     return make_float2(d > kDtauMax ? kDtauMax : d, d > kDtauSlopeMax ? kDtauSlopeMax : d);
   };
@@ -123,10 +126,11 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
   {
     const int4 at = ly.corner[(ntau - 1) * ncol + c];
     const float4 cl = ly.cell[(ntau - 1) * ncol + c];
+    const float gray = has_gray ? ly.gray[(ntau - 1) * ncol + c] : 0.0f;
     const float2 lo = ly.iface[ntau * ncol + c], hi = ly.iface[(ntau - 1) * ncol + c];
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float2 dd = dtau(at, cl, j);
+      const float2 dd = dtau(at, cl, gray, j);
       const float d = dd.x;
       b_lo[j] = planck(scale[j], x0[j], lo.x, lo.y);
       const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
@@ -140,10 +144,11 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
   for (int k = ntau - 1; k >= 0; --k) {
     const int4 at = ly.corner[k * ncol + c];
     const float4 cl = ly.cell[k * ncol + c];
+    const float gray = has_gray ? ly.gray[k * ncol + c] : 0.0f;
     const float2 hi = ly.iface[k * ncol + c];
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float2 dd = dtau(at, cl, j);
+      const float2 dd = dtau(at, cl, gray, j);
       const float d = dd.x;
       const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
       // e^-d, 1 - e^-d and (1 - (1 + d) e^-d) / d_slope; the last two from their series below d = 1, where they

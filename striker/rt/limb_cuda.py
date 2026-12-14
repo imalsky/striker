@@ -1,7 +1,8 @@
-"""The clear-sky limb emission sums as CUDA kernels (kernels/limb_emission.cu).
+"""The limb emission sums as CUDA kernels (kernels/limb_emission.cu).
 
 Transit3D.limb_emission's path on a GPU for float32, the log blend and no
-clouds, deck or Doppler. NVRTC compiles the kernels at first use; the CUDA
+clouds, deck or Doppler; sums_ffi also takes a gray kappa per pair (the
+retrieval models' deck). NVRTC compiles the kernels at first use; the CUDA
 driver launches them in JAX's context, on JAX's device arrays. Two ways in:
 LimbKernel launches eagerly for one model, with its crossing layout built
 once; sums_ffi runs inside jax.jit and jax.vmap (XLA custom calls, rt/_ffi.py)
@@ -344,11 +345,13 @@ class LimbKernel:
             launch('limb_pack', (-(-n_x // _STENCIL_THREADS), 1),
                    _STENCIL_THREADS, 0, [
                        self.stencils,
+                       ctypes.c_uint64(0),  # no gray cloud
                        ptr(self.remap),
                        ptr(self.heads),
                        ptr(self.slots),
                        i32(n_x),
-                       i32(self.n_rays)
+                       i32(self.n_rays),
+                       i32(0)
                    ])
             n_used = int(self.n_used.read(np.zeros(1, np.int32))[0])
             smem = _cuda.tile_bytes(n_used, _WAVE, _THREADS)
@@ -395,7 +398,7 @@ def _f32(*shape):
 
 
 def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
-             max_table_rows=None):
+             max_table_rows=None, gray=None):
     """The limb sums at every wavelength, as XLA custom calls: usable inside
     jax.jit, jax.vmap and jax.lax.map, with every input an operand.
 
@@ -437,6 +440,10 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             the program.
         max_table_rows: Most table rows (of nT x nP) a call may use; None:
             all of them. It must fit in a block's shared memory.
+        gray: None, or the pairs' float32 gray kappa [1/m] (prep's shape):
+            a crossing's cells add theirs, weighted by their path lengths,
+            to its optical depth (a gray cloud deck, as _limb_kernel's
+            linear term).
 
     Returns:
         (nw,) float64 sum over the limb rays of I * (projected area) /
@@ -485,11 +492,22 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     n_steps, n_rays, n_x = plan.n_steps, plan.n_rays, plan.n_x
     cell, what, wsum, area = _ordered_layout(idx, wts, area2, plan)
     cells = _cell_arrays(prep, tav)
+    if gray is None:
+        gray_depth = jnp.zeros(1, jnp.float32)  # not read
+    elif jnp.shape(gray) != prep[0].shape:
+        raise ValueError(f'gray {jnp.shape(gray)} must have the shape of '
+                         f'prep, {prep[0].shape}: one kappa per pair')
+    else:
+        depth = jnp.einsum('rw,rw->r', jnp.asarray(wts, jnp.float32),
+                           jnp.asarray(gray, jnp.float32).reshape(-1)[idx])
+        # (An empty crossing is the row after the last.)
+        gray_depth = jnp.concatenate([depth,
+                                      jnp.zeros(1, jnp.float32)])[plan.order]
     # An infinite bound (T beyond float32's B) or a NaN one (a NaN input)
     # turns the skip off: inf x 0 is NaN, which never compares as small. Then
     # an inf or NaN behind an opaque crossing reaches the sums, as on the XLA
     # path.
-    b_max = _b_bound(cells[5], pref, x0, (*cells[2:5], wts))
+    b_max = _b_bound(cells[5], pref, x0, (*cells[2:5], wts, gray_depth))
     fn = mod.fn
     blocks_x = -(-n_x // _STENCIL_THREADS)
 
@@ -507,9 +525,9 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
         (_i32(n_nodes), _i32(n_nodes), _i32(1)), scalars=(n_nodes,))
     heads, slots = _ffi.launch(
         fn['limb_pack'], (blocks_x,), (_STENCIL_THREADS,),
-        (count, node, weight, offset, inv_temp, remap),
+        (count, node, weight, offset, inv_temp, gray_depth, remap),
         (_i32(n_steps, n_rays, 4), _i32(n_steps, _SLOTS, n_rays, 2)),
-        scalars=(n_x, n_rays))
+        scalars=(n_x, n_rays, int(gray is not None)))
     blocks = -(-n_rays // _THREADS)
     partial, = _ffi.launch(
         fn['limb_partial'], (-(-nw // _WAVE), blocks), (_THREADS,),

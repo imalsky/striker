@@ -85,7 +85,8 @@ Retrieval models
   a block's shared memory (see "When a kernel cannot run").
 
 ``Emission3D`` decides this when it is built (``uses_kernels``). A call to
-``model`` with ``abundances`` or ``cloud_top_pa`` takes the JAX path.
+``model`` with ``abundances`` takes the JAX path. A gray deck
+(``cloud_top_pa``) runs in the kernels.
 
 The section "CUDA kernels" of :doc:`retrievals` says which models and calls
 take the JAX path instead, and how the kernels' shared memory is sized: each

@@ -214,6 +214,28 @@ def test_column_ffi_row_budget_overflow_gives_nan(column_case):
     assert np.all(np.isnan(out))
 
 
+def test_a_gray_kappa_of_zero_gives_the_bits_of_a_call_without_one(limb_case, column_case):
+    """Checks the kernels' gray-cloud terms at their neutral value, and that they are read: a gray kappa in every
+    cell changes the limb's sums and the columns' flux. A gray kappa of another shape is refused. (Emission3D's
+    tests compare a deck with plain JAX.)"""
+    lc, cc = limb_case, column_case
+    zero = jnp.zeros_like(lc['tav'])
+    with pytest.raises(ValueError, match='gray'):
+        _limb_ffi(lc, lc['tav'], lc['wts'], gray=zero.reshape(-1)[:3])
+    with pytest.raises(ValueError, match='gray'):
+        _column_ffi(cc, cc['dl'], cc['ts'], gray=jnp.zeros_like(cc['ts'])[..., :-1])
+    clear = _limb_ffi(lc, lc['tav'], lc['wts'])
+    assert _same(_limb_ffi(lc, lc['tav'], lc['wts'], gray=zero), clear)
+    assert _same(jax.jit(lambda g: _limb_ffi(lc, lc['tav'], lc['wts'], gray=g))(zero), clear)
+    assert not _same(_limb_ffi(lc, lc['tav'], lc['wts'], gray=zero + 1e-6), clear)
+    zero = jnp.zeros_like(cc['ts'])
+    clear = _column_ffi(cc, cc['dl'], cc['ts'])
+    assert _same(_column_ffi(cc, cc['dl'], cc['ts'], gray=zero), clear)
+    assert _same(jax.jit(lambda g: _column_ffi(cc, cc['dl'], cc['ts'], gray=g))(zero),
+                 jax.jit(lambda: _column_ffi(cc, cc['dl'], cc['ts']))())
+    assert not _same(_column_ffi(cc, cc['dl'], cc['ts'], gray=zero + 1e-6), clear)
+
+
 def test_limb_ffi_with_every_input_batched(limb_case):
     """Checks vmap with each sample's own brackets, temperatures, crossings and areas as jit arguments (so each
     uses its own rows of the table), against the eager kernel on each."""

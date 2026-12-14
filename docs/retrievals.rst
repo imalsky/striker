@@ -558,13 +558,15 @@ CUDA kernels
 
 A float32 model whose ``TableOpacity`` is on a GPU runs the disc and the limb
 as CUDA kernels (``striker.retrieval.emission_kernels``) in place of plain
-JAX, if NVRTC is available. A model with clouds or with Doppler shifts, and a
-call with a gray deck (``cloud_top_pa``) or with abundances, take the JAX path.
+JAX, if NVRTC is available. A gray deck (``cloud_top_pa``) runs in the
+kernels. A model with clouds or with Doppler shifts, and a call with
+abundances, take the JAX path.
 If such a model cannot use the kernels (no NVRTC, no C++ compiler for the
 launcher, or a table-row budget that does not fit a block's shared memory), it
 logs why once and runs the JAX path. The gradient of the kernel path is the JAX
 path's, recomputed in the backward pass. So only reverse mode works on it
-(``jax.jvp`` raises ``TypeError``), and it has the JAX path's memory use
+(``jax.jvp`` raises ``TypeError``; this includes a call with a gray deck on
+such a model), and it has the JAX path's memory use
 (about one wavelength chunk's, see Gradients). ``model.uses_kernels`` says
 which path runs. Set it to False to force the JAX path. Results agree with the
 JAX path to float32 rounding (5e-7 relative at most on the test grid).
@@ -635,8 +637,8 @@ Gradients
 
 ``model`` is differentiable with ``jax.grad`` and ``jax.jacrev`` with respect
 to ``temperature``, ``pressure_pa`` and ``altitude`` of the state, and to
-``abundances``. On the plain-JAX path (CPU, float64, with clouds, a gray deck
-or abundances) the only custom derivative is that of the number density
+``abundances``. On the plain-JAX path (CPU, float64, with clouds, Doppler
+shifts or abundances) the only custom derivative is that of the number density
 P / (k T) in ``PCAOpacity`` and ``GridOpacity``: d ln n = dP / P - dT / T. It
 is written so that XLA cannot turn it into a division by P k T, which is 0 in
 float32 below about 1e-18 Pa. The CUDA kernel path has its own custom

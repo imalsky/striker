@@ -25,7 +25,7 @@ _NAMES = ('column_partial', 'column_reduce')
 _WAVE = 16  # the kernel file's kWave
 _THREADS = 128  # columns per block of column_partial
 _REDUCE_THREADS = 256
-_Layers = _cuda.pointers(3)
+_Layers = _cuda.pointers(4)
 
 
 class Unsupported(RuntimeError):
@@ -216,7 +216,7 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
     mod.launch('column_partial', (-(-nw // _WAVE), n_blocks), _THREADS, smem, [
         ptr(tab[3]),
         ptr(rows),
-        _Layers(ptr(corner), ptr(cell), ptr(iface)),
+        _Layers(ptr(corner), ptr(cell), ptr(iface), 0),  # no gray cloud
         ptr(weight),
         ptr(scale),
         ptr(x0),
@@ -226,7 +226,8 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
         i32(ntau),
         i32(nw),
         i32(nw),
-        i32(n_used)
+        i32(n_used),
+        i32(0)
     ])
     mod.launch('column_reduce', (-(-nw // _REDUCE_THREADS), 1),
                _REDUCE_THREADS, 0,
@@ -238,7 +239,7 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
 
 
 def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
-             max_table_rows=None):
+             max_table_rows=None, gray=None):
     """The thermal flux of the visible disc at every wavelength of the
     table, as XLA custom calls: usable inside jax.jit, jax.vmap and
     jax.lax.map, with every input an operand.
@@ -276,6 +277,8 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
             sum.
         max_table_rows: Most table rows (of nT x nP) a call may use; None:
             all of them. It must fit in a block's shared memory.
+        gray: None, or (..., ntau) float32 gray kappa [1/m] added to the
+            table's in each cell (a gray cloud deck).
 
     Returns:
         (nw,) float64 emission.visible_flux of the column intensities,
@@ -319,11 +322,21 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
         bracket, dl, temperature_solve, tab[2], weight, real, n_p=n_p,
         n_nodes=n_nodes)
     n_blocks = -(-ncol // _THREADS)
+    if gray is None:
+        gray_cells = jnp.zeros(1, jnp.float32)  # not read
+    elif jnp.shape(gray) != temperature_solve.shape:
+        raise ValueError(f'gray {jnp.shape(gray)} must have the shape of '
+                         f'temperature_solve, {temperature_solve.shape}: '
+                         'one kappa per cell')
+    else:
+        gray_cells = jnp.moveaxis(
+            jnp.asarray(gray, jnp.float32).reshape(-1, ntau), -1, 0)
     partial, = _ffi.launch(
         mod.fn['column_partial'], (-(-nw // _WAVE), n_blocks), (_THREADS,),
-        (tab[3], rows, corner, cell, iface, disc_weight, scale, x0, n_used),
-        (jax.ShapeDtypeStruct((n_blocks, nw), jnp.float64),),
-        scalars=(ncol, ntau, nw, nw, max_rows), shared_bytes=smem,
+        (tab[3], rows, corner, cell, iface, gray_cells, disc_weight, scale,
+         x0, n_used), (jax.ShapeDtypeStruct((n_blocks, nw), jnp.float64),),
+        scalars=(ncol, ntau, nw, nw, max_rows, int(gray is not None)),
+        shared_bytes=smem,
         shared_count=(n_used, _cuda.tile_row_bytes(_WAVE),
                       _cuda.tile_bytes(0, _WAVE, _THREADS)))
     total, = _ffi.launch(
