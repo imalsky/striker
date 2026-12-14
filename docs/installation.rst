@@ -1,7 +1,7 @@
 Installation
 ============
 
-striker needs Python 3.10 or later. From a clone of the repository:
+striker needs Python 3.12 or later. From a clone of the repository:
 
 .. code-block:: bash
 
