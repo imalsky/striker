@@ -1,8 +1,10 @@
 """Tests of the package: imports, the compile-cache settings, the version and
-logo, and the shared helpers for convolution and interpolation."""
+logo, the shared helpers for convolution and interpolation, and the constants
+that two files each hold a copy of."""
 import importlib
 import logging
 import os
+import re
 import subprocess
 import sys
 
@@ -14,7 +16,12 @@ import striker
 from striker.atmosphere import clouds
 from striker.atmosphere import gcm
 from striker.atmosphere import rm_clouds
+from striker.rt import _cuda
+from striker.rt import column_cuda
+from striker.rt import limb_cuda
+from striker.rt import two_stream
 from striker.utils import checks
+from striker.utils import constants
 from striker.utils import interp
 from striker.utils import log
 from striker.utils import spectral
@@ -311,3 +318,54 @@ def test_convolve_refuses_wavelengths_that_are_not_positive_and_finite(bad):
     NaN crashed on an integer conversion."""
     with pytest.raises(ValueError, match='finite and positive'):
         spectral.convolve_to_resolution(np.array(bad), np.ones(3), 100.0)
+
+
+def _kernel_constants(name):
+    """The int, float and double constexpr values of a kernel file, by name."""
+    values = {}
+    declared = re.findall(r'^constexpr (?:int|float|double) (k\w+) = ([^;]+);',
+                          (_cuda.KERNELS / name).read_text(), re.M)
+    for key, expression in declared:
+        # Drop the float suffix; earlier constants may appear by name.
+        expression = re.sub(r'(?<=\d)f\b', '', expression)
+        # pylint: disable-next=eval-used
+        values[key] = eval(expression, {'__builtins__': {}}, values)
+    return values
+
+
+def test_python_copies_of_the_kernel_constants_agree():
+    """The drivers size buffers and bounds from their own copies of the
+    kernel files' constants, and the column kernel clips as two_stream does."""
+    limb = _kernel_constants('limb_emission.cu')
+    column = _kernel_constants('column_emission.cu')
+    # pylint: disable=protected-access
+    assert (limb['kWidth'], limb['kSlots'], limb['kWave'],
+            limb['kTempFloor']) == (limb_cuda._WIDTH, limb_cuda._SLOTS,
+                                    limb_cuda._WAVE, limb_cuda._T_FLOOR)
+    assert column['kWave'] == column_cuda._WAVE
+    for kernel in (limb, column):
+        assert kernel['kWarp'] == _cuda._WARP
+        # tile_bytes stages rows with the kernels' stride.
+        assert _cuda.tile_bytes(10**6, kernel['kWave'],
+                                _cuda._WARP) == 10**6 * kernel['kStride'] * 4
+    assert (column['kDtauMin'], column['kDtauMax'],
+            column['kDtauSlopeMax']) == (two_stream.DTAU_MIN,
+                                         two_stream.DTAU_MAX,
+                                         two_stream.DTAU_SLOPE_MAX)
+
+
+def test_numpy_and_jax_planck_functions_agree():
+    """utils.spectral.planck_nu and rt.two_stream.planck_nu are two forms of
+    one function; they differ only where B underflows."""
+    nu = (constants.C / (np.geomspace(0.3, 30.0, 40) * 1e-6))[:, None]
+    # 0.5 K is under the 1 K floor both apply.
+    temperature = np.array([0.5, 1.0, 40.0, 300.0, 1500.0, 5000.0])
+    want = spectral.planck_nu(nu, temperature)
+    assert np.all(want[:, 0] == want[:, 1]) and want[-1, 0] > 0
+    np.testing.assert_allclose(two_stream.planck_nu(nu, temperature), want,
+                               rtol=1e-12, atol=1e-300)
+    # In float32 B is 0 above h nu / k T = 88.7; atol covers the tail's
+    # last digits.
+    single = np.asarray(two_stream.planck_nu(nu, temperature.astype(np.float32)))
+    assert single.dtype == np.float32
+    np.testing.assert_allclose(single, want, rtol=1e-5, atol=1e-30)
