@@ -113,20 +113,6 @@ def test_limb_kernel_matches_a_loop_over_the_rays(small):
         state.limb_emission(jnp.asarray(T), jnp.asarray(P)), got, rtol=1e-6)
 
 
-def test_old_path_matrix_options_are_ignored(small):
-    """bands and path_matrix (the former W's options) change nothing."""
-    atm, opac = small
-    full = _model(atm, opac, [0.0, 90.0, 180.0]).model
-    old = _model(atm, opac, [0.0, 90.0, 180.0], path_matrix=False,
-                 bands=6).model
-    np.testing.assert_array_equal(full.pm, old.pm)
-    np.testing.assert_array_equal(full.pk, old.pk)
-    T, P = (jnp.asarray(x, float) for x in (atm.temperature, atm.pressure))
-    np.testing.assert_array_equal(old.limb_emission(T, P),
-                                  full.limb_emission(T, P))
-    np.testing.assert_array_equal(old.depth(T, P), full.depth(T, P))
-
-
 def test_limb_sums_do_not_depend_on_the_kernel_budget(small):
     """max_memory_gb changes only how many wavelengths go per gather."""
     atm, opac = small

@@ -1300,9 +1300,7 @@ class Transit3D:
                  precision='highest',
                  shell='linear',
                  max_memory_gb=2.0,
-                 bands=None,
                  latitude_drift=True,
-                 path_matrix=None,
                  kappa_blend=None):
         """Lays out the ray crossings and the disc weights.
 
@@ -1336,8 +1334,6 @@ class Transit3D:
             crossings of 4 cells with latitude_drift, ~11 MB per phase on a
             48 x 96 x 60 grid in float32; it grows as ntau^2) plus one
             wavelength batch.
-          bands: Ignored (the former path matrix's block layout); accepted
-            so old calls keep working.
           latitude_drift: A ray tangent at latitude lat runs at a fixed
             height above the equatorial plane, so away from its tangent
             point it crosses the atmosphere closer to the equator
@@ -1347,8 +1343,6 @@ class Transit3D:
             raystrike.py and the C code do; that cannot tell a hot equator
             from hot poles and its error does not shrink with the grid
             (~1-2% of a scale height).
-          path_matrix: Ignored (there is no path matrix any more: every
-            model serves depth() and limb_emission()).
           kappa_blend: 'state' (default, DEFAULT_KAPPA_BLEND), 'log' or
             'linear': how the gas's kappa is blended between a crossing's
             cells (the module docstring). 'state' needs an opacity provider
@@ -1364,7 +1358,6 @@ class Transit3D:
             lat or lon is not strictly ascending; if kappa_blend is
             unknown; or if the crossing layout exceeds max_memory_gb.
         """
-        del bands, path_matrix
         # ---- grid and wavelengths
         geometry.check_lat_lon(lat, lon)
         if doppler and rotation:

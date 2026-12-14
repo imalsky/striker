@@ -997,9 +997,7 @@ class TransmissionModel:
                  max_memory_gb=2.0,
                  vmax=None,
                  dtype=np.float32,
-                 bands=None,
                  latitude_drift=True,
-                 path_matrix=None,
                  kappa_blend=None):
         """Lays out the ray crossings and compiles the depth function.
 
@@ -1008,8 +1006,6 @@ class TransmissionModel:
         exist here, and its per-call arguments go to the calls instead
         (clouds and check_opacity_range to __call__, contribution and
         limb_map; there is no verbose: the model logs no INFO lines).
-        bands and path_matrix are ignored (options of the backend's former
-        path matrix, accepted so old calls keep working).
 
         Raises:
           ValueError: If r_planet or the rotation period is missing, or
