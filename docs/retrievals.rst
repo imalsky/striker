@@ -207,8 +207,10 @@ raise ``ValueError`` there. With ``'exact'``, the winds are the state's
 own shift, as the forward emission does. Both models read the winds only with
 Doppler shifts, so they check the shapes of the winds only then.
 
-- On the disc, the cells of a visible column are projected at the column's own
-  viewing angles at its base, as ``spectra.emission(slant_sampling=False)``
+- On the disc, with slant sampling the winds are taken where a column's line
+  of sight crosses each level, and they are projected at the ray's angles
+  there. Without it, the cells of a visible column are projected at the
+  column's own viewing angles at its base. Both are as ``spectra.emission``
   does (:func:`striker.rt.doppler.line_of_sight_velocity`). The forward disc
   interpolates between table pixels linearly in wavelength, and the model does
   the same. Interpolating linearly in pixels, as the limb does, moves the disc
@@ -442,10 +444,11 @@ The block takes ``lat``, ``lon`` [deg], ``phases_deg``, ``wavelength_um``,
 Both parts use the forward code's own functions, on geometry computed in the
 call:
 
-- **Disc.** Each visible column is solved as in
-  ``spectra.emission(slant_sampling=False)``. The cells are centred on the
-  levels (``rt.emission.cell_widths``). The line-of-sight path lengths come
-  from ``rt.geometry.emission_path_length``, so limb darkening is right.
+- **Disc.** Each visible column is solved as in ``spectra.emission``. Its
+  cells are sampled along its line of sight (see "Slant sampling" below).
+  They are centred on the levels (``rt.emission.cell_widths``). The
+  line-of-sight path lengths come from ``rt.geometry.emission_path_length``,
+  so limb darkening is right.
   Without clouds the intensity is ``rt.emission.thermal_intensity``
   (``two_stream.thermal_pure_absorption``). The columns are summed with the
   projected-area weights (``rt.flux``) and spread over ``pi r_planet^2``.
@@ -473,6 +476,36 @@ batches of 25, not one of 47 and one of 2. The results do not change.
 
 The grid's ``lat_weights`` set the limb rays' areas. The disc keeps the
 latitude cells of the forward code.
+
+Slant sampling
+^^^^^^^^^^^^^^
+
+A visible column is seen at an angle, so its line of sight does not stay in
+one column of the grid: as it goes deeper, it moves to other latitudes and
+longitudes. With ``slant_sampling=True`` (the default, as in
+``spectra.emission``) the cells of a disc column are taken where its line of
+sight crosses each level of the call. ``slant_sampling=False`` takes the
+column's own cells, which treats the atmosphere as thin against the planet's
+radius.
+
+The rays are the forward sampler's (``rt.emission``), on levels that change
+with every call (``emission_disc.Disc.samples``):
+
+- Temperature and winds are blended bilinearly between the four nearest
+  columns, and pressure in ln P. The opacity is looked up on the blended
+  temperature and pressure.
+- A gray deck (``cloud_top_pa``) is placed by the blended pressure. The
+  extinction of a ``CloudState`` is blended bilinearly, and its Mie rows are
+  those of the nearest cell.
+- Abundances given per cell are blended in the ln mixing ratio. The forward
+  code has no per-cell abundances, so this is the model's own choice.
+- The path lengths, the weights of the columns, the starlight on them and
+  the limb do not depend on the sampling.
+
+The rays move with ``altitude`` and ``r_planet``, so the gradients with
+respect to them include the sampling. Slant sampling needs every latitude
+row within 89.9 deg of the equator: a ray from a pole has no finite
+gradient, and the model raises ``ValueError`` for such a grid.
 
 Clouds and reflected starlight
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -545,18 +578,21 @@ every row. A call that uses more rows gives NaN.
 or NaN. It can be nonzero without a NaN.
 
 On the HAT-P-32b clear case (48 x 96 x 60 cells, 31783 wavelengths, one
-phase, float32, RTX 6000 Ada, median of 10 calls) a call takes 81.7 ms on
-the kernel path with the budget of 700-2800 K and 1127 ms on the JAX path.
-With every row the kernel path is about 2 times slower (146 ms, measured
-once). A vmap over samples is no faster per sample: the kernels run one after
-another.
+phase, float32, RTX 6000 Ada, median of 10 calls) a call takes 83 to 84 ms on
+the kernel path with the budget of 700-2800 K, with slant sampling or
+without it. The forward ``EmissionModel`` takes 79 to 81 ms, timed in turn in
+the same process. Four phases take 330 ms: the phases run one after another.
+The JAX path took 1127 ms on the columns' own cells. With every row the
+kernel path is about 2 times slower (146 ms, measured once). A vmap over
+samples is no faster per sample: the kernels run one after another.
 
 Agreement with the forward code
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The test suite compares with ``spectra.emission(slant_sampling=False)`` on
-the same atmosphere and table. The numbers are the largest relative
-differences over three phases and four wavelengths.
+The test suite compares with ``spectra.emission`` on the same atmosphere and
+table, with the same ``slant_sampling`` in both codes. The numbers are the
+largest relative differences over three phases and four wavelengths, on the
+columns' own cells (``slant_sampling=False``) unless stated.
 
 - float64: the disc agrees to 2e-16. The limb agrees to 7e-9 of the peak of
   the spectrum. The forward limb kernel is float32. Its crossing weights come
@@ -564,6 +600,15 @@ differences over three phases and four wavelengths.
   rounding.
 - float32: the disc agrees to 2e-7 (the lookup is ``exp(ln kappa)`` here and
   ``10**log10 kappa`` there).
+- With slant sampling, on an atmosphere whose temperature is not symmetric
+  in longitude: the float64 disc agrees to 4e-16, clear and with a gray deck
+  (against the forward ``gray_deck`` with kappa = 1 / m). The disc with
+  Doppler shifts and the disc and reflected light with RM clouds pass the
+  same 1e-12 tolerance as on the columns' own cells. On that atmosphere the
+  sampling changes the disc by 0.8% to 5.6%.
+- On the HAT-P-32b clear case (float32, CUDA kernels, phase 180) the model
+  agrees with the default ``spectra.EmissionModel`` to 1.1e-6. There the
+  sampling changes the spectrum by up to 12%.
 - With RM clouds and reflected light (float64, against
   ``spectra.emission(slant_sampling=False)`` with the forward radii's gas
   blend set to ``'log'``, the limb kernel's): the thermal disc agrees to
@@ -599,6 +644,15 @@ edges of the crossing layout. They use the double-where forms in
 values are bitwise those of the clipped forms. Their gradient is 0 where the
 true one is infinite.
 
+With slant sampling the disc's cells move with ``altitude`` and ``r_planet``.
+A sampled field is piecewise bilinear in a ray's latitude and longitude, so
+the gradient with respect to them has a kink where a ray crosses a grid
+latitude or longitude. The Mie row of a cloudy cell is the nearest cell's, a
+step whose gradient is 0. The viewing angle of a column on the terminator
+has an arccos at its edge on the bottom level
+(``rt.flux.disk_viewing_angles``). The angle there does not depend on the
+radii, so its gradient is set to 0.
+
 Reverse mode recomputes each wavelength chunk in the backward pass
 (``jax.checkpoint`` on the bodies of the chunk loops of the disc, the limb and
 ``Transmission3D``) instead of keeping the intermediates of every chunk. So a
@@ -614,12 +668,13 @@ level (1.9e-14 of the largest value in float64 on a small test model). The
 The test suite compares reverse-mode gradients of the disc and of the limb
 with central differences in float64 (``jax.test_util.check_grads``, order 1)
 on a small model. The inputs are temperature, pressure and altitude, and the
-ln mixing ratios of a ``PCAOpacity``. The gradients agree to 1e-5 or better,
-except the limb's gradient with respect to altitude, which agrees to 5e-5. The
-crossing lengths of the limb are differences of squares of radii of about
-1e7 m. So the value carries about 1e-8 of rounding noise, which a small step
-turns into error in the slope. Pressure is perturbed as a ratio, because it
-spans many decades.
+ln mixing ratios of a ``PCAOpacity``. With slant sampling the disc is also
+checked with respect to the planet's radius. The gradients agree to 1e-5 or
+better, except the limb's gradient with respect to altitude, which agrees to
+5e-5. The crossing lengths of the limb are differences of squares of radii of
+about 1e7 m. So the value carries about 1e-8 of rounding noise, which a small
+step turns into error in the slope. Pressure is perturbed as a ratio, because
+it spans many decades.
 
 With RM clouds, the same test passes the gradients through ``RMClouds.state``:
 the condensation, the remap onto the levels and the Mie rows. It covers the
@@ -649,7 +704,6 @@ The forward emission has these. Emission3D does not.
 
 - The Doppler modes ``'first'`` and ``'second'``. ``doppler`` accepts a
   ``DopplerSettings`` with mode ``'off'`` or ``'exact'``.
-- Slant sampling of the disc columns (it is always off).
 - Opaque decks. ``cloud_top_pa`` is a gray absorber: kappa = 1 / m in the
   cells at or below the top
   (:func:`striker.retrieval.clouds.gray_deck_kappa`, the same function as in

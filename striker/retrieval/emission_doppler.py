@@ -3,7 +3,8 @@
 DopplerShifts turns a call's winds and the planet's rotation into pixel shifts
 of the opacity, for the disc's visible columns and for the limb's crossing
 cells. The speeds are the forward code's: rt.doppler.line_of_sight_velocity on
-the disc (as spectra.emission with slant_sampling=False) and rt.fast_transit.
+the disc (as spectra.emission: at the ray's own angles on each level with slant
+sampling, at the column's base angles without) and rt.fast_transit.
 los_velocity on the limb (as Transit3D.limb_emission). The lookups read ln
 kappa at its own shift from a table padded by fast_transit.doppler_pad, as
 Transmission3D does. See docs/retrievals.rst.
@@ -98,7 +99,7 @@ class DopplerShifts:
             jnp.asarray(np.degrees(np.asarray(angle))[..., None])
             for angle in (phi, theta))
 
-    def shifts(self, winds, altitude, r_planet, layouts, dtype):
+    def shifts(self, winds, altitude, r_planet, layouts, dtype, samples=None):
         """Computes the pixel shift of every disc and limb cell of a call.
 
         Args:
@@ -109,6 +110,8 @@ class DopplerShifts:
             (n_rows, width) flat indices into the cells, wts (n_rows,
             width) and longitude (n_rows,) [deg].
           dtype: Precision of the limb's shifts (the model's).
+          samples: The disc's emission_disc.RaySamples with slant sampling,
+            else None.
 
         Returns:
           (disc, limb, over_vmax): disc (nphase, nlat, ncol, nlev) and limb,
@@ -118,7 +121,7 @@ class DopplerShifts:
           cells with weight (their shifts read past the padded edge).
         """
         winds = tuple(jnp.asarray(w, jnp.float64) for w in winds)
-        disc = self._disc_speed(winds, altitude, r_planet)
+        disc = self._disc_speed(winds, altitude, r_planet, samples)
         limb = [
             self._crossing_speed(winds, altitude, r_planet, layout, phase)
             for layout, phase in zip(layouts, self._phases)
@@ -155,13 +158,20 @@ class DopplerShifts:
         shifted = fast_transit.doppler_rows(rows, pixel, weight, self.pad, n)
         return shifted.reshape(shift.shape + (n,))
 
-    def _disc_speed(self, winds, altitude, r_planet):
+    def _disc_speed(self, winds, altitude, r_planet, samples):
         """(nphase, nlat, ncol, nlev) speeds [m/s] of the visible columns'
-        cells."""
-        vel_ew, vel_ns = (jnp.moveaxis(w[:, self._visible], 1, 0)
-                          for w in winds)
+        cells: with samples the winds where each ray crosses a level,
+        projected at the ray's angles there, else the column's own winds at
+        its base angles."""
+        if samples is None:
+            vel_ew, vel_ns = (jnp.moveaxis(w[:, self._visible], 1, 0)
+                              for w in winds)
+            angles = self._angles
+        else:
+            vel_ew, vel_ns = (samples(w) for w in winds)
+            angles = (samples.phi_deg, samples.theta_deg)
         speed = doppler_lib.line_of_sight_velocity(
-            vel_ew, vel_ns, *self._angles, altitude, r_planet,
+            vel_ew, vel_ns, *angles, altitude, r_planet,
             self.settings.rotation_period_days, self.settings.wind,
             self.settings.rotation)
         return jnp.broadcast_to(speed, vel_ew.shape)

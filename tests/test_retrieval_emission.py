@@ -1,8 +1,10 @@
 """Emission3D against known answers and the forward emission code.
 
 The disc and limb of Emission3D are the forward code's own functions on
-geometry computed in every call, so the forward spectra.emission
-(slant_sampling=False) and Transit3D are the references. The analytic cases
+geometry computed in every call, so the forward spectra.emission and
+Transit3D are the references. Most tests take the columns' own cells
+(slant_sampling=False in both codes): the helpers build the model that way,
+and the slant-sampling tests ask for the rays. The analytic cases
 (an isothermal atmosphere, a gray atmosphere with B linear in tau) check the
 physics those functions implement.
 """
@@ -16,8 +18,10 @@ import pytest
 
 import analytic_emission as ae
 from striker import spectra
+from striker.atmosphere import clouds as clouds_lib
 from striker.opacity import table
 from striker.opacity.providers import PCAOpacity
+from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import geometry as retrieval_geometry
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
@@ -63,9 +67,10 @@ def _grid(atm, opac, phases=PHASES, lat_weights=None):
 
 
 def _model(atm, opac, phases=PHASES, dtype=np.float64, lat_weights=None,
-           **kw):
+           slant_sampling=False, **kw):
     return Emission3D(_grid(atm, opac, phases, lat_weights), ae.R_STAR,
-                      T_STAR, _provider(opac, dtype), **kw)
+                      T_STAR, _provider(opac, dtype),
+                      slant_sampling=slant_sampling, **kw)
 
 
 def _state(atm, dtype=np.float64):
@@ -133,6 +138,94 @@ def test_matches_forward_emission(hot_atm, opac, f64, dtype):
                                    rtol=max(disc_tol, limb_tol))
         # The test can fail: the limb is a visible part of the spectrum.
         assert np.abs(limb / fwd.fp_fs_ppm).max() > 1e-2
+
+
+def _tilted(lat, lon, z):
+    """_hot plus a term odd in longitude: the cells east and west of a ray
+    differ, at every phase."""
+    return _hot(lat, lon, z) + 120.0 * np.sin(np.radians(lon))
+
+
+@pytest.mark.parametrize('dtype', [np.float64, np.float32])
+def test_slant_sampling_matches_the_default_forward_emission(opac, dtype):
+    """With slant_sampling the disc equals spectra.emission's default, clear
+    and with a gray deck, at three phases; jit(vmap) gives the same.
+
+    The rays' cells are the forward sampler's on the same levels, so the
+    float64 disc agrees to rounding and the float32 one to its lookups'
+    rounding. The deck's reference is the forward gray_deck with the
+    retrieval's kappa. The limb does not depend on the sampling.
+    """
+    atm = ae.atmosphere(NLAT, NLON, NLEV, _tilted, Z_TOP)
+    state = _state(atm, dtype)
+    model = _model(atm, opac, dtype=dtype, slant_sampling=True)
+    column = jax.jit(_model(atm, opac, dtype=dtype).model)(state)
+    p_top = float(np.median(np.asarray(state.pressure_pa)))
+    clear = jax.jit(model.model)(state)
+    decked = jax.jit(lambda s: model.model(s, cloud_top_pa=p_top))(state)
+    deck = [clouds_lib.gray_deck(p_top / clouds_lib.PA_PER_BAR,
+                                 kappa=retrieval_clouds.GRAY_DECK_KAPPA_PER_M)]
+    f_star = _star_flux(LAM)
+    disc_tol, limb_tol = (1e-12, 1e-7) if dtype is np.float64 else (1e-5, 1e-7)
+    for q, phase in enumerate(PHASES):
+        for res, clouds in ((decked, deck), (clear, None)):
+            fwd = spectra.emission(atm, opac, ae.R_STAR, T_STAR, phase=phase,
+                                   dtype=dtype, clouds=clouds, verbose=False)
+            disc = 1e6 * fwd.thermal_flux * (ae.R0 / ae.R_STAR)**2 / f_star
+            np.testing.assert_allclose(res.disc_ppm[q], disc, rtol=disc_tol)
+        # (The clear case is the last of the loop's.)
+        np.testing.assert_allclose(
+            clear.limb_ppm[q], fwd.fp_fs_ppm - disc, rtol=limb_tol,
+            atol=limb_tol * np.abs(fwd.fp_fs_ppm).max())
+        # The test can fail: the rays' cells move the disc by 1000
+        # tolerances at least (measured 5.6e-2, 8e-3 and 2.1e-2), and the
+        # deck by far more.
+        assert np.abs(clear.disc_ppm[q] / column.disc_ppm[q] - 1).max() > 5e-3
+        assert np.abs(decked.disc_ppm[q] / clear.disc_ppm[q] - 1).max() > 0.1
+    cool = dataclasses.replace(state, temperature=state.temperature * 0.9)
+    batch = jax.tree.map(lambda a, b: jnp.stack([a, b]), state, cool)
+    got = jax.jit(jax.vmap(model.model))(batch).disc_ppm
+    for sample, want in zip(got, (clear, jax.jit(model.model)(cool))):
+        np.testing.assert_allclose(sample, want.disc_ppm, rtol=disc_tol)
+
+
+def test_slant_sampling_gradients_match_finite_differences():
+    """With slant_sampling the disc's reverse-mode gradients with respect to
+    temperature, ln pressure, an altitude scale and the planet's radius
+    agree with central differences and are finite.
+
+    The altitude and the radius move the rays' cells. The grid has columns
+    on the terminator at phase 0, where the viewing angle's arccos is at
+    its edge on the bottom level (rt.flux.disk_viewing_angles). The sampled
+    fields are piecewise bilinear in the rays' angles, with a kink where a
+    ray crosses a grid latitude or longitude: no ray of this grid is within
+    a step of one.
+    """
+    atm = ae.atmosphere(4, 8, 8, _tilted, Z_TOP)
+    opac = _table(SIGMA[:2], LAM[:2])
+    model = _model(atm, opac, phases=[0.0, 70.0], slant_sampling=True)
+    state = _state(atm)
+
+    def result(temperature, ln_pressure, scale, r_planet):
+        s = state_lib.AtmosphereState(temperature, jnp.exp(ln_pressure),
+                                      state.vel_ew, state.vel_ns,
+                                      scale * state.altitude, r_planet)
+        return model.model(s).disc_ppm
+
+    args = (state.temperature, jnp.log(state.pressure_pa),
+            jnp.ones_like(state.altitude), jnp.asarray(state.r_planet))
+    for g in jax.jacrev(result, argnums=(0, 1, 2, 3))(*args):
+        assert np.all(np.isfinite(np.asarray(g)))
+        assert np.abs(np.asarray(g)).max() > 0
+    jax.test_util.check_grads(lambda t, p: result(t, p, *args[2:]), args[:2],
+                              order=1, modes=['rev'], atol=1e-5, rtol=1e-5)
+    jax.test_util.check_grads(lambda sc: result(*args[:2], sc, args[3]),
+                              args[2:3], order=1, modes=['rev'], atol=1e-5,
+                              rtol=1e-5)
+    # (A step of 1e-4 of the radius, as the altitude scale's.)
+    jax.test_util.check_grads(
+        lambda x: result(*args[:3], x * args[3]), (jnp.ones(()),), order=1,
+        modes=['rev'], atol=1e-5, rtol=1e-5)
 
 
 def test_limb_order_near_side_first():
@@ -322,6 +415,24 @@ def test_memory_estimate_bounds_the_compiled_program(hot_atm, opac):
         temps.append(analysis.temp_size_in_bytes)
     slope = (temps[1] - temps[0]) / 2
     assert slope <= model._memory_per_wavelength()
+    # With slant sampling the lookups are inside the loop over phases. The
+    # estimate counts the grid's cells, and XLA keeps the batch's slice of
+    # the table as a temporary there, so this table has fewer rows (900)
+    # than the grid has cells, as a real one does.
+    nw = 40
+    temperatures, pressures = np.linspace(300, 3000, 30), np.logspace(-6, 8, 30)
+    log_k = (np.linspace(-31, -28, nw) + np.log10(pressures)[None, :, None] -
+             np.log10(ae.K_B * temperatures)[:, None, None])
+    small = table.OpacityTable(temperatures, pressures,
+                               np.geomspace(2e-6, 8e-6, nw), log_k)
+    temps = []
+    for chunk in (10, 20):
+        model = _model(hot_atm, small, dtype=np.float32, chunk=chunk,
+                       slant_sampling=True)
+        analysis = jax.jit(model.model).lower(state).compile().memory_analysis()
+        temps.append(analysis.temp_size_in_bytes)
+    slope = (temps[1] - temps[0]) / 10
+    assert 0 < slope <= model._memory_per_wavelength()
 
 
 def test_gradient_memory_does_not_grow_with_the_chunks(hot_atm):
@@ -364,6 +475,14 @@ def test_construction_refuses_bad_input(hot_atm, opac):
     with pytest.raises(ValueError, match='t_star'):
         Emission3D(_grid(hot_atm, opac), ae.R_STAR, -1.0,
                    _provider(opac, np.float64))
+    # A ray from a pole has no finite gradient: slant sampling refuses a
+    # latitude row there, and the column's own cells do not.
+    polar = Grid(np.linspace(-90.0, 90.0, NLAT), hot_atm.lon, NLEV, PHASES,
+                 opac.wavelength_um, 1.0)
+    with pytest.raises(ValueError, match='slant_sampling=False'):
+        Emission3D(polar, ae.R_STAR, T_STAR, _provider(opac, np.float64))
+    Emission3D(polar, ae.R_STAR, T_STAR, _provider(opac, np.float64),
+               slant_sampling=False)
     model = _model(hot_atm, opac)
     bad = _state(hot_atm)
     bad = state_lib.AtmosphereState(bad.temperature[:, :-1], bad.pressure_pa,
@@ -489,12 +608,18 @@ def test_gradients_with_respect_to_the_abundances():
     coef[:, 0] -= 27.0
     vec = np.stack([np.ones_like(log_t), log_t - 3.0, (log_t - 3.0)**2], -1)
     ln_abundance = np.log([3e-4, 1e-5])
-    provider = PCAOpacity(
-        dict(coefT=coef, vec=np.stack([vec] * n_species), logT=log_t),
-        layer_pa, ln_abundance, dtype=np.float64)
+
+    def build(slant_sampling):
+        # (A provider is padded once, so each model gets its own.)
+        provider = PCAOpacity(
+            dict(coefT=coef, vec=np.stack([vec] * n_species), logT=log_t),
+            layer_pa, ln_abundance, dtype=np.float64)
+        return Emission3D(grid, ae.R_STAR, T_STAR, provider,
+                          slant_sampling=slant_sampling)
+
     grid = Grid(atm.lat, atm.lon, atm.z.size, [0.0, 70.0],
                 np.array([2.0, 4.5]), 1.0)
-    model = Emission3D(grid, ae.R_STAR, T_STAR, provider)
+    model = build(False)
     state = _state(atm)
     for part in ('disc_ppm', 'limb_ppm'):
 
@@ -510,3 +635,16 @@ def test_gradients_with_respect_to_the_abundances():
                                   modes=['rev'],
                                   atol=1e-5,
                                   rtol=1e-5)
+    # With slant sampling, abundances given per cell are sampled on the
+    # rays: the same value in every cell is the per-species call.
+    slanted = build(True)
+    per_cell = jnp.broadcast_to(
+        jnp.asarray(ln_abundance)[:, None, None, None],
+        (n_species,) + state.temperature.shape)
+    want = slanted.model(state, arrs=slanted.arrs,
+                         abundances=jnp.asarray(ln_abundance))
+    got = slanted.model(state, arrs=slanted.arrs, abundances=per_cell)
+    np.testing.assert_allclose(got.fp_fs_ppm, want.fp_fs_ppm, rtol=1e-12)
+    assert np.abs(want.disc_ppm / model.model(
+        state, arrs=model.arrs,
+        abundances=jnp.asarray(ln_abundance)).disc_ppm - 1).max() > 1e-3

@@ -64,6 +64,13 @@ class Emission3D:
     and the starlight on each of them. Each call takes an AtmosphereState,
     and with clouds the sample's CloudState.
 
+    With slant_sampling (the default, as spectra.emission's) the cells of a
+    disc column are taken where its line of sight crosses each level of the
+    call: temperature, winds, cloud extinction and per-cell abundances
+    blended between the four nearest columns, pressure in ln P, the opacity
+    looked up on the blended state, and a gray deck placed by the blended
+    pressure. Without it they are the column's own cells.
+
     The CUDA kernel path (emission_kernels) runs the disc and the limb in
     place of plain JAX when the provider is a float32 TableOpacity whose
     table is on a GPU, NVRTC is available, there are no clouds and doppler
@@ -101,6 +108,8 @@ class Emission3D:
       clouds: The RMClouds, or None.
       cloud_arrs: The clouds' padded arrays (RMClouds.pad's result), or None.
       starlight: The Starlight, or None.
+      slant_sampling: Whether the disc's cells are sampled along each
+        column's line of sight.
       solve_dtype: Precision of the disc's solve: float64 with clouds, as
         the forward code, else dtype.
       temperature_range: (t_min, t_max) [K] the kernel path's row budget was
@@ -123,7 +132,8 @@ class Emission3D:
                  chunk=None,
                  starlight=None,
                  delta_eddington=True,
-                 temperature_range=None):
+                 temperature_range=None,
+                 slant_sampling=True):
         """Builds the disc and the limb, and pads the opacity provider.
 
         Args:
@@ -168,6 +178,10 @@ class Emission3D:
             the states the model will see. It sizes the CUDA kernels'
             table-row budget (see the class), and temperature_outside_range
             counts the cells that leave it. Ignored without the kernel path.
+          slant_sampling: True (default): each disc column's cells are
+            taken where its line of sight crosses each level, as
+            spectra.emission's slant_sampling. False: the column's own
+            cells (the atmosphere thin against the planet's radius).
 
         Raises:
           TypeError: If grid is not a Grid, doppler not a DopplerSettings,
@@ -181,12 +195,21 @@ class Emission3D:
             wavelengths or in another dtype than the provider, an
             orbital_distance not above r_star, an
             incident_frac array that is not on the grid, no visible column
-            at a phase, or a temperature_range that is not (t_min, t_max)
-            with 0 < t_min <= t_max, finite.
+            at a phase, a temperature_range that is not (t_min, t_max)
+            with 0 < t_min <= t_max, finite, or slant_sampling on a grid
+            with a latitude row within 0.1 deg of a pole.
           RuntimeError: If JAX's float64 support is off.
         """
         check_x64('Emission3D')
         check_grid(grid)
+        self.slant_sampling = bool(slant_sampling)
+        limit = emission_disc.MAX_SLANT_LAT_DEG
+        if self.slant_sampling and np.abs(grid.lat).max() > limit:
+            raise ValueError(
+                f'slant_sampling needs every latitude row within +-{limit} '
+                f'deg, but the grid reaches {np.abs(grid.lat).max():g} deg: '
+                'a ray from a pole has no finite gradient. Use latitudes at '
+                'cell centres, or slant_sampling=False')
         # A mode Emission3D lacks is reported before the wavelength grid.
         if (isinstance(doppler, DopplerSettings) and
                 doppler.mode not in _DOPPLER_MODES):
@@ -310,6 +333,12 @@ class Emission3D:
         with and without clouds and reflected light). The two parts run one
         after the other, so the sum is an upper bound. The clouds' solve of
         the disc takes one wavelength at a time, so it adds no slope.
+
+        The provider's tables are not counted. With slant sampling over
+        more than one phase the batch's slice of them is a temporary too
+        (XLA lifts it out of the loop over phases): one value per table row
+        and wavelength, under 0.3% of the disc part on a 1372-row table
+        and a 48 x 96 x 60 grid.
         """
         cells = self.nlat * self.nlon * self.nlev
         limb = fast_transit.limb_bytes_per_wavelength(
@@ -530,6 +559,7 @@ class Emission3D:
           float32 rounding. NaN if the call uses more table rows than
           max_table_rows.
         """
+        fields = (temperature, pressure_pa)
         temperature, _, pressure, altitude, r_planet = self._cast(
             temperature, pressure_pa, altitude, r_planet)
         prep = self.opacity.prepare(temperature, pressure)
@@ -539,8 +569,15 @@ class Emission3D:
         per_phase = (jnp.asarray(columns.index),
                      self._disc.path(altitude, r_planet), columns.weight,
                      columns.real, columns.solid)
+        sampled = None
+        if self.slant_sampling:
+            cells = self._disc.cells(self._disc.samples(altitude, r_planet),
+                                     *fields, self.solve_dtype)
+            sampled = (self.opacity.prepare(cells.temperature, cells.pressure),
+                       cells.temperature)
         thermal = emission_kernels.disc_flux(prep, temperature, tab, per_phase,
-                                             self.nw, self.max_table_rows)
+                                             self.nw, self.max_table_rows,
+                                             sampled)
         layouts = self._limb.layout(altitude, r_planet)
         crossings = (jnp.stack([c.idx for c in layouts]),
                      jnp.stack([c.wts for c in layouts]), layouts[0].area2)
@@ -587,15 +624,28 @@ class Emission3D:
         kw = dict(arrs=arrs)
         if abundances is not None:
             kw['abundances'] = abundances
+        fields = (temperature, pressure_pa)
         temperature, temperature_solve, pressure, altitude, r_planet = (
             self._cast(temperature, pressure_pa, altitude, r_planet))
         deck = None
         if cloud_top_pa is not None:
             deck = retrieval_clouds.gray_deck_kappa(pressure, cloud_top_pa,
                                                     self.dtype)
+        samples = cells = None
+        if self.slant_sampling:
+            samples = self._disc.samples(altitude, r_planet)
+            cells = self._disc.cells(samples, *fields, self.solve_dtype,
+                                     cloud_top_pa, cloud_state, abundances)
 
-        def ln_kappa(start, n):
-            return self.opacity(temperature, pressure, start, n, **kw)
+        def ln_kappa(start, n, on=None):
+            """ln kappa of the grid's cells, or of one phase's DiscCells."""
+            if on is None:
+                return self.opacity(temperature, pressure, start, n, **kw)
+            if on.abundances is None:
+                return self.opacity(on.temperature, on.pressure, start, n,
+                                    **kw)
+            return self.opacity(on.temperature, on.pressure, start, n,
+                                **dict(kw, abundances=on.abundances))
 
         def cloud_sums(sub_state, start, n):
             return self.clouds.cell_sums(sub_state, start, n, cloud_arrs)
@@ -605,11 +655,12 @@ class Emission3D:
         over_vmax = jnp.zeros((), jnp.int32)
         if self._shifts is not None:
             disc_shift, limb_shift, over_vmax = self._shifts.shifts(
-                winds, altitude, r_planet, layouts, self.dtype)
+                winds, altitude, r_planet, layouts, self.dtype, samples)
         thermal, reflected = self._disc.flux(ln_kappa, cloud_sums,
                                              cloud_state, temperature,
                                              temperature_solve, deck,
-                                             altitude, r_planet, disc_shift)
+                                             altitude, r_planet, disc_shift,
+                                             cells)
         linear = self._linear_kappa(cloud_sums, cloud_state, deck)
         # The limb kernel's budget is in 4-byte values.
         limb = self._limb.sums(

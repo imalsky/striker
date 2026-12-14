@@ -9,6 +9,7 @@ More in docs/method_transmission.rst.
 """
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 
 from striker.utils import constants
 from striker.utils import log
@@ -247,7 +248,13 @@ def disk_viewing_angles(radius, r_planet, lat, lon, phase):
     cos_arg = (r_planet * jnp.cos(-jnp.pi / 2.0 + lon_rad + phase_rad) *
                jnp.cos(lat_rad)) / jnp.sqrt(radius**2 -
                                             (r_planet * jnp.sin(lat_rad))**2)
-    phi = jnp.pi / 2.0 + jnp.arccos(jnp.clip(cos_arg, -1.0, 1.0))
+    # arccos has no finite slope at +-1, which cos_arg reaches at the base
+    # radius of a column on the terminator. The angle there does not depend
+    # on the radii (radius / r_planet is 1), so its gradient is 0.
+    inside = jnp.abs(cos_arg) < 1.0
+    edge = lax.stop_gradient(jnp.arccos(jnp.clip(cos_arg, -1.0, 1.0)))
+    phi = jnp.pi / 2.0 + jnp.where(
+        inside, jnp.arccos(jnp.where(inside, cos_arg, 0.0)), edge)
     return theta, phi
 
 

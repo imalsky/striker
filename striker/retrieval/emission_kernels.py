@@ -85,7 +85,8 @@ def temperature_outside_range(temperature, temperature_range):
                    dtype=jnp.int32)
 
 
-def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows):
+def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows,
+              sampled=None):
     """Computes the thermal flux of the visible disc at each phase.
 
     Args:
@@ -99,6 +100,9 @@ def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows):
         weights of each phase, padded to one column count.
       nw: Number of wavelengths, at most nw_pad.
       max_table_rows: Most table rows a phase's columns may use, or None.
+      sampled: With slant sampling, (TableOpacity.prepare, temperature
+        [K] float32) of the sampled cells, each (nphase, nlat, ncol, nlev);
+        the grid's prep and temperature are then not read. Else None.
 
     Returns:
       (nphase, nw) float64 flux [W m^-2 Hz^-1], pi times the weighted mean
@@ -106,18 +110,22 @@ def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows):
     """
 
     def phase_flux(x):
-        columns, path, weight, real, solid = x
-        m, wt, q, wp, shift = (a[:, columns] for a in prep)
+        (columns, path, weight, real, solid), cells = x
+        if cells is None:
+            brackets = tuple(a[:, columns] for a in prep)
+            visible = temperature[:, columns]
+        else:
+            brackets, visible = cells
+        m, wt, q, wp, shift = brackets
         # The column kernel takes _pair_lookup's bracket: the shift in log10
         # (prepare's is ln) and a trailing axis on the weights and shift.
         bracket = (m, q, wt[..., None], wp[..., None],
                    (shift / constants.LN10)[..., None])
-        flux = column_cuda.flux_ffi(bracket, path, temperature[:, columns],
-                                    tab, weight, real, solid,
-                                    max_table_rows=max_table_rows)
+        flux = column_cuda.flux_ffi(bracket, path, visible, tab, weight, real,
+                                    solid, max_table_rows=max_table_rows)
         return flux[:nw]
 
-    return lax.map(phase_flux, per_phase)
+    return lax.map(phase_flux, (per_phase, sampled))
 
 
 def limb_sums(prep, temperature, table, planck, crossings, first, nw,

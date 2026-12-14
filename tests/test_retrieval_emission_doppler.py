@@ -1,9 +1,10 @@
 """Emission3D with Doppler shifts (mode 'exact') against the forward code.
 
-The references are the forward spectra.emission (slant_sampling=False,
-doppler=True) on the same atmosphere, winds and rotation, and the model
-itself without Doppler. The table is ln-uniform, with lines a few pixels wide
-(1 pixel is about 9 km/s), so that winds of a few km/s change the spectrum.
+The references are the forward spectra.emission (doppler=True, with
+slant_sampling=False except in the slant test) on the same atmosphere, winds
+and rotation, and the model itself without Doppler. The table is ln-uniform,
+with lines a few pixels wide (1 pixel is about 9 km/s), so that winds of a
+few km/s change the spectrum.
 """
 import dataclasses
 
@@ -81,13 +82,14 @@ def _doppler(mode='exact', **kw):
     return DopplerSettings(mode, rotation_period_days=PERIOD_DAYS, **kw)
 
 
-def _model(atm, opac, phases=PHASES, dtype=np.float64, doppler=None, **kw):
+def _model(atm, opac, phases=PHASES, dtype=np.float64, doppler=None,
+           slant_sampling=False, **kw):
     provider = fast_transit.TableOpacity(opac.log10_kappa, opac.temperatures,
                                          opac.pressures_log10, dtype=dtype)
     grid = Grid(atm.lat, atm.lon, atm.z.size, phases, opac.wavelength_um, 1.0)
     return Emission3D(grid, ae.R_STAR, T_STAR, provider,
                       doppler=DopplerSettings() if doppler is None else doppler,
-                      **kw)
+                      slant_sampling=slant_sampling, **kw)
 
 
 def _state(atm, dtype=np.float64):
@@ -137,9 +139,25 @@ def test_matches_forward_emission_with_doppler(atm, opac, dtype, wind,
     the lookups differ at float32 rounding. The forward code drops the table's
     end pixels, which a shift may read past, so they are left out here.
     """
-    model = _model(atm, opac, dtype=dtype,
+    _check_against_forward(atm, opac, dtype, wind, rotation, False)
+
+
+def test_slant_sampling_matches_forward_emission_with_doppler(atm, opac):
+    """With slant_sampling the disc equals the default spectra.emission with
+    Doppler shifts: the winds are sampled on the rays, and projected at the
+    ray's angles at each level."""
+    slant = _check_against_forward(atm, opac, np.float64, True, True, True)
+    column = _model(atm, opac, doppler=_doppler()).model(_state(atm))
+    # The test can fail: the rays' cells move the disc by far more than the
+    # tolerance.
+    assert np.abs(slant.disc_ppm / column.disc_ppm - 1).max() > 1e-3
+
+
+def _check_against_forward(atm, opac, dtype, wind, rotation, slant_sampling):
+    """Compares the model with spectra.emission; returns the model's result."""
+    model = _model(atm, opac, dtype=dtype, slant_sampling=slant_sampling,
                    doppler=_doppler(wind=wind, rotation=rotation))
-    off = _model(atm, opac, dtype=dtype)
+    off = _model(atm, opac, dtype=dtype, slant_sampling=slant_sampling)
     state = _state(atm, dtype)
     res, dark = model.model(state), off.model(state)
     f_star = _star_flux(opac.lambdas)
@@ -149,9 +167,9 @@ def test_matches_forward_emission_with_doppler(atm, opac, dtype, wind,
     assert int(res.diagnostics.doppler_over_vmax) == 0
     for q, phase in enumerate(PHASES):
         fwd = spectra.emission(atm, opac, ae.R_STAR, T_STAR, phase=phase,
-                               dtype=dtype, slant_sampling=False, doppler=True,
-                               rotation_period_days=PERIOD_DAYS, wind=wind,
-                               rotation=rotation, verbose=False)
+                               dtype=dtype, slant_sampling=slant_sampling,
+                               doppler=True, rotation_period_days=PERIOD_DAYS,
+                               wind=wind, rotation=rotation, verbose=False)
         lo, hi = fwd.meta['doppler_edge_pixels_trimmed']
         keep = slice(lo, NW - hi)
         disc = 1e6 * fwd.thermal_flux * (ae.R0 / ae.R_STAR)**2 / f_star[keep]
@@ -166,6 +184,7 @@ def test_matches_forward_emission_with_doppler(atm, opac, dtype, wind,
         assert np.abs(dark.disc_ppm[q][keep] / disc - 1).max() > 1e-4
         assert (np.abs(dark.limb_ppm[q][keep] - limb).max() / peak >
                 50 * limb_tol)
+    return res
 
 
 def test_no_wind_and_no_rotation_equal_the_model_without_doppler(

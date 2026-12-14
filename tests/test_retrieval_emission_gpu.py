@@ -66,11 +66,12 @@ def _opacity_table(n_pressure=30):
     return table.OpacityTable(T_NODES, pressures, LAM, log_k)
 
 
-def _model(atm, opac, dtype=np.float32, **kwargs):
+def _model(atm, opac, dtype=np.float32, slant_sampling=False, **kwargs):
     provider = fast_transit.TableOpacity(opac.log10_kappa, opac.temperatures,
                                          opac.pressures_log10, dtype=dtype)
     grid = Grid(atm.lat, atm.lon, atm.z.size, PHASES, opac.wavelength_um, 1.0)
-    return Emission3D(grid, ae.R_STAR, T_STAR, provider, chunk=CHUNK, **kwargs)
+    return Emission3D(grid, ae.R_STAR, T_STAR, provider, chunk=CHUNK,
+                      slant_sampling=slant_sampling, **kwargs)
 
 
 def _state(atm, factor=1.0):
@@ -134,6 +135,40 @@ def test_kernel_path_equals_the_jax_path(models, atm):
     # The test can fail: the limb is a visible part of the signal.
     assert np.abs(want.limb_ppm / want.fp_fs_ppm).max() > 1e-2
     assert not np.any(np.asarray(got.reflected_ppm))
+
+
+def test_slant_sampling_on_the_kernel_path_equals_the_jax_path(atm, opac):
+    """With slant_sampling the kernels solve the rays' cells: the values,
+    a vmap over states and the gradients of a chi-square agree with plain
+    JAX, as they do on the columns' own cells."""
+    kernel = _model(atm, opac, temperature_range=T_RANGE, slant_sampling=True)
+    plain = _model(atm, opac, temperature_range=T_RANGE, slant_sampling=True)
+    plain.uses_kernels = False
+    assert kernel.uses_kernels and kernel.slant_sampling
+    state = _state(atm)
+    got, want = jax.jit(kernel.model)(state), jax.jit(plain.model)(state)
+    column = jax.jit(_model(atm, opac, temperature_range=T_RANGE).model)(state)
+    for name in ('disc_ppm', 'limb_ppm', 'fp_fs_ppm'):
+        np.testing.assert_allclose(getattr(got, name), getattr(want, name),
+                                   rtol=PATH_RTOL)
+    # The test can fail: the rays' cells move the disc by 1000 tolerances.
+    assert np.abs(got.disc_ppm / column.disc_ppm - 1).max() > 1000 * PATH_RTOL
+    states = _stack([_state(atm, f) for f in T_FACTORS])
+    singles = np.stack([np.asarray(jax.jit(kernel.model)(_state(atm, f))
+                                   .fp_fs_ppm) for f in T_FACTORS])
+    np.testing.assert_allclose(
+        jax.jit(jax.vmap(kernel.model))(states).fp_fs_ppm, singles,
+        rtol=BATCH_RTOL)
+    target = jax.jit(plain.model)(_state(atm, 1.04)).fp_fs_ppm
+    sigma = 0.05 * jnp.mean(target)
+    args = (state.temperature, state.pressure_pa, state.altitude,
+            plain.arrs['tab'], state)
+    grads = [jax.jit(jax.grad(_chi_square(model, target, sigma),
+                              argnums=(0, 1, 2, 3)))(*args)
+             for model in (kernel, plain)]
+    for mine, reference in zip(*grads):
+        assert np.all(np.isfinite(mine)) and np.abs(reference).max() > 0
+        assert _peak_rtol(mine, reference) < GRAD_RTOL
 
 
 def test_jit_vmap_and_lax_map_equal_single_calls(models, atm):

@@ -1,10 +1,11 @@
 """Emission3D with Roman & Rauscher clouds and reflected starlight.
 
-The references are the forward spectra.emission (slant_sampling=False) on the
-same atmosphere, with the clouds placed by the same functions: RMClouds.state
-gives each species' extinction on the sample's levels, and the forward code
-gets it as a BinnedCloud with the same Mie tables. The synthetic Mie tables
-are those of tests/data/rm_clouds_columns.npz.
+The references are the forward spectra.emission (slant_sampling=False, and
+its default in the slant case) on the same atmosphere, with the clouds placed
+by the same functions: RMClouds.state gives each species' extinction on the
+sample's levels, and the forward code gets it as a BinnedCloud with the same
+Mie tables. The synthetic Mie tables are those of
+tests/data/rm_clouds_columns.npz.
 """
 import dataclasses
 
@@ -97,13 +98,15 @@ def _clouds(ref, mie_dir, wavelength_um, dtype=np.float64, **kw):
                             **kw)
 
 
-def _model(atm, opac, clouds, dtype=np.float64, phases=PHASES, **kw):
+def _model(atm, opac, clouds, dtype=np.float64, phases=PHASES,
+           slant_sampling=False, **kw):
     provider = fast_transit.TableOpacity(opac.log10_kappa,
                                          opac.temperatures,
                                          opac.pressures_log10,
                                          dtype=dtype)
     grid = Grid(atm.lat, atm.lon, atm.z.size, phases, opac.wavelength_um, 1.0)
-    return Emission3D(grid, ae.R_STAR, T_STAR, provider, clouds=clouds, **kw)
+    return Emission3D(grid, ae.R_STAR, T_STAR, provider, clouds=clouds,
+                      slant_sampling=slant_sampling, **kw)
 
 
 def _state(atm, scale=1.0):
@@ -136,14 +139,15 @@ def _star_flux(lam):
     return np.pi * np.asarray(two_stream.planck_nu(constants.C / lam, T_STAR))
 
 
-def _forward(atm, opac, phase, forward_clouds, dtype=np.float64, **kw):
+def _forward(atm, opac, phase, forward_clouds, dtype=np.float64,
+             slant_sampling=False, **kw):
     return spectra.emission(atm,
                             opac,
                             ae.R_STAR,
                             T_STAR,
                             phase=phase,
                             dtype=dtype,
-                            slant_sampling=False,
+                            slant_sampling=slant_sampling,
                             clouds=forward_clouds,
                             verbose=False,
                             **kw)
@@ -167,6 +171,11 @@ CASES = {
                         stellar_angle='phase',
                         incident_frac=0.5), np.float64, 1e-12),
     'float32': ('scattering', {}, {}, {}, np.float32, 1e-5),
+    # The cells of the rays: the clouds' extinction is blended between the
+    # columns and their Mie rows are the nearest cell's, as the forward
+    # sampler's.
+    'slant': ('scattering', dict(slant_sampling=True), {},
+              dict(slant_sampling=True), np.float64, 1e-12),
 }
 
 
@@ -242,6 +251,16 @@ def test_disc_and_limb_match_forward_with_clouds_and_reflected_light(
         # And the clouds change the thermal flux.
         clear = _forward(atm, opac, phase, [], dtype=dtype)
         assert np.abs(1.0 - fwd.thermal_flux / clear.thermal_flux).max() > 1e-2
+        if fwd_kw.get('slant_sampling'):
+            # So do the rays' cells, and the rays' Mie rows: the rows differ
+            # between neighbouring columns.
+            column = _forward(atm, opac, phase, forward_clouds, dtype=dtype,
+                              orbital_distance=ae.ORBIT,
+                              asymmetry_weighting=weighting)
+            assert np.abs(1.0 - fwd.thermal_flux /
+                          column.thermal_flux).max() > 1e-3
+            row = np.asarray(cloud_state.row)
+            assert np.any(row != np.roll(row, 1, axis=1))
 
 
 def test_jit_vmap_and_lax_map_equal_an_eager_call(atm, opac, ref, mie_dir):

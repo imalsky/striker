@@ -142,7 +142,8 @@ def test_emission3d_limb_gradient_does_not_depend_on_the_memory_budget(
     out = []
     for budget_gb in (emission_module.WORKING_MEMORY_GB, 0.1):
         monkeypatch.setattr(emission_module, 'WORKING_MEMORY_GB', budget_gb)
-        model = Emission3D(grid, ae.R_STAR, T_STAR, provider, chunk=n_wl)
+        model = Emission3D(grid, ae.R_STAR, T_STAR, provider, chunk=n_wl,
+                           slant_sampling=False)
 
         def limb_flux(temperature):
             hot = dataclasses.replace(state, temperature=temperature)
