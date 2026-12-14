@@ -20,31 +20,16 @@ float64, which the opacity tables need.
 Importing striker sets global JAX options
 -----------------------------------------
 
-Importing striker turns on 64-bit floats (``jax_enable_x64``) for the whole
-process, because the opacity tables span ~30 decades, and turns on JAX's
-on-disk compilation cache (in ``~/.cache/striker_jax``, capped at 2 GB, and
-only for programs that take over 0.1 s to compile), which also applies to
-other JAX code in the same process. A cache directory you have already set
-for JAX is left alone, as is a cache size or minimum compile time you have
-set (striker can only tell from the value: a minimum compile time set to
-exactly JAX's default, 1.0 s, is still changed to 0.1 s; set it after
-importing striker to keep it). ``STRIKER_COMPILATION_CACHE=0`` (or
-``false``, ``off``, ``no``, ``none``, ``disable``, or empty) turns the cache
-off and ``STRIKER_COMPILATION_CACHE_DIR`` moves it. Float64 mode is turned on
-even if ``JAX_ENABLE_X64=0`` is set.
+Importing striker turns on 64-bit floats and JAX's compilation cache for the
+whole process. :doc:`settings` says what changes and how to turn the cache
+off or move it.
 
-GPU kernels inside ``jax.jit``
-------------------------------
+GPU kernels
+-----------
 
-The CUDA kernels that run inside ``jax.jit`` and ``jax.vmap`` (as XLA
-custom calls) need a C++ compiler, ``g++``, on ``PATH``. At first use striker
-compiles a small launcher (``striker/rt/kernels/ffi_launch.cc``) against the
-FFI headers of the installed ``jaxlib``. This takes a few seconds and happens
-once for each combination of striker source, JAX version and compiler. The
-result is cached in ``~/.cache/striker_ffi``; ``STRIKER_FFI_CACHE_DIR`` moves
-it. To clear it, delete that directory. Without a compiler, or on a machine
-without a CUDA GPU, striker raises ``striker.rt._ffi.FFIError`` that says what
-is missing. The launcher itself needs no CUDA toolkit, only the NVIDIA driver.
+On an NVIDIA GPU some steps run as CUDA kernels. They need the NVIDIA driver,
+NVRTC and, inside ``jax.jit``, ``g++``. :doc:`gpu` says which kernel runs
+when, and what it needs.
 
 Tutorial data
 -------------

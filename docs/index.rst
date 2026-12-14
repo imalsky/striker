@@ -19,6 +19,8 @@ level, and summed crossing by crossing along each ray. For retrievals,
    installation
    quickstart
    retrievals
+   settings
+   gpu
 
 .. toctree::
    :maxdepth: 1
