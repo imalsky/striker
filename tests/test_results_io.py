@@ -173,7 +173,7 @@ def test_result_meta_is_a_private_copy():
 
 def test_phase_curve_spectra_share_no_meta():
     pc = _flat_pc(meta=dict(grid=[1, 2, 3], per_phase=[dict(n=1), dict(n=2)],
-                       t_star=4650.0))
+                            t_star=4650.0))
     s0, s1 = pc.spectra
     s0.meta['grid'][0] = 99
     assert s1.meta['grid'] == [1, 2, 3] and pc.meta['grid'] == [1, 2, 3]

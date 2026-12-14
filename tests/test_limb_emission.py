@@ -564,17 +564,17 @@ def _limb_sum(nz, p_deck_bar, phase=0.0):
         * np.cos(np.radians(la)) + 0 * zz, 10 * _H1)
     tab = ae.opacity_table(1e-32, np.array([1.0e-6, 3.0e-6]))
     m = fast_transit.Transit3D(atm.lat,
-                     atm.lon,
-                     atm.z,
-                     ae.R0,
-                     ae.R_STAR, [phase],
-                     tab.wavelength_um,
-                     fast_transit.TableOpacity(tab.log10_kappa,
-                                     tab.temperatures,
-                                     tab.pressures_log10,
-                                     dtype=np.float64),
-                     dtype=np.float64,
-                     shell='linear')
+                               atm.lon,
+                               atm.z,
+                               ae.R0,
+                               ae.R_STAR, [phase],
+                               tab.wavelength_um,
+                               fast_transit.TableOpacity(tab.log10_kappa,
+                                                         tab.temperatures,
+                                                         tab.pressures_log10,
+                                                         dtype=np.float64),
+                               dtype=np.float64,
+                               shell='linear')
     deck = None if p_deck_bar is None else np.array([p_deck_bar * 1e5])
     return np.asarray(
         m.limb_emission(jnp.asarray(atm.temperature),

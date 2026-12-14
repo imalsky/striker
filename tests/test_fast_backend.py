@@ -93,17 +93,17 @@ def test_log_blend_is_never_deeper(coarse):
     taus = {}
     for blend in ('log', 'linear'):
         m = fast_transit.Transit3D(coarse.lat,
-                         coarse.lon,
-                         coarse.z,
-                         a3.R0,
-                         a3.R_STAR, [0.0, 40.0],
-                         tab.wavelength_um,
-                         fast_transit.TableOpacity(tab.log10_kappa,
-                                         tab.temperatures,
-                                         tab.pressures_log10,
-                                         dtype=np.float64),
-                         dtype=np.float64,
-                         kappa_blend=blend)
+                                   coarse.lon,
+                                   coarse.z,
+                                   a3.R0,
+                                   a3.R_STAR, [0.0, 40.0],
+                                   tab.wavelength_um,
+                                   fast_transit.TableOpacity(tab.log10_kappa,
+                                                             tab.temperatures,
+                                                             tab.pressures_log10,
+                                                             dtype=np.float64),
+                                   dtype=np.float64,
+                                   kappa_blend=blend)
         taus[blend] = np.asarray(m.tau(T, P))
     assert np.all(taus['log'] <= taus['linear'] * (1 + 1e-12))
     assert (taus['log'] < taus['linear'] * (1 - 1e-4)).any()
@@ -323,17 +323,17 @@ def test_state_blend_gradient_matches_finite_differences():
     atm = a3.atmosphere(8, 16, 20, **_KW)
     tab = a3.opacity_table()
     m = fast_transit.Transit3D(atm.lat,
-                     atm.lon,
-                     atm.z,
-                     a3.R0,
-                     a3.R_STAR, [0.0],
-                     tab.wavelength_um,
-                     fast_transit.TableOpacity(tab.log10_kappa,
-                                     tab.temperatures,
-                                     tab.pressures_log10,
-                                     dtype=np.float64),
-                     dtype=np.float64,
-                     kappa_blend='state')
+                               atm.lon,
+                               atm.z,
+                               a3.R0,
+                               a3.R_STAR, [0.0],
+                               tab.wavelength_um,
+                               fast_transit.TableOpacity(tab.log10_kappa,
+                                                         tab.temperatures,
+                                                         tab.pressures_log10,
+                                                         dtype=np.float64),
+                               dtype=np.float64,
+                               kappa_blend='state')
     T0 = jnp.asarray(np.asarray(atm.temperature, float))
     P0 = jnp.asarray(np.asarray(atm.pressure, float))
 
@@ -551,9 +551,9 @@ def test_lon_step_coarser_than_the_grid_warns(blob_setup, caplog):
 def test_lon_step_columns_keep_the_gcm_longitude_range(blob_setup):
     atm, opac = blob_setup
     model = transmission.TransmissionModel(atm,
-                                               opac,
-                                               ae.R_STAR,
-                                               lon_step=5.0)
+                                           opac,
+                                           ae.R_STAR,
+                                           lon_step=5.0)
     lon0 = float(np.asarray(atm.lon)[0])
     assert np.all(np.diff(model.lon) > 0)
     assert model.lon[0] >= lon0 and model.lon[-1] < lon0 + 360.0
@@ -572,7 +572,7 @@ def test_kappa_blend_is_validated(blob_setup, blend):
                              backend='raystrike', verbose=False)
     with pytest.raises(ValueError, match='kappa_blend'):
         transmission.TransmissionModel(atm, opac, ae.R_STAR,
-                                           kappa_blend=blend)
+                                       kappa_blend=blend)
 
 
 def test_kappa_blend_with_raystrike_warns(blob_setup, caplog):
@@ -589,7 +589,7 @@ def test_transmission_model_checks_convention(blob_setup):
     atm, opac = blob_setup
     with pytest.raises(ValueError, match='convention'):
         transmission.TransmissionModel(atm, opac, ae.R_STAR,
-                                           convention='C')
+                                       convention='C')
 
 
 @pytest.mark.parametrize('shell', ['mid', 'c', 'linear'])

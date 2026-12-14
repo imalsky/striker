@@ -224,4 +224,4 @@ def test_numpy_scalars_still_work():
     assert doppler_lib.resolve_rotation_period(np.float32(3.0), {}, True) == 3.0
     assert np.isclose(
         doppler_lib.resolve_rotation_period(None, {'omega': np.array(2e-5)},
-                                        True), 2 * np.pi / 2e-5 / 86400)
+                                            True), 2 * np.pi / 2e-5 / 86400)

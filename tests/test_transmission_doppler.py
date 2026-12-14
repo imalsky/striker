@@ -507,10 +507,10 @@ def test_speed_bound_grows_only_where_the_speed_does():
                                         ('fast', 'c', outer),
                                         ('raystrike', 'obs', outer)):
         assert tr._speed_radius(R0, z, 'c', backend,
-                                          convention) == radius
+                                convention) == radius
     assert tr._speed_bound(u, u, R0 + z.max(), 1.0, False,
-                                     True) == (2 * np.pi *
-                                               (R0 + z.max()) / 86400.0)
+                           True) == (2 * np.pi *
+                                     (R0 + z.max()) / 86400.0)
 
 
 def test_emission_doppler_edge_holds_a_shift_of_v_max():
