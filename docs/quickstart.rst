@@ -1,6 +1,8 @@
 Quickstart
 ==========
 
+The example reads the tutorial data (see :doc:`installation`).
+
 .. code-block:: python
 
    from striker import gcm, opacity, spectra
@@ -13,8 +15,9 @@ Quickstart
 
 The entry points are in :mod:`striker.spectra`: ``transmission``,
 ``TransmissionModel`` (build once, call many times), ``emission``,
-``EmissionModel`` (the same for emission), ``phase_curve``, ``transmission_contribution``, ``emission_contribution`` and
-``load``. Atmospheres come from :mod:`striker.atmosphere.gcm`, opacities from
+``EmissionModel`` (the same for emission), ``phase_curve``,
+``transmission_contribution``, ``emission_contribution`` and ``load``.
+Atmospheres come from :mod:`striker.atmosphere.gcm`, opacities from
 :mod:`striker.opacity`, clouds from :mod:`striker.atmosphere.clouds` and
 :mod:`striker.atmosphere.rm_clouds`, and quick-look plots from
 :mod:`striker.plotting`. An atmosphere is cloud-free unless you ask for clouds
@@ -32,18 +35,18 @@ Both backends trace the same rays through the 3D atmosphere (the C code's
   there, as the C code's ray strike does; ``kappa_blend='log'`` or
   ``'linear'`` look it up once per cell and blend the opacity instead. The
   optical depth is summed crossing by crossing. It handles many phases in
-  one call, Doppler shifts,
-  clouds, and leave-one-out contribution functions. It follows each ray's
-  latitude as it drifts toward the equator away from its tangent point
-  (``latitude_drift=True``, default).
+  one call, Doppler shifts, clouds, and leave-one-out contribution functions.
+  It follows each ray's latitude as it drifts toward the equator away from its
+  tangent point (``latitude_drift=True``, default).
 * ``backend='raystrike'`` interpolates T and P and looks the opacity up at
   every ray crossing. It is the C-code-faithful backend: like the C code,
   each ray reads its tangent latitude row along its whole path.
 
 The fast backend converges to a brute-force ray tracer as the grid is
-refined; reading only the tangent row leaves a systematic error of ~1-2% of
-a scale height. With ``latitude_drift=False`` and the same shell scheme the
-two backends agree closely; README.md gives the measured differences.
+refined. Reading only the tangent row leaves a systematic error of ~1-2% of
+a scale height. With ``latitude_drift=False`` and ``convention='c'``, the two
+backends trace the same rays and agree closely. README.md gives the measured
+differences, and :doc:`method_transmission` the validation.
 
 Limitations: no limb darkening, and Doppler shifts are the planet's winds
 and rotation only (apply the orbital and systemic velocities yourself).
