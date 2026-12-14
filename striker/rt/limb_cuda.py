@@ -238,6 +238,7 @@ class LimbKernel:
         _cuda.bind(device.local_hardware_id)
         self._bufs = []
         self._nw = None
+        self.partial = self.total = self.b_max = None
         self._lock = threading.Lock()
         try:
             keep, buf = self._keep, _cuda.Buffer
@@ -262,17 +263,15 @@ class LimbKernel:
 
     def close(self):
         """Frees the device buffers."""
-        if getattr(self, '_bufs', None):
+        if self._bufs:
             _cuda.bind(self.device.local_hardware_id)
-        while getattr(self, '_bufs', None):
+        while self._bufs:
             self._bufs.pop().free()
 
     def _sums_buffers(self, nw):
         """The partial and total sums' buffers for nw wavelengths."""
         if self._nw != nw:
-            for buf in (getattr(self, 'partial', None),
-                        getattr(self, 'total', None),
-                        getattr(self, 'b_max', None)):
+            for buf in (self.partial, self.total, self.b_max):
                 if buf is not None:
                     self._bufs.remove(buf)
                     buf.free()
