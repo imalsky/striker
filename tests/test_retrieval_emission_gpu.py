@@ -53,11 +53,14 @@ PATH_RTOL = 2e-6
 BATCH_RTOL = 1e-6
 # Reverse-mode gradients of a chi-square, relative to the largest gradient.
 # The adjoint kernels are float32, as the JAX path here: measured 3.4e-6 at
-# most in the state's fields. In the winds it is 5.8e-5, where a gradient is
-# a small difference of sums over the two sides of a line: against the
-# float64 JAX path the kernel path is within 6.0e-5 and the float32 JAX path
-# within 3.5e-5.
-GRAD_RTOL = 1e-4
+# most in the state's fields.
+GRAD_RTOL = 2e-5
+# The same in the winds, where a gradient is a small difference of sums over
+# the two sides of a line. Measured 4.3e-5 to 9.4e-5: the JAX path's float32
+# limb and its gradient change in their last bits from one process to the
+# next (the kernel path's repeat). Against the float64 JAX path the kernel
+# path is within 7.4e-5 and the float32 JAX path within 4.4e-5.
+WIND_RTOL = 3e-4
 OUTPUTS = ('disc_ppm', 'limb_ppm', 'fp_fs_ppm')
 # Doppler shifts: an ln-uniform grid where 1 pixel is c x DLNLAM = 9 km/s, with
 # lines a few pixels wide; a vmax of 8 km/s pads the table by 3 pixels.
@@ -143,7 +146,8 @@ def _check_gradients(kernel, plain, state, values, **call):
     respect to every entry of values: fields of the state by name, or
     'tab' (the opacity table). call holds model()'s other arguments. Each
     gradient must be finite, not all zero on the JAX path, and within
-    GRAD_RTOL of the JAX path's, relative to its largest entry. (The
+    GRAD_RTOL (the winds': WIND_RTOL) of the JAX path's, relative to its
+    largest entry. (The
     cotangent depends on the kernel's value, so a sum of the spectrum would
     test less; the disc and the limb apart, so neither hides under the
     other.)
@@ -176,7 +180,8 @@ def _check_gradients(kernel, plain, state, values, **call):
             assert np.all(np.isfinite(mine)), (key, name)
             assert np.abs(reference).max() > 0, (key, name)
             worst = max(worst, _peak_rtol(mine, reference))
-            assert _peak_rtol(mine, reference) < GRAD_RTOL, (key, name)
+            rtol = WIND_RTOL if key.startswith('vel_') else GRAD_RTOL
+            assert _peak_rtol(mine, reference) < rtol, (key, name)
     return worst
 
 
