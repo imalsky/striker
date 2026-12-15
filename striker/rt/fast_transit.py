@@ -780,7 +780,7 @@ def _crossing_shifts(m, pre, xing):
     # pylint: disable-next=protected-access
     speeds = (m._cell_velocities(pre, idx, lon, q)
               for q, (idx, lon) in enumerate(zip(xing['idx'], xing['lon'])))
-    return [(jnp.log1p(v / constants.C_M_S) / m.dlnlam).astype(jnp.float32)
+    return [doppler_lib.pixel_shift(v, m.dlnlam).astype(jnp.float32)
             for v in speeds]
 
 
