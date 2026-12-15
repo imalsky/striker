@@ -86,7 +86,10 @@ Retrieval models
 
 ``Emission3D`` decides this when it is built (``uses_kernels``). A call to
 ``model`` with ``abundances`` takes the JAX path. A gray deck
-(``cloud_top_pa``) and Doppler shifts run in the kernels.
+(``cloud_top_pa``) and Doppler shifts run in the kernels. Reverse mode
+(``jax.grad``) through them runs adjoint kernels, ``column_adjoint`` and
+``limb_adjoint`` in the same kernel files: see "Gradients" in
+:doc:`retrievals`.
 
 The section "CUDA kernels" of :doc:`retrievals` says which models and calls
 take the JAX path instead, and how the kernels' shared memory is sized: each
@@ -159,6 +162,11 @@ Limits
   that bracket the range. Without it, it is every row of the table. A call
   that uses more rows gives NaN for every flux.
   ``temperature_outside_range`` counts the cells that leave the range.
+- Reverse mode through ``Emission3D``'s kernels needs a work array for the
+  limb: 0.84 GB on a 48 x 96 x 60 grid with 31783 wavelengths, 1.55 GB with
+  Doppler shifts, for each sample of a ``jax.vmap`` ("Gradients" in
+  :doc:`retrievals`). The kernels give no gradient with respect to the
+  opacity table.
 - The launcher reads the count of rows a call uses back from the device, to
   size the launch. It waits for the kernels before it, so it cannot be part
   of a CUDA graph.

@@ -81,11 +81,13 @@ class Emission3D:
     float32 TableOpacity on a GPU cannot use the kernels (no NVRTC, no C++
     compiler for the launcher, or a table-row budget that does not fit a
     block's shared memory), the model logs why once and runs the JAX path.
-    The gradient of the kernel path is the JAX path's (jax.vjp of
-    it, recomputed in the backward pass one wavelength chunk at a time), so
-    only reverse mode (jax.grad, jax.vjp, jax.jacrev) works on it, and only
-    to first order. The kernels run on the table's GPU: to call a model
-    under jax.default_device(cpu), set uses_kernels to False first.
+    The gradient of the kernel path with respect to the state (its winds
+    too) runs adjoint kernels (rt.column_cuda, rt.limb_cuda), so only
+    reverse mode (jax.grad, jax.vjp, jax.jacrev) works on it, and only to
+    first order. Its gradient with respect to the provider's arrays is the
+    JAX path's, recomputed in the backward pass, which is slow. The kernels
+    run on the table's GPU: to call a model under jax.default_device(cpu),
+    set uses_kernels to False first.
 
     Each kernel launch sizes its shared memory for the table rows the call
     uses, at most max_table_rows: every result is NaN if a call uses more.
@@ -368,9 +370,8 @@ class Emission3D:
         return -(-self.nw // -(-self.nw // chunk))
 
     def _choose_kernels(self):
-        """Sets uses_kernels, max_table_rows and the kernel path's
-        custom-gradient function, and logs once if a float32 table on a GPU
-        cannot use the kernels."""
+        """Sets uses_kernels and max_table_rows, and logs once if a float32
+        table on a GPU cannot use the kernels."""
         self._uses_kernels, self.max_table_rows = False, None
         self._kernels_unavailable = (
             'they need a float32 TableOpacity on a GPU, without clouds')
@@ -392,9 +393,6 @@ class Emission3D:
         n_padded = self.nchunk * self.chunk
         self._wavelength_pad = self._disc.wavelength_m[jnp.clip(
             jnp.arange(n_padded), 0, self.nw - 1)]
-        self._kernel_flux_vjp = jax.custom_vjp(self._kernel_flux)
-        self._kernel_flux_vjp.defvjp(self._kernel_flux_fwd,
-                                     self._kernel_flux_bwd)
         shape = (self.nlat, self.nlon, self.nlev)
         cells = jax.ShapeDtypeStruct(shape, self.dtype)
         winds = None if self._shifts is None else (cells, cells)
@@ -509,8 +507,12 @@ class Emission3D:
         winds = (None if self._shifts is None else
                  (state.vel_ew, state.vel_ns))
         if self.uses_kernels and abundances is None:
-            thermal, limb, over_vmax = self._kernel_flux_vjp(
-                *fields, arrs, cloud_top_pa, winds)
+            # The kernels have no gradient in the table: _table_terms adds
+            # it.
+            thermal, limb, over_vmax = self._kernel_flux(
+                *fields, jax.lax.stop_gradient(arrs), cloud_top_pa, winds)
+            table_terms = self._table_terms(arrs, fields, cloud_top_pa, winds)
+            thermal, limb = thermal + table_terms[0], limb + table_terms[1]
             reflected = radius = None
         else:
             cloud_arrs = self.cloud_arrs if cloud_arrs is None else cloud_arrs
@@ -611,21 +613,40 @@ class Emission3D:
                                           limb_shift)
         return thermal, limb, over_vmax
 
-    def _kernel_flux_fwd(self, *args):
-        return self._kernel_flux(*args), args
+    def _table_terms(self, arrs, fields, cloud_top_pa, winds):
+        """Returns zeros for the kernel path's (thermal, limb) that carry
+        its gradient with respect to the provider's arrays.
 
-    def _kernel_flux_bwd(self, args, cotangent):
-        """The gradient of the kernel path: jax.vjp of the plain-JAX path,
-        recomputed here, for the state's fields and the provider's arrays."""
+        The kernels do not differentiate the opacity table. In reverse mode
+        these zeros' cotangent goes to arrs through jax.vjp of the plain-JAX
+        path, recomputed then; a gradient that does not include arrs never
+        runs it.
+        """
 
-        def plain(*fields_and_arrs, cloud_top_pa, winds):
-            thermal, _, limb, _, over_vmax = self._jax_flux(
-                *fields_and_arrs, None, cloud_top_pa, None, None, winds)
-            return thermal, limb, over_vmax
+        def plain(arrs, state):
+            thermal, _, limb, _, _ = self._jax_flux(
+                *state[0], arrs, None, state[1], None, None, state[2])
+            return thermal, limb
 
-        _, pullback = jax.vjp(
-            lambda *x: plain(*x[:-2], cloud_top_pa=x[-2], winds=x[-1]), *args)
-        return pullback(cotangent)
+        @jax.custom_vjp
+        def zeros(arrs, state):
+            del arrs, state
+            shape = (len(self.phases_deg), self.nw)
+            return jnp.zeros(shape), jnp.zeros(shape)
+
+        def backward(inputs, cotangent):
+            log.warn_once(
+                _logger, 'Emission3D takes the gradient with respect to the '
+                'opacity arrays on the plain-JAX path, which the kernel path '
+                'has no adjoint kernel for: it takes far longer than the '
+                'gradient with respect to the state')
+            _, pullback = jax.vjp(lambda a: plain(a, inputs[1]), inputs[0])
+            return (*pullback(cotangent),
+                    jax.tree.map(jnp.zeros_like, inputs[1]))
+
+        zeros.defvjp(lambda *inputs: (zeros(*inputs), inputs), backward)
+        return zeros(
+            arrs, jax.lax.stop_gradient((fields, cloud_top_pa, winds)))
 
     def _jax_flux(self, temperature, pressure_pa, altitude, r_planet, arrs,
                   abundances, cloud_top_pa, cloud_state, cloud_arrs,

@@ -564,13 +564,12 @@ run in the kernels. A model with clouds, and a call with abundances, take the
 JAX path.
 If such a model cannot use the kernels (no NVRTC, no C++ compiler for the
 launcher, or a table-row budget that does not fit a block's shared memory), it
-logs why once and runs the JAX path. The gradient of the kernel path is the JAX
-path's, recomputed in the backward pass. So only reverse mode works on it
-(``jax.jvp`` raises ``TypeError``; this includes a call with a gray deck or
-with Doppler shifts on such a model), and it has the JAX path's memory use
-(about one wavelength chunk's, see Gradients). ``model.uses_kernels`` says
-which path runs. Set it to False to force the JAX path. Results agree with the
-JAX path to float32 rounding (5e-7 relative at most on the test grid).
+logs why once and runs the JAX path. Reverse mode on the kernel path runs
+adjoint kernels (see Gradients). Forward mode does not work on it: ``jax.jvp``
+raises ``TypeError``, with a gray deck or Doppler shifts too.
+``model.uses_kernels`` says which path runs. Set it to False to force the JAX
+path. Results agree with the JAX path to float32 rounding (5e-7 relative at
+most on the test grid).
 
 Each kernel stages the table rows a call uses in a block's shared memory,
 and the size of that memory sets the speed. So the launcher reads the count
@@ -648,9 +647,24 @@ to ``temperature``, ``pressure_pa`` and ``altitude`` of the state, and to
 abundances) the only custom derivative is that of the number density
 P / (k T) in ``PCAOpacity`` and ``GridOpacity``: d ln n = dP / P - dT / T. It
 is written so that XLA cannot turn it into a division by P k T, which is 0 in
-float32 below about 1e-18 Pa. The CUDA kernel path has its own custom
-derivative. Its gradient is the JAX path's (``jax.vjp`` of it, recomputed in
-the backward pass), so only reverse mode works there.
+float32 below about 1e-18 Pa.
+
+On the CUDA kernel path the disc's and the limb's kernels have reverse-mode
+rules of their own (``jax.custom_vjp`` in ``striker.rt.column_cuda`` and
+``striker.rt.limb_cuda``), so only reverse mode works there, to first order.
+Each rule runs an adjoint kernel. A lane walks its column or ray twice for
+each tile of 16 wavelengths, with the forward kernel's arithmetic. The first
+walk gives the emergent intensity I. The second takes each layer's term off I
+again. What is left is the light from behind the layer, and with it the
+derivative of I in the layer's optical depth. Nothing is stored per
+wavelength: the kernels sum each layer's or crossing's cotangents over the
+wavelengths as they go. The gradient covers the state's fields, the winds
+included. It agrees with the JAX path's to 1e-5 of the gradient's largest
+entry (float32; 6e-6 at most on the production case below, for the disc and
+the limb apart). The kernels do not differentiate the opacity table. A
+gradient with respect to the provider's arrays (``arrs``) is taken on the JAX
+path in the backward pass. The model logs that once; it costs what the JAX
+path's gradient costs.
 
 Gradients are finite wherever the value is. The ray geometry has square roots,
 arccos and arcsin that are singular at a ray's tangent point and at the clipped
@@ -669,17 +683,29 @@ visible disc has an arccos at its edge on the bottom level
 ``r_planet``. Its slope in the bottom level's own altitude is infinite and is
 set to 0, which is harmless because the state fixes that altitude at 0.
 
-Reverse mode recomputes each wavelength chunk in the backward pass
-(``jax.checkpoint`` on the bodies of the chunk loops of the disc, the limb and
-``Transmission3D``) instead of keeping the intermediates of every chunk. So a
-gradient's memory is about one chunk's, flat in the number of wavelengths.
-On the HAT-P-32b production case (48 x 96 x 60 cells, 31783 wavelengths,
-float32, one phase, RTX 6000 Ada) the gradient of a chi-square with respect to
-the temperature field takes 8.7 s and 0.76 GB in ``Emission3D`` and 0.36 s and
-5.05 GB in ``Transmission3D``. Keeping every chunk needed over 100 GB. The
-``Emission3D`` gradient differs from the one with every chunk kept at rounding
-level (1.9e-14 of the largest value in float64 on a small test model). The
-``Transmission3D`` gradient with a ``TableOpacity`` is bitwise the same.
+On the plain-JAX path reverse mode recomputes each wavelength chunk in the
+backward pass (``jax.checkpoint`` on the bodies of the chunk loops of the
+disc, the limb and ``Transmission3D``) instead of keeping the intermediates of
+every chunk. So a gradient's memory is about one chunk's, flat in the number
+of wavelengths. On the HAT-P-32b production case (48 x 96 x 60 cells, 31783
+wavelengths, float32, one phase, RTX 6000 Ada) the gradient of a chi-square
+with respect to the temperature field takes 8.7 s and 0.76 GB on
+``Emission3D``'s JAX path and 0.36 s and 5.05 GB in ``Transmission3D``.
+Keeping every chunk needed over 100 GB. The ``Emission3D`` gradient differs
+from the one with every chunk kept at rounding level (1.9e-14 of the largest
+value in float64 on a small test model). The ``Transmission3D`` gradient with
+a ``TableOpacity`` is bitwise the same.
+
+On ``Emission3D``'s kernel path the same gradient takes 0.32 s, against 60 ms
+for the call: 0.10 s for the disc and 0.22 s for the limb (medians of 5
+calls). With a gray deck it takes 0.32 s, and with Doppler shifts 0.43 s
+against a call of 81 ms. The gradient in every field of the state takes 0.01
+to 0.02 s more. The limb's adjoint kernel sums its cotangents in a work array
+of 4 bytes for each of the limb's crossings, each of a crossing's 19 sums (35
+with Doppler shifts) and each of the 16 groups of wavelength tiles: 0.84 GB
+on this case, 1.55 GB with Doppler shifts. It is allocated for one phase at
+a time, and once per sample under ``jax.vmap``. The process peaked at 1.4 GB
+(2.2 GB with Doppler shifts).
 
 The test suite compares reverse-mode gradients of the disc and of the limb
 with central differences in float64 (``jax.test_util.check_grads``, order 1)

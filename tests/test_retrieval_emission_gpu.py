@@ -2,9 +2,9 @@
 
 The kernel path (retrieval/emission_kernels.py) runs the disc and the limb
 with the forward code's FFI kernels in float32. The JAX path is the
-reference: the same model with uses_kernels set to False. Gradients of the
-kernel path come from the JAX path (custom_vjp). Skipped without a GPU and
-NVRTC; run with JAX_PLATFORMS=cuda,cpu.
+reference: the same model with uses_kernels set to False. Reverse mode on the
+kernel path runs the adjoint kernels, and for the opacity table the JAX path.
+Skipped without a GPU and NVRTC; run with JAX_PLATFORMS=cuda,cpu.
 """
 import dataclasses
 import logging
@@ -51,10 +51,14 @@ PATH_RTOL = 2e-6
 # are; a looser bound leaves room for XLA's fusion of the float32 arithmetic
 # around them.
 BATCH_RTOL = 1e-6
-# Reverse-mode gradients of a chi-square, relative to the largest gradient:
-# the cotangent comes from the kernel's value, so they agree to the values'
-# rounding (measured 3e-6 at most, for the pressure).
+# Reverse-mode gradients of a chi-square, relative to the largest gradient.
+# The adjoint kernels are float32, as the JAX path here: measured 3.4e-6 at
+# most in the state's fields. In the winds it is 5.8e-5, where a gradient is
+# a small difference of sums over the two sides of a line: against the
+# float64 JAX path the kernel path is within 6.0e-5 and the float32 JAX path
+# within 3.5e-5.
 GRAD_RTOL = 1e-4
+OUTPUTS = ('disc_ppm', 'limb_ppm', 'fp_fs_ppm')
 # Doppler shifts: an ln-uniform grid where 1 pixel is c x DLNLAM = 9 km/s, with
 # lines a few pixels wide; a vmax of 8 km/s pads the table by 3 pixels.
 DOPPLER_NW, DLNLAM, VMAX_M_S, PAD = 40, 3e-5, 8e3, 3
@@ -131,6 +135,57 @@ def _peak_rtol(got, want):
     return np.abs(got - want).max() / np.abs(want).max()
 
 
+def _check_gradients(kernel, plain, state, values, **call):
+    """Checks reverse mode on the kernel path against the JAX path.
+
+    The chi-squares of the disc, of the limb and of Fp/Fs, each against the
+    JAX path's spectrum of a 4 % hotter state, are differentiated with
+    respect to every entry of values: fields of the state by name, or
+    'tab' (the opacity table). call holds model()'s other arguments. Each
+    gradient must be finite, not all zero on the JAX path, and within
+    GRAD_RTOL of the JAX path's, relative to its largest entry. (The
+    cotangent depends on the kernel's value, so a sum of the spectrum would
+    test less; the disc and the limb apart, so neither hides under the
+    other.)
+
+    Returns:
+      The largest relative difference.
+    """
+    hot = dataclasses.replace(
+        state, temperature=state.temperature * jnp.float32(1.04))
+    target = jax.jit(lambda s: plain.model(s, **call))(hot)
+
+    def gradients(model):
+        def chi_squares(values):
+            fields = {k: v for k, v in values.items() if k != 'tab'}
+            arrs = {**model.arrs, 'tab': values.get('tab', model.arrs['tab'])}
+            result = model.model(dataclasses.replace(state, **fields),
+                                 arrs=arrs, **call)
+            return jnp.stack([
+                jnp.sum(((getattr(result, name) - getattr(target, name)) /
+                         (0.05 * jnp.mean(getattr(target, name))))**2)
+                for name in OUTPUTS])
+
+        return jax.jit(jax.jacrev(chi_squares))(values)
+
+    got, want = gradients(kernel), gradients(plain)
+    worst = 0.0
+    for key in values:
+        for i, name in enumerate(OUTPUTS):
+            mine, reference = got[key][i], want[key][i]
+            assert np.all(np.isfinite(mine)), (key, name)
+            assert np.abs(reference).max() > 0, (key, name)
+            worst = max(worst, _peak_rtol(mine, reference))
+            assert _peak_rtol(mine, reference) < GRAD_RTOL, (key, name)
+    return worst
+
+
+def _fields(state, *more):
+    """The state's fields every gradient test differentiates, by name."""
+    names = ('temperature', 'pressure_pa', 'altitude', 'r_planet') + more
+    return {name: jnp.asarray(getattr(state, name)) for name in names}
+
+
 @pytest.fixture(name='atm', scope='module')
 def _atm():
     return ae.atmosphere(NLAT, NLON, NLEV, _hot, Z_TOP)
@@ -200,16 +255,8 @@ def test_slant_sampling_on_the_kernel_path_equals_the_jax_path(atm, opac):
     np.testing.assert_allclose(
         jax.jit(jax.vmap(kernel.model))(states).fp_fs_ppm, singles,
         rtol=BATCH_RTOL)
-    target = jax.jit(plain.model)(_state(atm, 1.04)).fp_fs_ppm
-    sigma = 0.05 * jnp.mean(target)
-    args = (state.temperature, state.pressure_pa, state.altitude,
-            plain.arrs['tab'], state)
-    grads = [jax.jit(jax.grad(_chi_square(model, target, sigma),
-                              argnums=(0, 1, 2, 3)))(*args)
-             for model in (kernel, plain)]
-    for mine, reference in zip(*grads):
-        assert np.all(np.isfinite(mine)) and np.abs(reference).max() > 0
-        assert _peak_rtol(mine, reference) < GRAD_RTOL
+    _check_gradients(kernel, plain, state,
+                     {**_fields(state), 'tab': plain.arrs['tab']})
 
 
 @pytest.mark.parametrize('slant_sampling', [False, True])
@@ -251,17 +298,9 @@ def test_a_gray_deck_on_the_kernel_path_equals_the_jax_path(
     batched = jax.jit(jax.vmap(
         lambda s, top: kernel.model(s, cloud_top_pa=top)))(states, tops)
     np.testing.assert_allclose(batched.fp_fs_ppm, singles, rtol=BATCH_RTOL)
-    target = jax.jit(plain.model)(_state(atm, 1.04)).fp_fs_ppm
-    sigma = 0.05 * jnp.mean(target)
-    args = (state.temperature, state.pressure_pa, state.altitude,
-            plain.arrs['tab'], state)
-    grads = [jax.jit(jax.grad(_chi_square(model, target, sigma,
-                                          cloud_top_pa=tops[0]),
-                              argnums=(0, 1, 2, 3)))(*args)
-             for model in (kernel, plain)]
-    for mine, reference in zip(*grads):
-        assert np.all(np.isfinite(mine)) and np.abs(reference).max() > 0
-        assert _peak_rtol(mine, reference) < GRAD_RTOL
+    _check_gradients(kernel, plain, state,
+                     {**_fields(state), 'tab': plain.arrs['tab']},
+                     cloud_top_pa=tops[0])
 
 
 @pytest.mark.parametrize('slant_sampling', [False, True])
@@ -309,26 +348,9 @@ def test_doppler_shifts_on_the_kernel_path_equal_the_jax_path(slant_sampling):
     np.testing.assert_allclose(
         jax.jit(jax.vmap(kernel.model))(_stack(samples)).fp_fs_ppm, singles,
         rtol=BATCH_RTOL)
-    target = jax.jit(plain.model)(_moving(state, 1.5, 1.04)).fp_fs_ppm
-    sigma = 0.05 * jnp.mean(target)
-
-    def chi_square(model):
-        def loss(temperature, pressure_pa, altitude, tab, vel_ew, vel_ns):
-            sample = state_lib.AtmosphereState(
-                temperature, pressure_pa, vel_ew, vel_ns, altitude,
-                state.r_planet)
-            result = model.model(sample, arrs={**model.arrs, 'tab': tab})
-            return jnp.sum(((result.fp_fs_ppm - target) / sigma)**2)
-
-        return loss
-
-    args = (state.temperature, state.pressure_pa, state.altitude,
-            plain.arrs['tab'], state.vel_ew, state.vel_ns)
-    grads = [jax.jit(jax.grad(chi_square(model), argnums=tuple(range(6))))(
-        *args) for model in (kernel, plain)]
-    for mine, reference in zip(*grads):
-        assert np.all(np.isfinite(mine)) and np.abs(reference).max() > 0
-        assert _peak_rtol(mine, reference) < GRAD_RTOL
+    _check_gradients(kernel, plain, state,
+                     {**_fields(state, 'vel_ew', 'vel_ns'),
+                      'tab': plain.arrs['tab']})
 
 
 def test_the_disc_kernel_blends_pixels_linearly_in_wavelength():
@@ -384,41 +406,25 @@ def test_jit_vmap_and_lax_map_equal_single_calls(models, atm):
         np.testing.assert_allclose(got, want, rtol=BATCH_RTOL)
 
 
-def _chi_square(model, target, sigma, **call):
-    def loss(temperature, pressure_pa, altitude, table, state):
-        sample = state_lib.AtmosphereState(
-            temperature, pressure_pa, state.vel_ew, state.vel_ns, altitude,
-            state.r_planet)
-        result = model.model(sample, arrs={**model.arrs, 'tab': table},
-                             **call)
-        return jnp.sum(((result.fp_fs_ppm - target) / sigma)**2)
-
-    return loss
-
-
-def test_gradients_equal_the_jax_paths(models, atm):
-    """A chi-square against another state's spectrum, differentiated with
-    respect to temperature, pressure, altitude and the opacity table, as
-    through the plain-JAX path. (The cotangent depends on the kernel's
-    value, so a sum would not test it. The kernel path gave the table no
-    gradient.)"""
+def test_gradients_equal_the_jax_paths(models, atm, monkeypatch):
+    """Checks the gradients in the state's fields (the radius too) without
+    the JAX path, which a model that fell back to it would run, then the
+    table's, which is the JAX path's, and that forward mode is refused."""
     kernel, plain = models
     state = _state(atm)
-    target = jax.jit(plain.model)(_state(atm, 1.04)).fp_fs_ppm
-    sigma = 0.05 * jnp.mean(target)
-    args = (state.temperature, state.pressure_pa, state.altitude,
-            plain.arrs['tab'], state)
-    grads = {}
-    for name, model in (('kernel', kernel), ('jax', plain)):
-        grads[name] = jax.jit(jax.grad(_chi_square(model, target, sigma),
-                                       argnums=(0, 1, 2, 3)))(*args)
-    for got, want in zip(grads['kernel'], grads['jax']):
-        assert np.all(np.isfinite(got)) and np.abs(want).max() > 0
-        assert _peak_rtol(got, want) < GRAD_RTOL
-    # Forward mode is not defined on the kernel path.
+    jax_flux = kernel._jax_flux
+
+    def refuse(*args, **kwargs):
+        raise AssertionError('the kernel path ran the JAX path')
+
+    monkeypatch.setattr(kernel, '_jax_flux', refuse)
+    _check_gradients(kernel, plain, state, _fields(state))
+    monkeypatch.setattr(kernel, '_jax_flux', jax_flux)
+    _check_gradients(kernel, plain, state, {'tab': plain.arrs['tab']})
     with pytest.raises(TypeError, match='(?i)jvp'):
-        jax.jvp(lambda t: _chi_square(kernel, target, sigma)(
-            t, *args[1:]), (args[0],), (args[0],))
+        jax.jvp(lambda t: kernel.model(dataclasses.replace(
+            state, temperature=t)).fp_fs_ppm, (state.temperature,),
+                (state.temperature,))
 
 
 def test_the_flag_counts_cells_outside_the_range_and_the_budget_gives_nan(
