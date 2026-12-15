@@ -65,14 +65,6 @@ _LIKELY_CAUSES = (
     'doppler the winds [m/s] and rotation period [days]')
 
 
-# Arrays per visible cell that one wavelength of the column solve keeps
-# (XLA temporaries, measured on a CPU in float64): the pure-absorption path,
-# the full thermal solve, and that with the reflected system stacked on.
-SOLVE_ARRAYS_ABSORPTION = 6
-SOLVE_ARRAYS_FULL = 28
-SOLVE_ARRAYS_REFLECTED = 54
-
-
 @dataclasses.dataclass(frozen=True)
 class Options:
     """The static (compile-time) choices of the emission kernels.
@@ -1549,13 +1541,16 @@ def setup(atmosphere,
             # The solve is memory-bound on a CPU: batching is slower.
             wavelength_batch = 1
         else:
+            # Arrays per visible cell per wavelength (XLA temporaries,
+            # measured on CPU in float64): ~6 for the pure-absorption path, ~28 for the
+            # full thermal solve, ~54 with the reflected system stacked on.
             full = full_solve or bool(clouds)
             if full and orbital_distance is not None:
-                n_arrays = SOLVE_ARRAYS_REFLECTED
+                n_arrays = 54
             elif full:
-                n_arrays = SOLVE_ARRAYS_FULL
+                n_arrays = 28
             else:
-                n_arrays = SOLVE_ARRAYS_ABSORPTION
+                n_arrays = 6
             per_wl = n_arrays * T_cells.size * np.dtype(solve_dtype).itemsize
             budget = 8.0 if max_memory_gb is None else max_memory_gb
             wavelength_batch = int(max(1, min(64, budget * 1e9 // per_wl)))

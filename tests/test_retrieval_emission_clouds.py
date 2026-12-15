@@ -378,19 +378,24 @@ def _check_cloudy_gradients(ref, mie_dir, part, slant_sampling):
 def test_memory_estimate_bounds_the_cloudy_program(atm, opac, ref, mie_dir):
     """The model's per-wavelength working-memory estimate is above the
     measured growth of the compiled program's temporaries with the chunk,
-    with clouds and reflected light (float32 and float64)."""
-    for dtype in (np.float32, np.float64):
+    with clouds and reflected light (float32 and float64). On a GPU the
+    clouds' solve takes a chunk's wavelengths together: on the second grid,
+    with many longitudes, its float64 arrays are most of that memory."""
+    wide = ae.atmosphere(8, 384, 10, _hot, Z_TOP)
+    for grid_atm, dtype in ((atm, np.float32), (atm, np.float64),
+                            (wide, np.float32)):
         temps = []
         for chunk in (2, 4):
             clouds = _clouds(ref, mie_dir, opac.wavelength_um, dtype)
-            model = _model(atm, opac, clouds, dtype=dtype, chunk=chunk,
+            model = _model(grid_atm, opac, clouds, dtype=dtype, chunk=chunk,
                            starlight=STAR)
-            state = _state(atm).astype(dtype)
+            state = _state(grid_atm).astype(dtype)
             cloud_state = _cloud_state(ref, clouds, state)
             compiled = jax.jit(model.model).lower(
                 state, cloud_state=cloud_state).compile()
             temps.append(compiled.memory_analysis().temp_size_in_bytes)
-        assert (temps[1] - temps[0]) / 2 <= model._memory_per_wavelength()
+        slope = (temps[1] - temps[0]) / 2
+        assert slope <= model._memory_per_wavelength(), grid_atm.lon.size
 
 
 def test_cloudy_gradient_memory_does_not_grow_with_the_chunks(ref, mie_dir):

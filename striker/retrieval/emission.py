@@ -48,6 +48,13 @@ _LIMB_VALUE_BYTES = 4
 # with the chunk, 1.87 on 16 x 48 x 40 and 8 x 96 x 20 grids, in float32 and
 # float64.
 _DISC_CELL_ARRAYS = 2
+# float64 arrays of the visible cells that one wavelength of the clouds'
+# disc solve keeps on a GPU, without and with the reflected system. The
+# largest measured slopes of the compiled program's temporary memory with
+# the chunk are 25.5 and 59.4 (grids from 8 x 16 x 20 to 4 x 768 x 8, one
+# and three phases, with and without slant sampling), rounded up here.
+_SOLVE_CELL_ARRAYS = 28
+_SOLVE_CELL_ARRAYS_REFLECTED = 62
 _DOPPLER_MODES = ('off', 'exact')  # the modes Emission3D implements
 
 
@@ -170,7 +177,9 @@ class Emission3D:
             estimated working memory (_memory_per_wavelength) fits
             CHUNK_MEMORY_FRACTION of WORKING_MEMORY_GB. A value is also
             replaced by an equal-sized split (49 wavelengths with chunk=47
-            give 2 batches of 25); the results do not change.
+            give 2 batches of 25); the results do not change. With clouds
+            on a GPU the disc's solve takes at most the wavelengths whose
+            arrays (_solve_bytes) fit that budget together, whatever chunk.
           starlight: A Starlight, which adds the reflected starlight as
             spectra.emission's orbital_distance does, or None (none). Only
             clouds scatter, so without clouds it has no effect. The
@@ -265,6 +274,9 @@ class Emission3D:
                 self.phases_deg, columns.index, columns.real)
         self.pad = 0 if self._shifts is None else self._shifts.pad
         self.starlight = starlight
+        # The clouds' solve batches its wavelengths where new arrays land on
+        # a GPU (the opacity is padded onto that device below).
+        self._solve_on_gpu = clouds is not None and _cuda.on_gpu(jnp.zeros(()))
         scattering = self._scattering(columns, starlight, delta_eddington)
         self._rows_shape = fast_transit.crossing_layout_shape(
             self.nlat, self.nlev)
@@ -324,7 +336,14 @@ class Emission3D:
                 ]))
             on_columns = jnp.asarray(
                 np.stack([incident[:, index] for index in columns.index]))
-        options = forward.Options(reflected=reflected,
+        # One wavelength at a time on a CPU, where the solve is memory-bound
+        # (as the forward code). On a GPU as many as fit the chunk's budget:
+        # a default chunk's wavelengths together.
+        batch = 1
+        if self._solve_on_gpu:
+            batch = max(1, int(self._chunk_budget() // self._solve_bytes()))
+        options = forward.Options(batch_size=batch,
+                                  reflected=reflected,
                                   g0_weighting=self.clouds.asymmetry_weighting,
                                   delta_eddington=bool(delta_eddington))
         return emission_disc.Scattering(options,
@@ -341,10 +360,8 @@ class Emission3D:
         with and without clouds and reflected light). The two parts run one
         after the other, so the sum is an upper bound. The clouds' solve of
         the disc takes one wavelength at a time on a CPU, so it adds no
-        slope there. On a GPU it takes the chunk's wavelengths together: the
-        forward code's count of float64 arrays of the visible cells (with
-        the reflected system if there is starlight) is added. Measured on a
-        48 x 96 x 60 grid: 0.67 of that count without starlight, 1.03 with.
+        slope there. On a GPU it takes the chunk's wavelengths together, and
+        its arrays are added (_solve_bytes).
 
         The provider's tables are not counted. With slant sampling over
         more than one phase the batch's slice of them is a temporary too
@@ -355,14 +372,23 @@ class Emission3D:
         cells = self.nlat * self.nlon * self.nlev
         limb = fast_transit.limb_bytes_per_wavelength(
             *self._rows_shape, self.clouds is not None, self.pad > 0)
-        solve = 0
-        if self.clouds is not None and jax.default_backend() != 'cpu':
-            arrays = (forward.SOLVE_ARRAYS_FULL if self.starlight is None else
-                      forward.SOLVE_ARRAYS_REFLECTED)
-            solve = (arrays * self.nlat * self.ncol * self.nlev *
-                     self.solve_dtype.itemsize)
-        return solve + self.dtype.itemsize * (_DISC_CELL_ARRAYS * cells +
-                                              limb // _LIMB_VALUE_BYTES)
+        return self._solve_bytes() + self.dtype.itemsize * (
+            _DISC_CELL_ARRAYS * cells + limb // _LIMB_VALUE_BYTES)
+
+    def _solve_bytes(self):
+        """Working memory of one wavelength of the clouds' disc solve on a
+        GPU [bytes]; 0 on a CPU and without clouds."""
+        if not self._solve_on_gpu:
+            return 0
+        arrays = (_SOLVE_CELL_ARRAYS
+                  if self.starlight is None else _SOLVE_CELL_ARRAYS_REFLECTED)
+        return (arrays * self.nlat * self.ncol * self.nlev *
+                self.solve_dtype.itemsize)
+
+    @staticmethod
+    def _chunk_budget():
+        """Working memory one wavelength chunk may use [bytes]."""
+        return WORKING_MEMORY_GB * _BYTES_PER_GB * CHUNK_MEMORY_FRACTION
 
     def _pick_chunk(self, chunk):
         """Returns chunk, or the most wavelengths that fit the budget.
@@ -373,8 +399,8 @@ class Emission3D:
         cell, which count as wavelengths of the budget.
         """
         if chunk is None:
-            budget = WORKING_MEMORY_GB * _BYTES_PER_GB * CHUNK_MEMORY_FRACTION
-            chunk = (budget // self._memory_per_wavelength() - 2 * self.pad)
+            chunk = (self._chunk_budget() // self._memory_per_wavelength() -
+                     2 * self.pad)
         chunk = int(min(max(chunk, 1), self.nw))
         return -(-self.nw // -(-self.nw // chunk))
 

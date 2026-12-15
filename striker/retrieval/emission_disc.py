@@ -129,8 +129,8 @@ class Scattering(NamedTuple):
     """The static inputs of the disc's cloudy solve (scattering_solve).
 
     Attributes:
-      options: The forward.Options (reflected, g0_weighting,
-        delta_eddington).
+      options: The forward.Options (batch_size: the wavelengths the solve
+        takes together; reflected, g0_weighting, delta_eddington).
       star: (stellar temperature [K], stellar radius [m], star-planet
         separation [m]).
       mu_0: (nphase, nlat, ncol) cosine of the star's zenith angle on the
@@ -436,13 +436,10 @@ class Disc:
                         solve_q, wl, phase, incident_q, mu_0_q,
                         scattering.star, scattering.options)
 
-                # As the forward code: one wavelength at a time on a CPU,
-                # where the solve is memory-bound, and together on a GPU
-                # (the model's chunk counts the solve's arrays there).
                 thermal, reflected = lax.map(
                     wavelength_intensity,
                     (kappa_q, wavelength, jnp.arange(n)),
-                    batch_size=1 if jax.default_backend() == 'cpu' else n)
+                    batch_size=min(n, scattering.options.batch_size))
                 return (forward.visible_flux(thermal, weight, real, solid),
                         forward.visible_flux(reflected, weight, real, solid)
                         if scattering.options.reflected else None)
