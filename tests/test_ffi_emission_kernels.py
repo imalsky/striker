@@ -236,6 +236,31 @@ def test_a_gray_kappa_of_zero_gives_the_bits_of_a_call_without_one(limb_case, co
     assert not _same(_column_ffi(cc, cc['dl'], cc['ts'], gray=zero + 1e-6), clear)
 
 
+def test_a_gray_kappa_equals_a_table_of_that_kappa(limb_case, column_case):
+    """Checks the value of the kernels' gray terms at optical depths of order 1: a gray kappa per cell, on a table
+    of negligible kappa, gives the result of a table with the same kappa in every row and wavelength (each cell's
+    is then its low-pressure shift). On the limb every crossing has one cell, so the gas's geometric mean over the
+    crossing and the gray term's sum are the same."""
+    rtol = 1e-5  # float32: 10^ and exp in the kernels against jnp's
+    lc, cc = limb_case, column_case
+    wts = lc['wts'].at[:, 1:].set(0.0)
+    flat = jnp.zeros_like(lc['tab'])  # kappa = exp(shift), 0.14 to 1 per unit weight
+    gray = jnp.exp(lc['prep'][4])
+    want = _limb_ffi({**lc, 'tab': flat}, lc['tav'], wts)
+    thin = {**lc, 'tab': flat - 30.0}
+    np.testing.assert_allclose(_limb_ffi(thin, lc['tav'], wts, gray=gray), want, rtol=rtol)
+    # The test can fail: twice the kappa moves the sums by far more than the tolerance.
+    assert np.abs(_limb_ffi(thin, lc['tav'], wts, gray=2.0 * gray) / want - 1).max() > 1e3 * rtol
+
+    level = -5.0  # log10 kappa [1/m]: optical depths of 0.01 to 10 with the paths and shifts of the case
+    flat = jnp.full_like(cc['tab'][3], level)
+    gray = 10.0**(level + cc['bracket'][4][..., 0])
+    want = _column_ffi({**cc, 'tab': (*cc['tab'][:3], flat)}, cc['dl'], cc['ts'])
+    thin = {**cc, 'tab': (*cc['tab'][:3], flat - 30.0)}
+    np.testing.assert_allclose(_column_ffi(thin, cc['dl'], cc['ts'], gray=gray), want, rtol=rtol)
+    assert np.abs(_column_ffi(thin, cc['dl'], cc['ts'], gray=2.0 * gray) / want - 1).max() > 1e3 * rtol
+
+
 def test_a_doppler_shift_reads_the_table_at_its_pixels(limb_case, column_case):
     """Checks the kernels' Doppler shifts against their own unshifted calls on a table moved by hand: a shift of
     whole pixels with weight 0 reads the table from that pixel, weight 1 from the next, weight 1/2 their mean, and

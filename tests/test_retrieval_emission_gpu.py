@@ -62,6 +62,11 @@ LINE_CENTERS, LINE_WIDTH, LINE_CONTRAST = (9, 22, 31), 3.0, 30.0
 # Winds of doppler_tests times this reach 6 pixels on the limb and the disc,
 # in both directions: past the padding, where the shifted reads are clipped.
 FAST_WINDS = 8.0
+# A coarse grid, where the disc's blend weight (linear in wavelength) is up to
+# COARSE_DLNLAM / 8 from the shift's pixel fraction: winds of doppler_tests
+# times COARSE_WINDS reach 2 pixels, under a vmax just below the largest
+# speed the Doppler code accepts (0.01 c).
+COARSE_DLNLAM, COARSE_VMAX_M_S, COARSE_WINDS = 3e-3, 2.9e6, 300.0
 
 
 def _hot(lat, lon, z):
@@ -90,7 +95,7 @@ def _state(atm, factor=1.0):
         state, temperature=state.temperature * jnp.float32(factor))
 
 
-def _doppler_table():
+def _doppler_table(dlnlam=DLNLAM):
     """kappa = sigma(wavelength) P / (k T) on an ln-uniform grid, with
     Gaussian lines in sigma; T_NODES x P_NODES_PA rows."""
     pixel = np.arange(DOPPLER_NW)
@@ -100,7 +105,7 @@ def _doppler_table():
              np.log10(P_NODES_PA)[None, :, None] -
              np.log10(ae.K_B * T_NODES)[:, None, None])
     return table.OpacityTable(T_NODES, P_NODES_PA,
-                              3e-6 * np.exp(DLNLAM * pixel), log_k)
+                              3e-6 * np.exp(dlnlam * pixel), log_k)
 
 
 def _doppler(vmax=VMAX_M_S):
@@ -324,6 +329,27 @@ def test_doppler_shifts_on_the_kernel_path_equal_the_jax_path(slant_sampling):
     for mine, reference in zip(*grads):
         assert np.all(np.isfinite(mine)) and np.abs(reference).max() > 0
         assert _peak_rtol(mine, reference) < GRAD_RTOL
+
+
+def test_the_disc_kernel_blends_pixels_linearly_in_wavelength():
+    """The disc reads a shifted kappa between two pixels linearly in
+    wavelength, the limb linearly in pixels. On a fine grid the two weights
+    agree to the tolerance, so the test above cannot tell which the disc
+    kernel gets; on this coarse one they differ by up to 4e-4, and the
+    kernel path still equals plain JAX."""
+    atm = doppler_tests._atmosphere(NLAT, NLON, NLEV)
+    opac = _doppler_table(COARSE_DLNLAM)
+    kernel, plain = (_model(atm, opac, temperature_range=T_RANGE,
+                            doppler=_doppler(COARSE_VMAX_M_S))
+                     for _ in range(2))
+    plain.uses_kernels = False
+    assert kernel.uses_kernels
+    sample = _moving(_state(atm), COARSE_WINDS)
+    got, want = (jax.jit(model.model)(sample) for model in (kernel, plain))
+    assert int(got.diagnostics.doppler_over_vmax) == 0
+    for name in ('disc_ppm', 'limb_ppm'):
+        np.testing.assert_allclose(getattr(got, name), getattr(want, name),
+                                   rtol=PATH_RTOL)
 
 
 def test_doppler_rows_that_do_not_fit_take_the_jax_path(caplog):

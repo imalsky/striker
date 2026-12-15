@@ -339,15 +339,15 @@ def test_python_copies_of_the_kernel_constants_agree():
     limb = _kernel_constants('limb_emission.cu')
     column = _kernel_constants('column_emission.cu')
     # pylint: disable=protected-access
-    assert (limb['kWidth'], limb['kSlots'], limb['kWave'],
+    assert (limb['kWidth'], limb['kSlots'], limb['kMaxSlots'], limb['kWave'],
             limb['kTempFloor']) == (limb_cuda._WIDTH, limb_cuda._SLOTS,
-                                    limb_cuda._WAVE, limb_cuda._T_FLOOR)
+                                    limb_cuda._MAX_SLOTS, limb_cuda._WAVE,
+                                    limb_cuda._T_FLOOR)
     assert column['kWave'] == column_cuda._WAVE
     for kernel in (limb, column):
         assert kernel['kWarp'] == _cuda._WARP
-        # tile_bytes stages rows with the kernels' stride.
-        assert _cuda.tile_bytes(10**6, kernel['kWave'],
-                                _cuda._WARP) == 10**6 * kernel['kStride'] * 4
+    # (The staged rows' stride, kWave + 2 pad + 1 floats, is not a constant
+    # of the kernel files: the GPU tests fail if tile_row_bytes differs.)
     assert (column['kDtauMin'], column['kDtauMax'],
             column['kDtauSlopeMax']) == (two_stream.DTAU_MIN,
                                          two_stream.DTAU_MAX,
