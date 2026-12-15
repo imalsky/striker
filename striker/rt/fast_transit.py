@@ -2785,7 +2785,8 @@ def _limb_kernel(lnk,
         than the ray, keeps the crossing's own T.
       shift: None, or with Doppler (n_rows, width) float32 each crossing
         cell's shift [pixels]: its wind projected at the crossing's
-        longitude. lnk is read there (linear in ln kappa between pixels).
+        longitude. lnk is read there (linear in ln kappa between pixels);
+        a shift past the padding reads the pixels at the padding's edge.
       nl, nt, n, nb, sub: Latitudes, levels, wavelengths, and their
         batches (nb x sub >= n).
       return_rays: Also return the rays' intensities.
@@ -2866,7 +2867,10 @@ def _limb_kernel(lnk,
         # real wavelengths. They only feed the padded wavelengths.
         lnk = jnp.pad(lnk, ((0, 0), (0, n_pad - n)), mode='edge')
         s0 = jnp.floor(shift)
-        i0 = s0.astype(jnp.int32)
+        # A shift past the padding reads the padded edge, in every batch
+        # (_row_slices only clips at lnk's ends, the first and last
+        # batch's).
+        i0 = jnp.clip(s0.astype(jnp.int32), -pad, pad - 1)
         fr = (shift - s0).astype(f32)[..., None]
     if klin is not None:
         xs['kl'] = batches(klin)

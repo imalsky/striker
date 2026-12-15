@@ -654,3 +654,41 @@ def test_a_shift_past_the_padding_reads_the_rows_edge():
     np.testing.assert_array_equal(
         slices, np.stack([rows[0, :n + 1], rows[0, :n + 1],
                           rows[1, -n - 1:], rows[1, -n - 1:]]))
+
+
+def test_limb_shifts_past_the_padding_are_clipped_in_every_sub_batch():
+    """_limb_kernel with shifts up to 4 pixels past the padding equals the
+    same call with each cell's pixel clipped to the padding by hand, for one
+    wavelength batch and for several. (With several, only the first and the
+    last batch were clipped, at lnk's ends: the batches between read the
+    neighbouring batch's pixels.)"""
+    rng = np.random.default_rng(3)
+    nl, nt, n, pad = 2, 5, 12, 2
+    nf, p = -(-nt // 2), nt + 1
+    n_rows = nl * 2 * nf * 2 * p
+    n_cells = 30
+    pref, x0 = fast_transit.limb_planck_factors(np.geomspace(1.0, 12.0, n),
+                                                np.float64)
+    args = (jnp.asarray(rng.normal(-1.0, 1.0, (n_cells, n + 2 * pad))), None,
+            jnp.asarray(rng.integers(0, n_cells, (n_rows, 2)), jnp.int32),
+            jnp.asarray(rng.uniform(0.5, 1.5, (n_rows, 2))),
+            jnp.asarray(rng.uniform(500.0, 3000.0, n_cells)), pref, x0,
+            jnp.asarray(fast_transit.limb_fold(nt)[1]),
+            jnp.asarray(rng.uniform(0.1, 1.0, (nl, 2, nf, 2))), None, None)
+    shift = rng.uniform(-pad - 4.0, pad + 4.0, (n_rows, 2))
+    pixel = np.floor(shift)
+    clipped = np.clip(pixel, -pad, pad - 1) + (shift - pixel)
+    assert np.mean(clipped != shift) > 0.5
+
+    def sums(shift, nb, sub):
+        return np.asarray(fast_transit._limb_kernel(
+            *args, jnp.asarray(shift), nl=nl, nt=nt, n=n, nb=nb, sub=sub,
+            return_rays=False, pad=pad))
+
+    want = sums(clipped, 1, n)
+    assert np.all(want > 0)
+    for nb, sub in ((1, n), (3, 4), (4, 5)):
+        np.testing.assert_allclose(sums(shift, nb, sub), want, rtol=1e-6,
+                                   err_msg=f'{nb} batches of {sub}')
+    # The test can fail: one pixel moves the sums by far more than that.
+    assert np.abs(sums(clipped + 1.0, 1, n) / want - 1).max() > 1e-3
