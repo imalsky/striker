@@ -2161,6 +2161,10 @@ def _start_columns(temperature, temperature_solve, pressure, dl, tab, disc):
 # disc's flux by 7e-5, so this keeps the difference near 1e-7, under the
 # float32 rounding. (OpacityTable.to_ln_uniform grids are within 1e-11.)
 KERNEL_LN_UNIFORM = 1e-5
+# The kernel columns' Doppler padding is rounded up to a multiple of this
+# [pixels], so that a change of winds seldom compiles a new program and
+# pads a new table.
+_KERNEL_PAD_STEP = 4
 # The last padded table of _padded_table: (the table, its padding, the
 # padded copy).
 _PADDED_CACHE = {}
@@ -2191,8 +2195,9 @@ def _gray_absorbers(clouds, longest):
     Returns:
         (nlat, ncol, ntau) float32 kappa [1/m], or None if a cloud scatters
         or its extinction changes with wavelength (such clouds need the
-        scattering solve), or float32 cannot hold the kappa times longest
-        (inf x a path length of 0 would be NaN in the kernels).
+        scattering solve), or float32 cannot hold the kappa or the kappa
+        times longest (inf x a path length of 0 would be NaN in the
+        kernels).
     """
     ext = np.asarray(clouds.ext)
     scatters = [
@@ -2204,7 +2209,7 @@ def _gray_absorbers(clouds, longest):
     cloud = np.arange(ext.shape[0]).reshape(-1, 1, 1, 1)
     kappa = (np.asarray(clouds.fields) *
              ext[cloud, np.asarray(clouds.bins), 0]).sum(0)
-    if not kappa.max() * longest < np.finfo(np.float32).max:
+    if not kappa.max() * max(longest, 1.0) < np.finfo(np.float32).max:
         return None
     return kappa.astype(np.float32)
 
@@ -2290,10 +2295,8 @@ def _kernel_columns(st, dl):
                 key='column_cuda.flux_ffi ln-uniform')
             return None
         dlnlam = float(np.log(st.wl[-1] / st.wl[0]) / (st.wl.size - 1))
-        # Rounded up to a power of two, so that a change of winds seldom
-        # compiles a new program and pads a new table.
         pad = fast_transit.doppler_pad(float(jnp.abs(st.v_los).max()), dlnlam)
-        pad = 1 << (pad - 1).bit_length()
+        pad = -(-pad // _KERNEL_PAD_STEP) * _KERNEL_PAD_STEP
         tab = [*st.tab[:3], _padded_table(st.tab[3], pad)]
     try:
         rows = column_cuda.row_limit(tab[3], pad)

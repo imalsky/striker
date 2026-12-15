@@ -160,7 +160,8 @@ call also builds the geometry and compiles: ~0.8–1.8 s on either device, ~0.25
 cache (on by default; `STRIKER_COMPILATION_CACHE=0` turns it off) holds the compiled code. Emission times are second
 calls. For a clear (non-scattering) atmosphere, emission skips the two-stream tridiagonal solves, which cannot change
 the result there; with `full_solve=True` (as the C code does) it runs at ~0.75× the C code's speed per core. With
-clouds that scatter the full solve always runs. The CPU times use ~4–6 cores.
+clouds the full solve runs (on a GPU, gray clouds that do not scatter skip it: it cannot change the result there).
+The CPU times use ~4–6 cores.
 
 Memory: both transmission backends keep to `max_memory_gb` (default 2 GB). In the fast backend that covers the ray
 crossings' layout (~11 MB per phase at 48 × 96 × 60 in float32, independent of the longitude grid; it grows as

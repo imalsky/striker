@@ -63,7 +63,7 @@ solve, and ``phase_curve`` adds a third:
 
    With Doppler the kernels read a copy of the table with more pixels on
    each side: the fastest line-of-sight speed in pixels plus 2, rounded up to
-   a power of two (4 pixels for 8 km/s at R = 10,000, 32 for 8 km/s at
+   a multiple of 4 (4 pixels for 8 km/s at R = 10,000, 32 for 8 km/s at
    R = 10⁶). A gray kappa that float32 cannot hold keeps the ``'point'``
    kernel.
 
@@ -75,8 +75,10 @@ solve, and ``phase_curve`` adds a third:
    CUDA kernels compute each cell's shift in float64. So a float32 spectrum
    with Doppler on a GPU moved by up to that much when these kernels came
    in, toward the float64 model. ``emission_contribution`` by level with
-   such clouds also runs these float32 kernels, as it does for a clear
-   atmosphere: a level's change below about 1e-6 of the flux is rounding.
+   such clouds and ``wavelength_stride=1`` also runs these float32 kernels,
+   as it does for a clear atmosphere: a level's change below about 1e-6 of
+   the flux is rounding. (With a larger stride it solves a subset of the
+   wavelengths, on the ``'point'`` kernel.)
 
    On the production GCM grid (48 × 96 × 60 cells, 31,783 wavelengths, an
    RTX 6000 Ada) an ``EmissionModel`` call takes 0.11 s with Doppler shifts
