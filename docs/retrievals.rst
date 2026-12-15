@@ -527,10 +527,12 @@ one. The clouds act in two ways.
   CPU, and on a GPU as many together as fit the batch's memory budget (a
   default batch's wavelengths; fewer than a larger ``chunk`` that you
   give). With clouds the solve is in float64, whatever ``dtype``, as in the
-  forward code. That solve sets the time of a call with clouds: about 11 s
-  on an RTX 6000 Ada at 31,783 wavelengths (21 s with starlight), against
-  0.06 s clear. Those cards run float64 at about 1/64 of their float32
-  speed.
+  forward code. That solve sets the time of a call with clouds on the JAX
+  path: about 11 s on an RTX 6000 Ada at 31,783 wavelengths (21 s with
+  starlight), against 0.06 s clear. Those cards run float64 at about 1/64 of
+  their float32 speed. On the kernel path (see "CUDA kernels") the disc
+  runs the float32 scattering kernels in place of that solve, and a call
+  takes 0.08 s.
   The asymmetry is weighted by scattering or by extinction, as the
   ``asymmetry_weighting`` of the ``RMClouds`` says.
 - **Limb.** Only their extinction counts, added to the gas's linearly, as in
@@ -567,9 +569,8 @@ CUDA kernels
 
 A float32 model whose ``TableOpacity`` is on a GPU runs the disc and the limb
 as CUDA kernels (``striker.retrieval.emission_kernels``) in place of plain
-JAX, if NVRTC is available. A gray deck (``cloud_top_pa``) and Doppler shifts
-run in the kernels. A model with clouds, and a call with abundances, take the
-JAX path.
+JAX, if NVRTC is available. A gray deck (``cloud_top_pa``), Doppler shifts
+and clouds run in the kernels. A call with abundances takes the JAX path.
 If such a model cannot use the kernels (no NVRTC, no C++ compiler for the
 launcher, or a table-row budget that does not fit a block's shared memory), it
 logs why once and runs the JAX path. Reverse mode on the kernel path runs
@@ -578,6 +579,20 @@ raises ``TypeError``, with a gray deck or Doppler shifts too.
 ``model.uses_kernels`` says which path runs. Set it to False to force the JAX
 path. Results agree with the JAX path to float32 rounding (5e-7 relative at
 most on the test grid).
+
+With clouds, the disc's columns run the float32 scattering kernels
+(``rt.scatter_cuda``; "The float32 solve with scattering" in
+:doc:`method_emission`) in place of the float64 ``scattering_solve``, with
+a gray deck as one more cloud that only absorbs, and the limb's kernel adds
+the clouds' extinction to each crossing. On the test grid the disc, the
+limb, the reflected light and Fp/Fs are within 4e-7 of the JAX path's. Two
+parts stay on the JAX path:
+
+- The radius of the reflected light (the chords' optical depth of 2/3), with
+  ``starlight``. It then sets the time of a call.
+- Every gradient. The kernels have no reverse mode with clouds, so a
+  gradient is the JAX path's, recomputed in the backward pass: it costs
+  what it does without the kernels, and the model warns once.
 
 Each kernel stages the table rows a call uses in a block's shared memory,
 and the size of that memory sets the speed. So the launcher reads the count
@@ -607,7 +622,9 @@ one after another. A vmap or a ``lax.map`` over four states takes the same
 240 to 250 ms: the kernels run one after another. The JAX path took 1127 ms
 on the columns' own cells. With a gray deck at 0.1 bar a call takes 61 ms,
 and with Doppler shifts (winds and rotation, a ``pad`` of 4) 79 ms; the JAX
-path took 1402 ms and 2040 ms (medians of 5 calls).
+path took 1402 ms and 2040 ms (medians of 5 calls). With Mg2SiO4 clouds a
+call takes 83 ms (106 ms with Doppler shifts as well), and 1.6 s with
+``starlight`` (the radius on the JAX path); the JAX path took 9 s and 22 s.
 
 Agreement with the forward code
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

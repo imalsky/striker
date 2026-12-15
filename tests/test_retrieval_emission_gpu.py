@@ -3,8 +3,9 @@
 The kernel path (retrieval/emission_kernels.py) runs the disc and the limb
 with the forward code's FFI kernels in float32. The JAX path is the
 reference: the same model with uses_kernels set to False. Reverse mode on the
-kernel path runs the adjoint kernels, and for the opacity table the JAX path.
-Skipped without a GPU and NVRTC; run with JAX_PLATFORMS=cuda,cpu.
+kernel path runs the adjoint kernels, and for the opacity table, or with
+clouds, the JAX path. Skipped without a GPU and NVRTC; run with
+JAX_PLATFORMS=cuda,cpu.
 """
 import dataclasses
 import logging
@@ -15,15 +16,17 @@ import numpy as np
 import pytest
 
 import analytic_emission as ae
+import test_retrieval_emission_clouds as cloud_tests
 import test_retrieval_emission_doppler as doppler_tests
 from striker.opacity import table
 from striker.retrieval import emission_kernels
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
 from striker.retrieval.grid import Grid
-from striker.retrieval.settings import DopplerSettings
+from striker.retrieval.settings import DopplerSettings, Starlight
 from striker.rt import _cuda, fast_transit
 from striker.utils import constants
+from test_retrieval_clouds import mie_dir, ref  # noqa: F401
 
 pytestmark = pytest.mark.skipif(
     jax.default_backend() != 'gpu' or not _cuda.nvrtc_available(),
@@ -356,6 +359,81 @@ def test_doppler_shifts_on_the_kernel_path_equal_the_jax_path(slant_sampling):
     _check_gradients(kernel, plain, state,
                      {**_fields(state, 'vel_ew', 'vel_ns'),
                       'tab': plain.arrs['tab']})
+
+
+# Clouds on the kernel path: the model's arguments, the clouds', and whether
+# the call has a gray deck.
+CLOUD_CASES = {
+    'starlight': (dict(starlight=Starlight(ae.ORBIT)), {}, False),
+    'slant sampling and a deck': (dict(starlight=Starlight(ae.ORBIT),
+                                       slant_sampling=True), {}, True),
+    'other options': (dict(starlight=Starlight(ae.ORBIT),
+                           delta_eddington=False),
+                      dict(asymmetry_weighting='extinction'), False),
+    'doppler': (dict(doppler=_doppler()), {}, False),
+}
+
+
+@pytest.mark.parametrize('case', CLOUD_CASES)
+def test_clouds_on_the_kernel_path_equal_the_jax_path(case, ref, mie_dir):
+    """With Roman & Rauscher clouds the kernel path's disc (the float32
+    scattering kernels), limb and reflected light agree with plain JAX
+    (the float64 scattering solve): with and without slant sampling, a gray
+    deck, Doppler shifts, and the other weighting and scaling. A vmap over
+    states equals single calls, and a gradient is the JAX path's."""
+    arguments, cloud_arguments, deck = CLOUD_CASES[case]
+    doppler = 'doppler' in arguments
+    atm = doppler_tests._atmosphere(NLAT, NLON, NLEV)
+    opac = _doppler_table() if doppler else _opacity_table()
+    kernel, plain = (_model(
+        atm, opac, temperature_range=T_RANGE, **arguments,
+        clouds=cloud_tests._clouds(ref, mie_dir, opac.wavelength_um,
+                                   np.float32, **cloud_arguments))
+                     for _ in range(2))
+    plain.uses_kernels = False
+    assert kernel.uses_kernels
+    state = _state(atm)
+    cloud_state = cloud_tests._cloud_state(ref, kernel.clouds, state)
+    call = dict(cloud_state=cloud_state)
+    if deck:
+        call['cloud_top_pa'] = np.float32(
+            np.quantile(np.asarray(state.pressure_pa), 0.8))
+    got = jax.jit(lambda s: kernel.model(s, **call))(state)
+    want = jax.jit(lambda s: plain.model(s, **call))(state)
+    names = OUTPUTS + (('reflected_ppm',) if 'starlight' in arguments else ())
+    for name in names:
+        assert np.abs(getattr(want, name)).max() > 0, name
+        assert _peak_rtol(getattr(got, name),
+                          getattr(want, name)) < PATH_RTOL, name
+    # The test can fail: the clouds move the disc by over 800 tolerances.
+    clear = jax.jit(_model(atm, opac, temperature_range=T_RANGE,
+                           **{k: v for k, v in arguments.items()
+                              if k != 'starlight'}).model)(state)
+    assert _peak_rtol(got.disc_ppm, clear.disc_ppm) > 800 * PATH_RTOL
+    if case != 'starlight':
+        return
+    samples = [_state(atm, f) for f in T_FACTORS[:2]]
+    states = [cloud_tests._cloud_state(ref, kernel.clouds, x, f)
+              for x, f in zip(samples, T_FACTORS)]
+    run = jax.jit(lambda s, c: kernel.model(s, cloud_state=c).fp_fs_ppm)
+    np.testing.assert_allclose(
+        jax.jit(jax.vmap(run))(_stack(samples), _stack(states)),
+        np.stack([np.asarray(run(x, c)) for x, c in zip(samples, states)]),
+        rtol=BATCH_RTOL)
+
+    def gradient(model):
+        def total(temperature, extinction):
+            return jnp.sum(model.model(
+                dataclasses.replace(state, temperature=temperature),
+                cloud_state=dataclasses.replace(
+                    cloud_state, extinction=extinction)).fp_fs_ppm**2)
+
+        return jax.jit(jax.grad(total, (0, 1)))(state.temperature,
+                                                cloud_state.extinction)
+
+    for mine, reference in zip(gradient(kernel), gradient(plain)):
+        assert np.abs(reference).max() > 0
+        assert _peak_rtol(mine, reference) < GRAD_RTOL
 
 
 def test_the_disc_kernel_blends_pixels_linearly_in_wavelength():

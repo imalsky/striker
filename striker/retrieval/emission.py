@@ -28,7 +28,7 @@ from striker.retrieval.settings import (DopplerSettings, Starlight,
                                         check_x64)
 from striker.rt import _cuda, _ffi, column_cuda, fast_transit, limb_cuda
 from striker.rt import emission as forward
-from striker.utils import log
+from striker.utils import constants, log
 
 __all__ = ['Emission3D']
 
@@ -81,18 +81,22 @@ class Emission3D:
 
     The CUDA kernel path (emission_kernels) runs the disc and the limb in
     place of plain JAX when the provider is a float32 TableOpacity whose
-    table is on a GPU, NVRTC is available and there are no clouds. A gray
-    deck (cloud_top_pa) and Doppler shifts run in the kernels; the shifts
-    widen each staged table row by twice their padding, so fewer rows fit a
-    block's shared memory. A call with abundances takes the JAX path. If a
+    table is on a GPU and NVRTC is available. A gray deck (cloud_top_pa),
+    Doppler shifts and clouds run in the kernels; the shifts widen each
+    staged table row by twice their padding, so fewer rows fit a block's
+    shared memory. With clouds the disc is solved in float32 (the
+    scattering kernels, rt.scatter_cuda), not in solve_dtype, and the
+    radius of the reflected light stays on the JAX path. A call with
+    abundances takes the JAX path. If a
     float32 TableOpacity on a GPU cannot use the kernels (no NVRTC, no C++
     compiler for the launcher, or a table-row budget that does not fit a
     block's shared memory), the model logs why once and runs the JAX path.
     The gradient of the kernel path with respect to the state (its winds
     too) runs adjoint kernels (rt.column_cuda, rt.limb_cuda), so only
     reverse mode (jax.grad, jax.vjp, jax.jacrev) works on it, and only to
-    first order. Its gradient with respect to the provider's arrays is the
-    JAX path's, recomputed in the backward pass, which is slow. The kernels
+    first order. Its gradient with respect to the provider's arrays, and
+    with clouds every gradient, is the JAX path's, recomputed in the
+    backward pass, which is slow. The kernels
     run on the table's GPU: to call a model under jax.default_device(cpu),
     set uses_kernels to False first.
 
@@ -121,8 +125,8 @@ class Emission3D:
       starlight: The Starlight, or None.
       slant_sampling: Whether the disc's cells are sampled along each
         column's line of sight.
-      solve_dtype: Precision of the disc's solve: float64 with clouds, as
-        the forward code, else dtype.
+      solve_dtype: Precision of the disc's solve on the JAX path: float64
+        with clouds, as the forward code, else dtype.
       temperature_range: (t_min, t_max) [K] the kernel path's row budget was
         computed for, or None.
       max_table_rows: The kernel path's budget of table rows, or None (all).
@@ -409,8 +413,8 @@ class Emission3D:
         table on a GPU cannot use the kernels."""
         self._uses_kernels, self.max_table_rows = False, None
         self._kernels_unavailable = (
-            'they need a float32 TableOpacity on a GPU, without clouds')
-        if not (self.dtype == np.float32 and self.clouds is None and
+            'they need a float32 TableOpacity on a GPU')
+        if not (self.dtype == np.float32 and
                 isinstance(self.opacity, fast_transit.TableOpacity) and
                 _cuda.on_gpu(self.arrs['tab'])):
             return
@@ -431,11 +435,22 @@ class Emission3D:
         shape = (self.nlat, self.nlon, self.nlev)
         cells = jax.ShapeDtypeStruct(shape, self.dtype)
         winds = None if self._shifts is None else (cells, cells)
+
+        def shapes(arrays):
+            return jax.tree.map(
+                lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), arrays)
+
+        cloud_state = None
+        if self.clouds is not None:
+            cloud_state = retrieval_clouds.CloudState(
+                jax.ShapeDtypeStruct((len(self.clouds.species),) + shape,
+                                     jnp.float64),
+                jax.ShapeDtypeStruct(shape, jnp.int32))
         abstract = (
             cells, cells, jax.ShapeDtypeStruct((self.nlev,), jnp.float64),
-            jax.ShapeDtypeStruct((), jnp.float64),
-            jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype),
-                         self.arrs), None, winds)
+            jax.ShapeDtypeStruct((), jnp.float64), shapes(self.arrs), None,
+            winds, cloud_state,
+            None if self.clouds is None else shapes(self.cloud_arrs))
         # Tracing builds the kernels and the launcher, and checks that the
         # budget fits a block's shared memory.
         try:
@@ -541,16 +556,32 @@ class Emission3D:
                                      state.altitude, state.r_planet))
         winds = (None if self._shifts is None else
                  (state.vel_ew, state.vel_ns))
-        if self.uses_kernels and abundances is None:
+        if cloud_arrs is None:
+            cloud_arrs = self.cloud_arrs
+        if self.uses_kernels and abundances is None and self.clouds is None:
             # The kernels have no gradient in the table: _table_terms adds
             # it.
-            thermal, limb, over_vmax = self._kernel_flux(
+            thermal, _, limb, _, over_vmax = self._kernel_flux(
                 *fields, jax.lax.stop_gradient(arrs), cloud_top_pa, winds)
             table_terms = self._table_terms(arrs, fields, cloud_top_pa, winds)
             thermal, limb = thermal + table_terms[0], limb + table_terms[1]
             reflected = radius = None
+        elif self.uses_kernels and abundances is None:
+            # With clouds the kernels have no reverse mode at all:
+            # _jax_terms carries every gradient.
+            inputs = (arrs, fields, cloud_top_pa, cloud_state.extinction,
+                      cloud_arrs, winds)
+            arrs_0, fields_0, top_0, extinction_0, cloud_arrs_0, winds_0 = (
+                jax.lax.stop_gradient(inputs))
+            thermal, reflected, limb, radius, over_vmax = self._kernel_flux(
+                *fields_0, arrs_0, top_0, winds_0,
+                retrieval_clouds.CloudState(extinction_0, cloud_state.row),
+                cloud_arrs_0)
+            terms = self._jax_terms(inputs, cloud_state.row)
+            thermal, limb = thermal + terms[0], limb + terms[1]
+            if reflected is not None:
+                reflected, radius = reflected + terms[2], radius + terms[3]
         else:
-            cloud_arrs = self.cloud_arrs if cloud_arrs is None else cloud_arrs
             thermal, reflected, limb, radius, over_vmax = self._jax_flux(
                 *fields, arrs, abundances, cloud_top_pa, cloud_state,
                 cloud_arrs, winds)
@@ -591,8 +622,12 @@ class Emission3D:
                 jnp.asarray(r_planet, jnp.float64))
 
     def _kernel_flux(self, temperature, pressure_pa, altitude, r_planet, arrs,
-                     cloud_top_pa, winds):
+                     cloud_top_pa, winds, cloud_state=None, cloud_arrs=None):
         """Computes the disc and limb fluxes with the CUDA kernels.
+
+        With clouds the disc is the float32 scattering kernels' and has no
+        reverse mode; the radius of the reflected light is the plain-JAX
+        path's.
 
         Args:
           temperature, pressure_pa, altitude, r_planet: The state's fields.
@@ -600,12 +635,13 @@ class Emission3D:
           cloud_top_pa: Gray cloud top [Pa], or None.
           winds: With Doppler shifts, (vel_ew, vel_ns), each (nlat, nlon,
             nlev) [m/s]; else None.
+          cloud_state, cloud_arrs: With clouds, the sample's CloudState and
+            the clouds' padded arrays; else None.
 
         Returns:
-          (thermal, limb, over_vmax): thermal and limb are (nphase, nw)
-          float64, _jax_flux's to float32 rounding, NaN if the call uses
-          more table rows than max_table_rows; over_vmax is _jax_flux's
-          count.
+          (thermal, reflected, limb, radius, over_vmax): _jax_flux's, to
+          float32 rounding; thermal, reflected and limb are NaN if the call
+          uses more table rows than max_table_rows.
         """
         fields = (temperature, pressure_pa)
         temperature, _, pressure, altitude, r_planet = self._cast(
@@ -625,28 +661,109 @@ class Emission3D:
         if self.slant_sampling:
             samples = self._disc.samples(altitude, r_planet)
             cells = self._disc.cells(samples, *fields, self.solve_dtype,
-                                     cloud_top_pa)
+                                     cloud_top_pa, cloud_state)
             sampled = (self.opacity.prepare(cells.temperature, cells.pressure),
                        cells.temperature, cells.deck)
+            if cloud_state is not None:
+                sampled += ((cells.cloud_state.extinction,
+                             cells.cloud_state.row),)
         layouts = self._limb.layout(altitude, r_planet)
-        disc_shift = limb_shift = None
+        disc_shift = limb_shift = limb_pixels = None
         over_vmax = jnp.zeros((), jnp.int32)
         if self._shifts is not None:
-            disc_shift, limb_shift, over_vmax = self._shifts.shifts(
+            disc_shift, limb_pixels, over_vmax = self._shifts.shifts(
                 winds, altitude, r_planet, layouts, self.dtype, samples)
             disc_shift = (self._shifts, disc_shift)
-            limb_shift = (self.pad, jnp.stack(limb_shift))
-        thermal = emission_kernels.disc_flux(prep, temperature, tab, per_phase,
-                                             self.nw, self.max_table_rows,
-                                             sampled, deck, disc_shift)
+            limb_shift = (self.pad, jnp.stack(limb_pixels))
+        reflected = radius = limb_clouds = None
+        if cloud_state is None:
+            thermal = emission_kernels.disc_flux(
+                prep, temperature, tab, per_phase, self.nw,
+                self.max_table_rows, sampled, deck, disc_shift)
+        else:
+            scattering = self._disc.scattering
+            starlight = None
+            if scattering.options.reflected:
+                starlight = (scattering.mu_0, scattering.incident)
+            thermal, reflected = emission_kernels.cloudy_disc_flux(
+                prep, temperature, tab, per_phase, self.nw,
+                self.max_table_rows,
+                emission_kernels.DiscClouds(
+                    cloud_state.extinction, cloud_state.row, cloud_arrs,
+                    starlight, scattering.options.delta_eddington,
+                    scattering.options.g0_weighting), sampled, deck,
+                disc_shift)
+            limb_clouds = (cloud_state.extinction, cloud_state.row,
+                           cloud_arrs['ext'])
+        if reflected is not None:
+            t_star, r_star, distance = scattering.star
+            reflected = reflected * forward.two_stream.planck_nu(
+                constants.C / self._disc.wavelength_m,
+                jnp.asarray(t_star, jnp.float64)) * (r_star / distance)**2
+
+            def ln_kappa(start, n):
+                return self.opacity(temperature, pressure, start, n,
+                                    arrs=arrs)
+
+            def cloud_sums(sub_state, start, n):
+                return self.clouds.cell_sums(sub_state, start, n, cloud_arrs)
+
+            radius = self._limb.emitting_radius(
+                ln_kappa, self._linear_kappa(cloud_sums, cloud_state, deck),
+                layouts, altitude, r_planet, limb_pixels)
         crossings = (jnp.stack([c.idx for c in layouts]),
                      jnp.stack([c.wts for c in layouts]), layouts[0].area2)
         limb = emission_kernels.limb_sums(prep, temperature, arrs['tab'],
                                           self._planck, crossings,
                                           self._limb.first, self.nw,
                                           self.max_table_rows, deck,
-                                          limb_shift)
-        return thermal, limb, over_vmax
+                                          limb_shift, limb_clouds)
+        return thermal, reflected, limb, radius, over_vmax
+
+    def _jax_terms(self, inputs, row):
+        """Returns zeros for the cloudy kernel path's (thermal, limb), and
+        (reflected, radius) with reflected light, that carry the plain-JAX
+        path's gradient.
+
+        The kernels have no reverse mode with clouds. In reverse mode these
+        zeros' cotangents go to the inputs through jax.vjp of the plain-JAX
+        path, recomputed then: a gradient costs what it does without the
+        kernels.
+
+        Args:
+          inputs: (arrs, the state's four fields, cloud_top_pa or None, the
+            CloudState's extinction, cloud_arrs, winds or None).
+          row: The CloudState's row.
+        """
+        reflects = self._disc.scattering.options.reflected
+
+        def plain(inputs, row):
+            arrs, fields, top, extinction, cloud_arrs, winds = inputs
+            thermal, reflected, limb, radius, _ = self._jax_flux(
+                *fields, arrs, None, top,
+                retrieval_clouds.CloudState(extinction, row), cloud_arrs,
+                winds)
+            return (thermal, limb) + ((reflected, radius) if reflects else ())
+
+        @jax.custom_vjp
+        def zeros(inputs, row):
+            del inputs, row
+            shape = (len(self.phases_deg), self.nw)
+            return (jnp.zeros(shape),) * (4 if reflects else 2)
+
+        def backward(saved, cotangent):
+            inputs, row = saved
+            log.warn_once(
+                _logger, 'Emission3D with clouds takes its gradient on the '
+                'plain-JAX path (the float64 scattering solve): the kernel '
+                'path has no reverse mode with clouds, so a gradient takes '
+                'far longer than a forward call')
+            _, pullback = jax.vjp(lambda x: plain(x, row), inputs)
+            return (*pullback(cotangent),
+                    np.zeros(row.shape, jax.dtypes.float0))
+
+        zeros.defvjp(lambda *saved: (zeros(*saved), saved), backward)
+        return zeros(inputs, row)
 
     def _table_terms(self, arrs, fields, cloud_top_pa, winds):
         """Returns zeros for the kernel path's (thermal, limb) that carry
