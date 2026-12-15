@@ -230,8 +230,8 @@ Doppler shifts, so they check the shapes of the winds only then.
 - Speeds above ``vmax`` are counted in ``diagnostics.doppler_over_vmax``: the
   real disc cells and the limb's crossing cells that carry weight, at every
   phase.
-- A model with Doppler shifts runs the plain-JAX path, never the CUDA kernels.
-  Reverse-mode gradients with respect to the winds are exact derivatives of
+- A float32 model with Doppler shifts runs the CUDA kernels like one without
+  (see "CUDA kernels"). Reverse-mode gradients with respect to the winds are exact derivatives of
   the pixel interpolation. A finite difference of the limb is noisy below a
   step of a few percent in the winds. The reason is that the limb kernel keeps
   the fractions of its shifts in float32.
@@ -306,7 +306,8 @@ the last batch. The ``diagnostics`` of both count the clamps that cannot raise
 an error inside jitted code.
 
 - ``doppler_over_vmax``: line-of-sight speeds above ``vmax``. Their shifts
-  read past the padded wavelength edge. Raise ``DopplerSettings.vmax``.
+  can reach past the padded wavelength edge, where the read is clipped to
+  the edge. Raise ``DopplerSettings.vmax``.
 - ``top_above_zmax``: 1 if the state's top radius is above ``1 +
   zmax_ratio`` times its bottom radius (``r_planet + altitude``; for a bottom
   at 0, a top above ``zmax_ratio * r_planet``). The pair superset may then miss
@@ -558,15 +559,15 @@ CUDA kernels
 
 A float32 model whose ``TableOpacity`` is on a GPU runs the disc and the limb
 as CUDA kernels (``striker.retrieval.emission_kernels``) in place of plain
-JAX, if NVRTC is available. A gray deck (``cloud_top_pa``) runs in the
-kernels. A model with clouds or with Doppler shifts, and a call with
-abundances, take the JAX path.
+JAX, if NVRTC is available. A gray deck (``cloud_top_pa``) and Doppler shifts
+run in the kernels. A model with clouds, and a call with abundances, take the
+JAX path.
 If such a model cannot use the kernels (no NVRTC, no C++ compiler for the
 launcher, or a table-row budget that does not fit a block's shared memory), it
 logs why once and runs the JAX path. The gradient of the kernel path is the JAX
 path's, recomputed in the backward pass. So only reverse mode works on it
-(``jax.jvp`` raises ``TypeError``; this includes a call with a gray deck on
-such a model), and it has the JAX path's memory use
+(``jax.jvp`` raises ``TypeError``; this includes a call with a gray deck or
+with Doppler shifts on such a model), and it has the JAX path's memory use
 (about one wavelength chunk's, see Gradients). ``model.uses_kernels`` says
 which path runs. Set it to False to force the JAX path. Results agree with the
 JAX path to float32 rounding (5e-7 relative at most on the test grid).
@@ -577,7 +578,11 @@ of rows back from the device and sizes each launch for it. The count is known
 only after the kernels that prepare the rows have run, so each launch waits
 for them. The budget ``max_table_rows`` is the most rows a call may use: a
 call that uses more gives NaN. The budget must fit in a block's shared memory
-(1488 rows on an RTX 6000 Ada). It does not set the speed.
+(1488 rows on an RTX 6000 Ada). It does not set the speed. With Doppler
+shifts each staged row also holds the ``pad`` padding pixels of each side
+(17 + 2 ``pad`` values in place of 17), so fewer rows fit: 1099 rows for a
+``pad`` of 3. A model whose budget does not fit then runs the JAX path, so a
+table of more rows needs a ``temperature_range``.
 ``temperature_range=(t_min, t_max)`` [K] sets the budget to the rows of the
 temperature nodes that bracket the range, times every pressure node (the
 pressure is part of the state and has no range). Without it, the budget is
@@ -592,7 +597,9 @@ of the table (1372). The forward ``EmissionModel`` takes 72 to 80 ms, timed
 in turn in the same process. Four phases take 240 to 250 ms: the phases run
 one after another. A vmap or a ``lax.map`` over four states takes the same
 240 to 250 ms: the kernels run one after another. The JAX path took 1127 ms
-on the columns' own cells.
+on the columns' own cells. With a gray deck at 0.1 bar a call takes 61 ms,
+and with Doppler shifts (winds and rotation, a ``pad`` of 3) 79 ms; the JAX
+path took 1402 ms and 2040 ms (medians of 5 calls).
 
 Agreement with the forward code
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -637,8 +644,8 @@ Gradients
 
 ``model`` is differentiable with ``jax.grad`` and ``jax.jacrev`` with respect
 to ``temperature``, ``pressure_pa`` and ``altitude`` of the state, and to
-``abundances``. On the plain-JAX path (CPU, float64, with clouds, Doppler
-shifts or abundances) the only custom derivative is that of the number density
+``abundances``. On the plain-JAX path (CPU, float64, with clouds or
+abundances) the only custom derivative is that of the number density
 P / (k T) in ``PCAOpacity`` and ``GridOpacity``: d ln n = dP / P - dT / T. It
 is written so that XLA cannot turn it into a division by P k T, which is 0 in
 float32 below about 1e-18 Pa. The CUDA kernel path has its own custom

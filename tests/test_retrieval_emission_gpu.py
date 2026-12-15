@@ -15,12 +15,15 @@ import numpy as np
 import pytest
 
 import analytic_emission as ae
+import test_retrieval_emission_doppler as doppler_tests
 from striker.opacity import table
 from striker.retrieval import emission_kernels
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
 from striker.retrieval.grid import Grid
+from striker.retrieval.settings import DopplerSettings
 from striker.rt import _cuda, fast_transit
+from striker.utils import constants
 
 pytestmark = pytest.mark.skipif(
     jax.default_backend() != 'gpu' or not _cuda.nvrtc_available(),
@@ -52,6 +55,13 @@ BATCH_RTOL = 1e-6
 # the cotangent comes from the kernel's value, so they agree to the values'
 # rounding (measured 3e-6 at most, for the pressure).
 GRAD_RTOL = 1e-4
+# Doppler shifts: an ln-uniform grid where 1 pixel is c x DLNLAM = 9 km/s, with
+# lines a few pixels wide; a vmax of 8 km/s pads the table by 3 pixels.
+DOPPLER_NW, DLNLAM, VMAX_M_S, PAD = 40, 3e-5, 8e3, 3
+LINE_CENTERS, LINE_WIDTH, LINE_CONTRAST = (9, 22, 31), 3.0, 30.0
+# Winds of doppler_tests times this reach 6 pixels on the limb and the disc,
+# in both directions: past the padding, where the shifted reads are clipped.
+FAST_WINDS = 8.0
 
 
 def _hot(lat, lon, z):
@@ -78,6 +88,32 @@ def _state(atm, factor=1.0):
     state = state_lib.from_atmosphere(atm, ae.R0).astype(np.float32)
     return dataclasses.replace(
         state, temperature=state.temperature * jnp.float32(factor))
+
+
+def _doppler_table():
+    """kappa = sigma(wavelength) P / (k T) on an ln-uniform grid, with
+    Gaussian lines in sigma; T_NODES x P_NODES_PA rows."""
+    pixel = np.arange(DOPPLER_NW)
+    sigma = 1e-30 * (1 + LINE_CONTRAST * sum(
+        np.exp(-0.5 * ((pixel - c) / LINE_WIDTH)**2) for c in LINE_CENTERS))
+    log_k = (np.log10(sigma)[None, None, :] +
+             np.log10(P_NODES_PA)[None, :, None] -
+             np.log10(ae.K_B * T_NODES)[:, None, None])
+    return table.OpacityTable(T_NODES, P_NODES_PA,
+                              3e-6 * np.exp(DLNLAM * pixel), log_k)
+
+
+def _doppler(vmax=VMAX_M_S):
+    return DopplerSettings('exact',
+                           rotation_period_days=doppler_tests.PERIOD_DAYS,
+                           vmax=vmax)
+
+
+def _moving(state, wind=1.0, temperature=1.0):
+    return dataclasses.replace(
+        state, temperature=state.temperature * jnp.float32(temperature),
+        vel_ew=state.vel_ew * jnp.float32(wind),
+        vel_ns=state.vel_ns * jnp.float32(wind))
 
 
 def _stack(states):
@@ -221,6 +257,90 @@ def test_a_gray_deck_on_the_kernel_path_equals_the_jax_path(
     for mine, reference in zip(*grads):
         assert np.all(np.isfinite(mine)) and np.abs(reference).max() > 0
         assert _peak_rtol(mine, reference) < GRAD_RTOL
+
+
+@pytest.mark.parametrize('slant_sampling', [False, True])
+def test_doppler_shifts_on_the_kernel_path_equal_the_jax_path(slant_sampling):
+    """With Doppler shifts the kernels read each cell's kappa at its own
+    shift: the values with winds inside the padding and far past it (where
+    both paths clip the shift), with a gray deck, a vmap over states, the
+    count of speeds above vmax, and the gradients of a chi-square (the winds'
+    too) agree with plain JAX."""
+    atm = doppler_tests._atmosphere(NLAT, NLON, NLEV)
+    opac = _doppler_table()
+    kernel, plain = (_model(atm, opac, temperature_range=T_RANGE,
+                            slant_sampling=slant_sampling, doppler=_doppler())
+                     for _ in range(2))
+    plain.uses_kernels = False
+    assert kernel.uses_kernels and kernel.pad == PAD
+    state = _state(atm)
+    assert (FAST_WINDS * np.abs(np.asarray(state.vel_ew)).max() >
+            (PAD + 2) * constants.C_M_S * DLNLAM)
+    run = lambda model: jax.jit(
+        lambda s, top: model.model(s, cloud_top_pa=top))
+    bottom = np.float32(10.0 * np.asarray(state.pressure_pa).max())
+    middle = np.float32(np.median(np.asarray(state.pressure_pa)))
+    still = jax.jit(_model(atm, opac, temperature_range=T_RANGE,
+                           slant_sampling=slant_sampling).model)(state)
+    for wind, top in ((1.0, bottom), (FAST_WINDS, bottom), (1.0, middle)):
+        sample = _moving(state, wind)
+        got, want = run(kernel)(sample, top), run(plain)(sample, top)
+        assert np.all(np.isfinite(got.fp_fs_ppm))
+        for name in ('disc_ppm', 'limb_ppm', 'fp_fs_ppm'):
+            np.testing.assert_allclose(getattr(got, name),
+                                       getattr(want, name), rtol=PATH_RTOL)
+        np.testing.assert_array_equal(got.diagnostics.doppler_over_vmax,
+                                      want.diagnostics.doppler_over_vmax)
+        assert wind == 1.0 or int(got.diagnostics.doppler_over_vmax) > 0
+        # The test can fail: the shifts move the disc and the limb by 1000
+        # tolerances.
+        for name in ('disc_ppm', 'limb_ppm'):
+            moved = np.abs(getattr(got, name) / getattr(still, name) - 1)
+            assert top != bottom or moved.max() > 1000 * PATH_RTOL
+    samples = [_moving(state, w, f) for w, f in zip((1.0, 0.5, -1.0, 2.0),
+                                                    T_FACTORS)]
+    singles = np.stack([np.asarray(jax.jit(kernel.model)(x).fp_fs_ppm)
+                        for x in samples])
+    np.testing.assert_allclose(
+        jax.jit(jax.vmap(kernel.model))(_stack(samples)).fp_fs_ppm, singles,
+        rtol=BATCH_RTOL)
+    target = jax.jit(plain.model)(_moving(state, 1.5, 1.04)).fp_fs_ppm
+    sigma = 0.05 * jnp.mean(target)
+
+    def chi_square(model):
+        def loss(temperature, pressure_pa, altitude, tab, vel_ew, vel_ns):
+            sample = state_lib.AtmosphereState(
+                temperature, pressure_pa, vel_ew, vel_ns, altitude,
+                state.r_planet)
+            result = model.model(sample, arrs={**model.arrs, 'tab': tab})
+            return jnp.sum(((result.fp_fs_ppm - target) / sigma)**2)
+
+        return loss
+
+    args = (state.temperature, state.pressure_pa, state.altitude,
+            plain.arrs['tab'], state.vel_ew, state.vel_ns)
+    grads = [jax.jit(jax.grad(chi_square(model), argnums=tuple(range(6))))(
+        *args) for model in (kernel, plain)]
+    for mine, reference in zip(*grads):
+        assert np.all(np.isfinite(mine)) and np.abs(reference).max() > 0
+        assert _peak_rtol(mine, reference) < GRAD_RTOL
+
+
+def test_doppler_rows_that_do_not_fit_take_the_jax_path(caplog):
+    """The Doppler padding widens each staged table row: with the default
+    vmax (6 pixels of padding here) the table's 900 rows no longer fit a
+    block's shared memory, though they do without shifts. The model then
+    logs why and runs the JAX path; a temperature range makes them fit."""
+    atm = doppler_tests._atmosphere(NLAT, NLON, NLEV)
+    opac = _doppler_table()
+    assert _model(atm, opac).uses_kernels
+    with caplog.at_level(logging.WARNING, logger='striker'):
+        wide = _model(atm, opac, doppler=_doppler(vmax=30e3))
+    assert wide.pad == 6 and not wide.uses_kernels
+    assert any('kernels are unavailable' in r.getMessage()
+               and 'shared memory' in r.getMessage() for r in caplog.records)
+    assert _model(atm, opac, temperature_range=T_RANGE,
+                  doppler=_doppler(vmax=30e3)).uses_kernels
 
 
 def test_jit_vmap_and_lax_map_equal_single_calls(models, atm):

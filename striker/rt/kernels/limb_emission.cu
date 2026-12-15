@@ -5,8 +5,8 @@
 
 constexpr int kWidth = 4;              // cells blended per crossing
 constexpr int kSlots = 4 * kWidth;     // table nodes per crossing before merging: 4 corners per cell
+constexpr int kMaxSlots = 2 * kSlots;  // with Doppler shifts: each node at two pixels
 constexpr int kWave = 16;              // wavelengths per lane in limb_partial
-constexpr int kStride = kWave + 1;     // shared-memory row stride in floats, odd against bank conflicts
 constexpr int kWarp = 32;
 constexpr float kDtauMax = 1.0e30f;    // fast_transit's clip of dtau: keeps 0 x inf out of the products
 constexpr float kTempFloor = 1.0f;     // K, fast_transit's floor of the crossing temperature in B(T)
@@ -15,12 +15,18 @@ constexpr long long kQuietNan = 0x7ff8000000000000LL;  // float64 bits
 constexpr float kPlanckXMax = 88.7228f;  // expm1f(x) overflows above it, so fast_transit's B is 0 there
 constexpr float kNegligible = 1.4901161193847656e-8f;  // 2^-26: s x 2^-26 is under a quarter of float32 s's ulp
 
+// Doppler shifts (pad > 0 in every kernel; pad = 0 is none): the table has pad more wavelengths on each side, a
+// staged table row holds kWave + 2 pad of them, and a cell's ln kappa at wavelength j blends the row's pixels
+// j + pixel and j + pixel + 1 by the cell's fraction, as fast_transit.doppler_rows does. A crossing's slot is then a
+// table row at one pixel, and a crossing has up to kMaxSlots of them instead of kSlots.
+__device__ __forceinline__ int slot_count(int pad) { return pad > 0 ? kMaxSlots : kSlots; }
+
 // Per-call values of every crossing, laid out [step, ray] (and [step, slot, ray]), step = the crossing's place along
 // its ray: the near side of the limb top-down, then the far side back up.
 struct Stencils {
-  int* count;       // table nodes in the crossing's sum
-  int* node;        // [kSlots] table rows (m * n_p + q)
-  float* weight;    // [kSlots] their weights, ln 10 folded in
+  int* count;       // slots in the crossing's sum
+  int* node;        // [slot_count] table row (m * n_p + q) x (2 pad + 1) + the slot's first pixel in the staged row
+  float* weight;    // [slot_count] their weights, ln 10 folded in
   float* offset;    // sum of the cells' ln kappa shifts plus ln(path length); -inf for an empty crossing
   float* inv_temp;  // 1 / max(T, 1 K) [1/K]
 };
@@ -40,6 +46,12 @@ struct Cells {
   const float* w_pres;   // weight toward q + 1
   const float* shift;    // ln kappa shift below the table's lowest pressure
   const float* temp;     // temperature [K]
+};
+
+// Per-call Doppler shifts of every crossing's cells, [step, ray, cell]; read only with pad > 0.
+struct Shifts {
+  const int* pixel;   // whole pixels the cell's kappa is shifted by, in [-pad, pad - 1]
+  const float* frac;  // weight of the next pixel
 };
 
 // expm1(y) for |y| < 1 from its Taylor series to y^11: truncation under 4e-9 relative, and cheaper than expm1f.
@@ -65,19 +77,23 @@ __device__ __forceinline__ float recip(float y) {
   return fmaf(r, fmaf(-y, r, 1.0f), r);
 }
 
-// One thread per crossing x = step * n_rays + ray: merge its cells' 16 corner nodes into distinct table rows with
-// float64 weights, and mark those rows used. The weights compose each cell's bilinear (T, log P) corner weights with
-// the crossing's normalized cell weights and ln 10, so limb_partial forms ln dtau as one weighted sum of table rows
-// plus an offset (the cells' low-pressure shifts and ln of the path length). fast_transit._limb_kernel blends the
-// same terms in another order: the results differ by float32 rounding only, unless kappa itself leaves float32's
-// range (exp(mix) over- or underflows in _limb_kernel, exp(mix + ln path) may not).
+// One thread per crossing x = step * n_rays + ray: merge its cells' 16 corner nodes (each at two pixels with
+// Doppler shifts) into distinct slots with float64 weights, and mark their table rows used. The weights compose
+// each cell's bilinear (T, log P) corner weights with the crossing's normalized cell weights and ln 10 (and the
+// two pixels' weights), so limb_partial forms ln dtau as one weighted sum of table rows plus an offset (the cells'
+// low-pressure shifts and ln of the path length). fast_transit._limb_kernel blends the same terms in another
+// order: the results differ by float32 rounding only, unless kappa itself leaves float32's range (exp(mix) over-
+// or underflows in _limb_kernel, exp(mix + ln path) may not).
 // Grid: ceil(n_crossings / blockDim.x) blocks.
-extern "C" __global__ void limb_stencils(Layout lay, Cells cells, Stencils out, int* used, int n_crossings,
-                                         int n_rays, int n_p) {
+extern "C" __global__ void limb_stencils(Layout lay, Cells cells, Shifts sh, Stencils out, int* used,
+                                         int n_crossings, int n_rays, int n_p, int pad) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   if (x >= n_crossings) return;
-  int node[kSlots];
-  double weight[kSlots];
+  const int n_slots = slot_count(pad);
+  const int span = 2 * pad + 1;         // first pixels a slot can have in a staged row
+  const int pixels = pad > 0 ? 2 : 1;   // pixels a cell's kappa blends
+  int node[kMaxSlots];
+  double weight[kMaxSlots];
   int n = 0;
   double shift = 0.0;
   float temp = 0.0f;
@@ -89,17 +105,23 @@ extern "C" __global__ void limb_stencils(Layout lay, Cells cells, Stencils out, 
     const int lo = cells.m[c] * n_p + cells.q[c];
     const int corner[4] = {lo, lo + 1, lo + n_p, lo + n_p + 1};
     const double share[4] = {(1.0 - wt) * (1.0 - wp), (1.0 - wt) * wp, wt * (1.0 - wp), wt * wp};
+    const int first = pad > 0 ? pad + sh.pixel[x * kWidth + w] : 0;
+    const double next = pad > 0 ? static_cast<double>(sh.frac[x * kWidth + w]) : 0.0;
     for (int k = 0; k < 4; ++k) {
-      const double v = static_cast<double>(what) * share[k] * kLn10;
-      if (v == 0.0) continue;
-      int j = 0;
-      while (j < n && node[j] != corner[k]) ++j;
-      if (j == n) {
-        node[n] = corner[k];
-        weight[n] = 0.0;
-        ++n;
+      const double both = static_cast<double>(what) * share[k] * kLn10;
+      for (int e = 0; e < pixels; ++e) {
+        const double v = pad > 0 ? both * (e == 0 ? 1.0 - next : next) : both;
+        if (v == 0.0) continue;
+        const int key = corner[k] * span + first + e;
+        int j = 0;
+        while (j < n && node[j] != key) ++j;
+        if (j == n) {
+          node[n] = key;
+          weight[n] = 0.0;
+          ++n;
+        }
+        weight[j] += v;
       }
-      weight[j] += v;
     }
     shift += static_cast<double>(what) * cells.shift[c];
     temp += what * cells.temp[c];
@@ -114,9 +136,9 @@ extern "C" __global__ void limb_stencils(Layout lay, Cells cells, Stencils out, 
   out.inv_temp[x] = static_cast<float>(1.0 / static_cast<double>(t < kTempFloor ? kTempFloor : t));
   const int step = x / n_rays, ray = x % n_rays;
   for (int j = 0; j < n; ++j) {
-    out.node[(step * kSlots + j) * n_rays + ray] = node[j];
-    out.weight[(step * kSlots + j) * n_rays + ray] = static_cast<float>(weight[j]);
-    used[node[j]] = 1;
+    out.node[(step * n_slots + j) * n_rays + ray] = node[j];
+    out.weight[(step * n_slots + j) * n_rays + ray] = static_cast<float>(weight[j]);
+    used[node[j] / span] = 1;
   }
 }
 
@@ -131,32 +153,37 @@ extern "C" __global__ void limb_compact(const int* used, int* remap, int* list, 
   n_used[0] = k;
 }
 
-// Packs each crossing for limb_partial: heads[x] = (offset, 1 / T, count, gray) and its slots (row of the tile,
-// weight), the table rows renumbered as the tile's. gray[x] is an optical depth added to the gas's (a gray cloud);
-// it is read only with has_gray, and is 0 without. One thread per crossing x = step * n_rays + ray.
+// Packs each crossing for limb_partial: heads[x] = (offset, 1 / T, count, gray) and its slots (offset of the slot's
+// first pixel in the tile, weight), the table rows renumbered as the tile's. gray[x] is an optical depth added to
+// the gas's (a gray cloud); it is read only with has_gray, and is 0 without. One thread per crossing
+// x = step * n_rays + ray.
 extern "C" __global__ void limb_pack(Stencils s, const float* __restrict__ gray, const int* __restrict__ remap,
                                      int4* __restrict__ heads, int2* __restrict__ slots, int n_crossings,
-                                     int n_rays, int has_gray) {
+                                     int n_rays, int has_gray, int pad) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   if (x >= n_crossings) return;
+  const int n_slots = slot_count(pad);
+  const int span = 2 * pad + 1;
+  const int stride = kWave + span;  // limb_partial's row stride
   const int n = s.count[x];
   heads[x] = make_int4(__float_as_int(s.offset[x]), __float_as_int(s.inv_temp[x]), n,
                        __float_as_int(has_gray ? gray[x] : 0.0f));
   const int step = x / n_rays, ray = x % n_rays;
   for (int c = 0; c < n; ++c) {
-    const int k = (step * kSlots + c) * n_rays + ray;
-    slots[k] = make_int2(remap[s.node[k]] * kStride, __float_as_int(s.weight[k]));
+    const int k = (step * n_slots + c) * n_rays + ray;
+    slots[k] = make_int2(remap[s.node[k] / span] * stride + s.node[k] % span, __float_as_int(s.weight[k]));
   }
 }
 
 // partial[blockIdx.y, lam] = sum over the block's rays of I area, in r_star^2 (the areas' unit) times
-// W m^-2 Hz^-1 sr^-1. Each block stages the used table rows for its kWave wavelengths in shared memory; each lane
+// W m^-2 Hz^-1 sr^-1. Each block stages the used table rows for its wavelengths in shared memory; each lane
 // walks one ray's crossings, the near side of the limb top-down and then the far side back up, carrying its optical
 // depth so far: its transmission is exp(-tau), as in _limb_kernel. (A running product of 1 + expm1(-dtau) is exactly 0
 // in float32 from dtau ~ 17 on, and one of exp(-dtau) drifts by its roundings.)
 // Grid (ceil(nw / kWave), ceil(n_rays / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
-// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. max_rows is
-// the most rows the launch may have memory for (the FFI launcher's limit): partial is NaN instead if n_used[0] is more.
+// max(n_used * (kWave + 2 pad + 1) * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in
+// list. max_rows is the most rows the launch may have memory for (the FFI launcher's limit): partial is NaN instead
+// if n_used[0] is more. The table has nw + 2 pad wavelengths a row (nw_pad at least that).
 // Pointer parameters come before the int ones, as the FFI launcher (rt/_ffi.py) passes them.
 // Three ordered steps: stage the used table rows, walk each ray's crossings, then sum over the block.
 // size-limit-ok: one kernel; split, its steps would share the tile and the per-lane sums by pointer.
@@ -165,10 +192,14 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
                                         const int* __restrict__ steps, const double* __restrict__ area,
                                         const float* __restrict__ pref_all, const float* __restrict__ x0_all,
                                         const float* __restrict__ b_max_all, const int* __restrict__ n_used_ptr,
-                                        double* __restrict__ partial, int n_rays, int nw, int nw_pad, int max_rows) {
+                                        double* __restrict__ partial, int n_rays, int nw, int nw_pad, int max_rows,
+                                        int pad) {
   extern __shared__ float smem[];
   __shared__ float pref[kWave], x0[kWave], b_max[kWave];
-  float* tile = smem;  // [n_used, kStride] log10 kappa
+  const int n_slots = slot_count(pad);
+  const int width = kWave + 2 * pad;  // wavelengths staged per table row
+  const int stride = width + 1;       // the row's stride in floats, odd against bank conflicts
+  float* tile = smem;  // [n_used, stride] log10 kappa
   const int tid = threadIdx.x;
   const int lam0 = blockIdx.x * kWave;
   const int n_used = n_used_ptr[0];
@@ -178,9 +209,9 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
     }
     return;
   }
-  for (int i = tid; i < n_used * kWave; i += blockDim.x) {
-    const int u = i / kWave, j = i % kWave;
-    tile[u * kStride + j] = table[static_cast<long long>(list[u]) * nw_pad + min(lam0 + j, nw - 1)];
+  for (int i = tid; i < n_used * width; i += blockDim.x) {
+    const int u = i / width, j = i % width;
+    tile[u * stride + j] = table[static_cast<long long>(list[u]) * nw_pad + min(lam0 + j, nw + 2 * pad - 1)];
   }
   if (tid < kWave) {
     const int lam = min(lam0 + tid, nw - 1);
@@ -207,7 +238,7 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
 #pragma unroll
     for (int j = 0; j < kWave; ++j) mix[j] = 0.0f;
     for (int c = 0; c < head.z; ++c) {
-      const int2 slot = slots[(st * kSlots + c) * n_rays + g];
+      const int2 slot = slots[(st * n_slots + c) * n_rays + g];
       const float* row = tile + slot.x;
       const float w = __int_as_float(slot.y);
 #pragma unroll

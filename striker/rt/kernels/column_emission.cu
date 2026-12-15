@@ -1,10 +1,10 @@
 // Clear-sky thermal emission of the visible columns, summed over the disc (driven by column_cuda.py).
-// Kernels in launch order: column_partial, column_reduce. No floating-point atomics, so results repeat bit for bit.
+// Kernels in launch order: column_partial (column_partial_shifted with Doppler shifts), column_reduce. No
+// floating-point atomics, so results repeat bit for bit.
 // emission() validates T and P; a NaN that reaches the kernels under jit gives NaN, as on the XLA path. Pointer
 // parameters come before the int ones, as the FFI launcher (rt/_ffi.py) passes them.
 
 constexpr int kWave = 16;           // wavelengths per lane
-constexpr int kStride = kWave + 1;  // shared-memory row stride in floats, odd against bank conflicts
 constexpr int kWarp = 32;
 constexpr float kDtauMin = 1.0e-8f;       // two_stream.DTAU_MIN
 constexpr float kDtauMax = 30.0f;         // two_stream.DTAU_MAX: the exponentials' dtau
@@ -65,27 +65,43 @@ __device__ __forceinline__ float planck(float scale, float x0, float temp, float
 
 // Per-call values of every (layer, column), laid out [layer, column].
 struct Layers {
-  const int4* corner;   // tile offsets of the table rows (m, q), (m, q + 1), (m + 1, q), (m + 1, q + 1)
+  const int4* corner;   // tile offsets of the table rows (m, q), (m, q + 1), (m + 1, q), (m + 1, q + 1); with
+                        // Doppler shifts, of the first pixel the cell reads in each
   const float4* cell;   // (w_temp, w_pres, log10 kappa shift, path length [m])
   const float2* iface;  // [ntau + 1, column] interface (T [K], 1 / T) with T floored at 1 K
   const float* gray;    // gray kappa added to the table's [1/m]; read only with has_gray
+  const float* blend;   // weight of the next pixel in the cell's log10 kappa; read only with Doppler shifts
+};
+
+// A block's shared memory: the dynamic part and the static [kWave] Planck factors of its wavelengths.
+struct Shared {
+  float* dynamic;
+  float* scale;
+  float* x0;
 };
 
 // partial[blockIdx.y, lam] = sum over the block's columns of weight x I_up(top), in the weights' unit times
 // W m^-2 Hz^-1 sr^-1: two_stream.thermal_pure_absorption (mu = 1) with emission._block_kappa's lookup. Each block
-// stages the used table rows for its kWave wavelengths in shared memory; each lane walks one column from the bottom
-// up. has_gray: add ly.gray (a gray cloud deck) to each cell's kappa.
-// Grid (ceil(nw / kWave), ceil(ncol / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
-// max(n_used * kStride * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list. max_rows is
-// the most rows the launch may have memory for (the FFI launcher's limit): partial is NaN instead if n_used[0] is more.
-extern "C" __global__ void column_partial(const float* __restrict__ table, const int* __restrict__ list, Layers ly,
-                                          const double* __restrict__ weight, const float* __restrict__ scale_all,
-                                          const float* __restrict__ x0_all, const int* __restrict__ n_used_ptr,
-                                          double* __restrict__ partial, int ncol, int ntau, int nw, int nw_pad,
-                                          int max_rows, int has_gray) {
-  extern __shared__ float smem[];
-  __shared__ float scale[kWave], x0[kWave];
-  float* tile = smem;  // [n_used, kStride] log10 kappa
+// stages the used table rows for its wavelengths in shared memory; each lane walks one column from the bottom up.
+// has_gray: add ly.gray (a gray cloud deck) to each cell's kappa.
+// kShifted (Doppler shifts): the table has pad more wavelengths on each side, the block stages kWave + 2 pad of
+// them, and a cell's log10 kappa at wavelength j blends the pixels j and j + 1 from the cell's first
+// (ly.corner holds pad + the cell's whole-pixel shift, in [0, 2 pad - 1]) by ly.blend, as
+// fast_transit.doppler_rows does. Without it pad is 0 and ly.blend is not read.
+// Three ordered steps: stage the used table rows, walk each column, then sum over the block.
+// size-limit-ok: one kernel's body; split, its steps would share the tile and the per-lane sums by pointer.
+template <bool kShifted>
+__device__ __forceinline__ void column_block(const float* __restrict__ table, const int* __restrict__ list,
+                                             Layers ly, const double* __restrict__ weight,
+                                             const float* __restrict__ scale_all, const float* __restrict__ x0_all,
+                                             const int* __restrict__ n_used_ptr, double* __restrict__ partial,
+                                             int ncol, int ntau, int nw, int nw_pad, int max_rows, int has_gray,
+                                             int pad, Shared shared) {
+  const int width = kShifted ? kWave + 2 * pad : kWave;  // wavelengths staged per table row
+  const int stride = width + 1;  // the row's stride in floats, odd against bank conflicts
+  float* tile = shared.dynamic;  // [n_used, stride] log10 kappa
+  float* scale = shared.scale;
+  float* x0 = shared.x0;
   const int tid = threadIdx.x;
   const int lam0 = blockIdx.x * kWave;
   const int n_used = n_used_ptr[0];
@@ -95,9 +111,9 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
     }
     return;
   }
-  for (int i = tid; i < n_used * kWave; i += blockDim.x) {
-    const int u = i / kWave, j = i % kWave;
-    tile[u * kStride + j] = table[static_cast<long long>(list[u]) * nw_pad + min(lam0 + j, nw - 1)];
+  for (int i = tid; i < n_used * width; i += blockDim.x) {
+    const int u = i / width, j = i % width;
+    tile[u * stride + j] = table[static_cast<long long>(list[u]) * nw_pad + min(lam0 + j, nw + width - kWave - 1)];
   }
   if (tid < kWave) {
     const int lam = min(lam0 + tid, nw - 1);
@@ -118,6 +134,22 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
   // The layer's dtau from its log10 kappa: 10^ with the shift, plus the gray kappa, times the path. x: clipped
   // for the exponentials; y: for the slope b1 = Delta B / dtau, the layer's own dtau (both floored at kDtauMin).
   // The clips keep a NaN, as jnp.clip does (fmaxf and fminf would return the bound).
+  // The cell's log10 kappa at the lane's wavelengths; i is the cell's place in the Layers.
+  auto log_kappas = [&](int i, const int4& at, const float4& cl, float* lk) {
+    if (kShifted) {
+      const float next = ly.blend[i];
+      float lo = log_kappa(at, cl, 0);
+#pragma unroll
+      for (int j = 0; j < kWave; ++j) {
+        const float hi = log_kappa(at, cl, j + 1);
+        lk[j] = lo * (1.0f - next) + hi * next;
+        lo = hi;
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < kWave; ++j) lk[j] = log_kappa(at, cl, j);
+    }
+  };
   auto dtau = [&](float lk, const float4& cl, float gray) {
     const float gas = exp10f(lk + cl.z);
     const float raw = (has_gray ? gas + gray : gas) * cl.w;
@@ -125,16 +157,17 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
     return make_float2(d > kDtauMax ? kDtauMax : d, d > kDtauSlopeMax ? kDtauSlopeMax : d);
   };
 
-  float up[kWave], b_lo[kWave];
+  float up[kWave], b_lo[kWave], lk[kWave];
   // The bottom layer's seed, two_stream._bottom_seed: 2 pi (B + b1 (1 - e^-d)^2), b1 = 0 at the dtau floor.
   {
     const int4 at = ly.corner[(ntau - 1) * ncol + c];
     const float4 cl = ly.cell[(ntau - 1) * ncol + c];
     const float gray = has_gray ? ly.gray[(ntau - 1) * ncol + c] : 0.0f;
     const float2 lo = ly.iface[ntau * ncol + c], hi = ly.iface[(ntau - 1) * ncol + c];
+    log_kappas((ntau - 1) * ncol + c, at, cl, lk);
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float2 dd = dtau(log_kappa(at, cl, j), cl, gray);
+      const float2 dd = dtau(lk[j], cl, gray);
       const float d = dd.x;
       b_lo[j] = planck(scale[j], x0[j], lo.x, lo.y);
       const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
@@ -150,9 +183,10 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
     const float4 cl = ly.cell[k * ncol + c];
     const float gray = has_gray ? ly.gray[k * ncol + c] : 0.0f;
     const float2 hi = ly.iface[k * ncol + c];
+    log_kappas(k * ncol + c, at, cl, lk);
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float2 dd = dtau(log_kappa(at, cl, j), cl, gray);
+      const float2 dd = dtau(lk[j], cl, gray);
       const float d = dd.x;
       const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
       // e^-d, 1 - e^-d and (1 - (1 + d) e^-d) / d_slope; the last two from their series below d = 1, where they
@@ -173,7 +207,7 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
   }
   // Fixed-order sums over the block's columns: across a warp by shuffles, then across warps.
   __syncthreads();
-  double* warp_sum = reinterpret_cast<double*>(smem);  // [warps, kWave], reusing the tile
+  double* warp_sum = reinterpret_cast<double*>(shared.dynamic);  // [warps, kWave], reusing the tile
   const double w = live ? weight[g] : 0.0;
 #pragma unroll
   for (int j = 0; j < kWave; ++j) {
@@ -187,6 +221,37 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
     for (int wp = 0; wp < static_cast<int>(blockDim.x / kWarp); ++wp) sum += warp_sum[wp * kWave + tid];
     partial[static_cast<long long>(blockIdx.y) * nw + lam0 + tid] = sum;
   }
+}
+
+// column_block without Doppler shifts.
+// Grid (ceil(nw / kWave), ceil(ncol / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
+// max(n_used * (kWave + 1) * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in list.
+// max_rows is the most rows the launch may have memory for (the FFI launcher's limit): partial is NaN instead if
+// n_used[0] is more.
+extern "C" __global__ void column_partial(const float* __restrict__ table, const int* __restrict__ list, Layers ly,
+                                          const double* __restrict__ weight, const float* __restrict__ scale_all,
+                                          const float* __restrict__ x0_all, const int* __restrict__ n_used_ptr,
+                                          double* __restrict__ partial, int ncol, int ntau, int nw, int nw_pad,
+                                          int max_rows, int has_gray) {
+  extern __shared__ float smem[];
+  __shared__ float scale[kWave], x0[kWave];
+  column_block<false>(table, list, ly, weight, scale_all, x0_all, n_used_ptr, partial, ncol, ntau, nw, nw_pad,
+                      max_rows, has_gray, 0, Shared{smem, scale, x0});
+}
+
+// column_block with Doppler shifts: table has nw + 2 pad wavelengths a row (nw_pad at least that), and a staged
+// row takes (kWave + 2 pad + 1) * 4 bytes of the dynamic shared memory. Otherwise as column_partial.
+extern "C" __global__ void column_partial_shifted(const float* __restrict__ table, const int* __restrict__ list,
+                                                  Layers ly, const double* __restrict__ weight,
+                                                  const float* __restrict__ scale_all,
+                                                  const float* __restrict__ x0_all,
+                                                  const int* __restrict__ n_used_ptr, double* __restrict__ partial,
+                                                  int ncol, int ntau, int nw, int nw_pad, int max_rows,
+                                                  int has_gray, int pad) {
+  extern __shared__ float smem[];
+  __shared__ float scale[kWave], x0[kWave];
+  column_block<true>(table, list, ly, weight, scale_all, x0_all, n_used_ptr, partial, ncol, ntau, nw, nw_pad,
+                     max_rows, has_gray, pad, Shared{smem, scale, x0});
 }
 
 // total[lam] = sum over b of partial[b, lam], in order. Grid: ceil(nw / blockDim.x) blocks.

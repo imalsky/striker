@@ -4,8 +4,8 @@ Emission3D takes an AtmosphereState (its levels included) and returns the
 planet-to-star flux ratio at each phase node. A call is pure JAX (jit, vmap
 over samples, lax.map over vmap); host work happens when the model is built.
 A float32 table on a GPU runs the disc and the limb as CUDA kernels
-(emission_kernels), with the gradient from the plain-JAX path. With Doppler
-shifts (emission_doppler) the call takes the plain-JAX path.
+(emission_kernels), with a gray deck and with Doppler shifts
+(emission_doppler) too, and takes the gradient from the plain-JAX path.
 
 Units: SI (K, Pa, m); wavelengths in um; phases in deg (0 = mid-transit, 180
 = secondary eclipse). What it computes, and what it leaves out:
@@ -74,13 +74,14 @@ class Emission3D:
 
     The CUDA kernel path (emission_kernels) runs the disc and the limb in
     place of plain JAX when the provider is a float32 TableOpacity whose
-    table is on a GPU, NVRTC is available, there are no clouds and doppler
-    is off (a model with Doppler shifts takes the JAX path). A gray deck
-    (cloud_top_pa) runs in the kernels. A call with abundances takes the
-    JAX path. If a float32 TableOpacity on a GPU cannot use the kernels (no
-    NVRTC, no C++ compiler for the launcher, or a table-row budget that does
-    not fit a block's shared memory), the model logs why once and runs the
-    JAX path. The gradient of the kernel path is the JAX path's (jax.vjp of
+    table is on a GPU, NVRTC is available and there are no clouds. A gray
+    deck (cloud_top_pa) and Doppler shifts run in the kernels; the shifts
+    widen each staged table row by twice their padding, so fewer rows fit a
+    block's shared memory. A call with abundances takes the JAX path. If a
+    float32 TableOpacity on a GPU cannot use the kernels (no NVRTC, no C++
+    compiler for the launcher, or a table-row budget that does not fit a
+    block's shared memory), the model logs why once and runs the JAX path.
+    The gradient of the kernel path is the JAX path's (jax.vjp of
     it, recomputed in the backward pass one wavelength chunk at a time), so
     only reverse mode (jax.grad, jax.vjp, jax.jacrev) works on it, and only
     to first order. The kernels run on the table's GPU: to call a model
@@ -372,10 +373,8 @@ class Emission3D:
         cannot use the kernels."""
         self._uses_kernels, self.max_table_rows = False, None
         self._kernels_unavailable = (
-            'they need a float32 TableOpacity on a GPU, without clouds and '
-            'without Doppler shifts')
+            'they need a float32 TableOpacity on a GPU, without clouds')
         if not (self.dtype == np.float32 and self.clouds is None and
-                self.doppler.mode == 'off' and
                 isinstance(self.opacity, fast_transit.TableOpacity) and
                 _cuda.on_gpu(self.arrs['tab'])):
             return
@@ -398,15 +397,16 @@ class Emission3D:
                                      self._kernel_flux_bwd)
         shape = (self.nlat, self.nlon, self.nlev)
         cells = jax.ShapeDtypeStruct(shape, self.dtype)
+        winds = None if self._shifts is None else (cells, cells)
         abstract = (
             cells, cells, jax.ShapeDtypeStruct((self.nlev,), jnp.float64),
             jax.ShapeDtypeStruct((), jnp.float64),
             jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype),
-                         self.arrs))
+                         self.arrs), None, winds)
         # Tracing builds the kernels and the launcher, and checks that the
         # budget fits a block's shared memory.
         try:
-            jax.eval_shape(self._kernel_flux, *abstract, None)
+            jax.eval_shape(self._kernel_flux, *abstract)
         except (limb_cuda.Unsupported, column_cuda.Unsupported,
                 _ffi.FFIError) as err:
             self._kernels_unavailable = str(err)
@@ -506,14 +506,14 @@ class Emission3D:
         fields = tuple(
             jnp.asarray(x) for x in (state.temperature, state.pressure_pa,
                                      state.altitude, state.r_planet))
-        over_vmax = jnp.zeros((), jnp.int32)
+        winds = (None if self._shifts is None else
+                 (state.vel_ew, state.vel_ns))
         if self.uses_kernels and abundances is None:
-            thermal, limb = self._kernel_flux_vjp(*fields, arrs, cloud_top_pa)
+            thermal, limb, over_vmax = self._kernel_flux_vjp(
+                *fields, arrs, cloud_top_pa, winds)
             reflected = radius = None
         else:
             cloud_arrs = self.cloud_arrs if cloud_arrs is None else cloud_arrs
-            winds = (None if self._shifts is None else
-                     (state.vel_ew, state.vel_ns))
             thermal, reflected, limb, radius, over_vmax = self._jax_flux(
                 *fields, arrs, abundances, cloud_top_pa, cloud_state,
                 cloud_arrs, winds)
@@ -554,18 +554,21 @@ class Emission3D:
                 jnp.asarray(r_planet, jnp.float64))
 
     def _kernel_flux(self, temperature, pressure_pa, altitude, r_planet, arrs,
-                     cloud_top_pa):
+                     cloud_top_pa, winds):
         """Computes the disc and limb fluxes with the CUDA kernels.
 
         Args:
           temperature, pressure_pa, altitude, r_planet: The state's fields.
           arrs: The provider's padded arrays.
           cloud_top_pa: Gray cloud top [Pa], or None.
+          winds: With Doppler shifts, (vel_ew, vel_ns), each (nlat, nlon,
+            nlev) [m/s]; else None.
 
         Returns:
-          (thermal, limb), each (nphase, nw) float64: _jax_flux's, to
-          float32 rounding. NaN if the call uses more table rows than
-          max_table_rows.
+          (thermal, limb, over_vmax): thermal and limb are (nphase, nw)
+          float64, _jax_flux's to float32 rounding, NaN if the call uses
+          more table rows than max_table_rows; over_vmax is _jax_flux's
+          count.
         """
         fields = (temperature, pressure_pa)
         temperature, _, pressure, altitude, r_planet = self._cast(
@@ -581,23 +584,32 @@ class Emission3D:
         if cloud_top_pa is not None:
             deck = retrieval_clouds.gray_deck_kappa(pressure, cloud_top_pa,
                                                     self.dtype)
-        sampled = None
+        samples = sampled = None
         if self.slant_sampling:
-            cells = self._disc.cells(self._disc.samples(altitude, r_planet),
-                                     *fields, self.solve_dtype, cloud_top_pa)
+            samples = self._disc.samples(altitude, r_planet)
+            cells = self._disc.cells(samples, *fields, self.solve_dtype,
+                                     cloud_top_pa)
             sampled = (self.opacity.prepare(cells.temperature, cells.pressure),
                        cells.temperature, cells.deck)
+        layouts = self._limb.layout(altitude, r_planet)
+        disc_shift = limb_shift = None
+        over_vmax = jnp.zeros((), jnp.int32)
+        if self._shifts is not None:
+            disc_shift, limb_shift, over_vmax = self._shifts.shifts(
+                winds, altitude, r_planet, layouts, self.dtype, samples)
+            disc_shift = (self._shifts, disc_shift)
+            limb_shift = (self.pad, jnp.stack(limb_shift))
         thermal = emission_kernels.disc_flux(prep, temperature, tab, per_phase,
                                              self.nw, self.max_table_rows,
-                                             sampled, deck)
-        layouts = self._limb.layout(altitude, r_planet)
+                                             sampled, deck, disc_shift)
         crossings = (jnp.stack([c.idx for c in layouts]),
                      jnp.stack([c.wts for c in layouts]), layouts[0].area2)
         limb = emission_kernels.limb_sums(prep, temperature, arrs['tab'],
                                           self._planck, crossings,
                                           self._limb.first, self.nw,
-                                          self.max_table_rows, deck)
-        return thermal, limb
+                                          self.max_table_rows, deck,
+                                          limb_shift)
+        return thermal, limb, over_vmax
 
     def _kernel_flux_fwd(self, *args):
         return self._kernel_flux(*args), args
@@ -606,13 +618,13 @@ class Emission3D:
         """The gradient of the kernel path: jax.vjp of the plain-JAX path,
         recomputed here, for the state's fields and the provider's arrays."""
 
-        def plain(*fields_and_arrs, cloud_top_pa):
-            thermal, _, limb, _, _ = self._jax_flux(*fields_and_arrs, None,
-                                                    cloud_top_pa, None, None)
-            return thermal, limb
+        def plain(*fields_and_arrs, cloud_top_pa, winds):
+            thermal, _, limb, _, over_vmax = self._jax_flux(
+                *fields_and_arrs, None, cloud_top_pa, None, None, winds)
+            return thermal, limb, over_vmax
 
         _, pullback = jax.vjp(
-            lambda *x: plain(*x[:-1], cloud_top_pa=x[-1]), *args)
+            lambda *x: plain(*x[:-2], cloud_top_pa=x[-2], winds=x[-1]), *args)
         return pullback(cotangent)
 
     def _jax_flux(self, temperature, pressure_pa, altitude, r_planet, arrs,

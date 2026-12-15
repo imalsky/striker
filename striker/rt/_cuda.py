@@ -74,16 +74,18 @@ def on_gpu(*arrays):
     return device is not None and device.platform == 'gpu'
 
 
-def tile_bytes(n_rows, wave, threads):
-    """Dynamic shared memory of a kernel that stages n_rows table rows of
-    wave wavelengths (a row's stride is odd, wave + 1 floats, against bank
-    conflicts) and then reuses them for its block's float64 sums, bytes."""
-    return max(n_rows * tile_row_bytes(wave), threads // _WARP * wave * 8)
+def tile_bytes(n_rows, wave, threads, pad=0):
+    """Dynamic shared memory of a kernel that stages n_rows table rows for
+    wave wavelengths, with pad more on each side for Doppler shifts, and
+    then reuses them for its block's float64 sums, bytes."""
+    return max(n_rows * tile_row_bytes(wave, pad),
+               threads // _WARP * wave * 8)
 
 
-def tile_row_bytes(wave):
-    """Shared memory of one staged table row of tile_bytes, bytes."""
-    return (wave + 1) * 4
+def tile_row_bytes(wave, pad=0):
+    """Shared memory of one staged table row of tile_bytes, bytes: its
+    stride is odd, wave + 2 pad + 1 floats, against bank conflicts."""
+    return (wave + 2 * pad + 1) * 4
 
 
 @functools.cache

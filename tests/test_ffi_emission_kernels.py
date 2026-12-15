@@ -236,6 +236,44 @@ def test_a_gray_kappa_of_zero_gives_the_bits_of_a_call_without_one(limb_case, co
     assert not _same(_column_ffi(cc, cc['dl'], cc['ts'], gray=zero + 1e-6), clear)
 
 
+def test_a_doppler_shift_reads_the_table_at_its_pixels(limb_case, column_case):
+    """Checks the kernels' Doppler shifts against their own unshifted calls on a table moved by hand: a shift of
+    whole pixels with weight 0 reads the table from that pixel, weight 1 from the next, weight 1/2 their mean, and
+    a pixel past the padding is clipped to it. Shifts of another shape are refused. (Emission3D's tests compare
+    per-cell shifts with plain JAX.)"""
+    pad, rtol = 2, 1e-5  # the mean of two float32 log10 kappa rounds in another order
+    lc, cc = limb_case, column_case
+    # (pixel, weight, table read: the padded table's pixels from pad + first, the mean of two if halved)
+    cases = ((0, 0.0, 0, False), (-2, 0.0, -2, False), (1, 0.0, 1, False), (-1, 1.0, 0, False),
+             (0, 0.5, 0, True), (-7, 0.0, -2, False), (7, 0.0, 1, False), (7, 1.0, 2, False))
+
+    def moved(tab, first, halved, n):
+        out = tab[..., pad + first:pad + first + n]
+        return 0.5 * (out + tab[..., pad + first + 1:pad + first + 1 + n]) if halved else out
+
+    limb_tab = jnp.pad(lc['tab'][..., :NW], ((0, 0), (0, 0), (pad, pad)), mode='edge')
+    column_tab = jnp.pad(cc['tab'][3], ((0, 0), (0, 0), (pad, pad)), mode='edge')
+    for pixel, weight, first, halved in cases:
+        shift = (jnp.full(lc['idx'].shape, pixel), jnp.full(lc['idx'].shape, weight, jnp.float32), pad)
+        got = _limb_ffi({**lc, 'tab': limb_tab}, lc['tav'], lc['wts'], shift=shift)
+        want = _limb_ffi({**lc, 'tab': moved(limb_tab, first, halved, NW)}, lc['tav'], lc['wts'])
+        np.testing.assert_allclose(got, want, rtol=rtol, err_msg=f'limb {pixel} {weight}')
+        shift = (jnp.full(cc['ts'].shape, pixel), jnp.full(cc['ts'].shape, weight, jnp.float32), pad)
+        got = _column_ffi({**cc, 'tab': (*cc['tab'][:3], column_tab)}, cc['dl'], cc['ts'], shift=shift)
+        want = _column_ffi({**cc, 'tab': (*cc['tab'][:3], moved(column_tab, first, halved, NW))}, cc['dl'],
+                           cc['ts'])
+        np.testing.assert_allclose(got, want, rtol=rtol, err_msg=f'column {pixel} {weight}')
+    # The test can fail: one pixel moves the sums by far more than the tolerance.
+    assert not np.allclose(_limb_ffi({**lc, 'tab': moved(limb_tab, 1, False, NW)}, lc['tav'], lc['wts']),
+                           _limb_ffi({**lc, 'tab': moved(limb_tab, 0, False, NW)}, lc['tav'], lc['wts']),
+                           rtol=100 * rtol, atol=0.0)
+    with pytest.raises(ValueError, match='shift'):
+        _limb_ffi({**lc, 'tab': limb_tab}, lc['tav'], lc['wts'], shift=(shift[0], shift[1], pad))
+    with pytest.raises(ValueError, match='shift'):
+        _column_ffi({**cc, 'tab': (*cc['tab'][:3], column_tab)}, cc['dl'], cc['ts'],
+                    shift=(shift[0][..., :-1], shift[1][..., :-1], pad))
+
+
 def test_limb_ffi_with_every_input_batched(limb_case):
     """Checks vmap with each sample's own brackets, temperatures, crossings and areas as jit arguments (so each
     uses its own rows of the table), against the eager kernel on each."""

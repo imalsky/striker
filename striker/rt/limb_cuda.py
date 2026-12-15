@@ -2,11 +2,12 @@
 
 Transit3D.limb_emission's path on a GPU for float32, the log blend and no
 clouds, deck or Doppler; sums_ffi also takes a gray kappa per pair (the
-retrieval models' deck). NVRTC compiles the kernels at first use; the CUDA
-driver launches them in JAX's context, on JAX's device arrays. Two ways in:
-LimbKernel launches eagerly for one model, with its crossing layout built
-once; sums_ffi runs inside jax.jit and jax.vmap (XLA custom calls, rt/_ffi.py)
-with every input, the layout included, an operand of the call.
+retrieval models' deck) and Doppler shifts of the crossings' cells. NVRTC
+compiles the kernels at first use; the CUDA driver launches them in JAX's
+context, on JAX's device arrays. Two ways in: LimbKernel launches eagerly
+for one model, with its crossing layout built once; sums_ffi runs inside
+jax.jit and jax.vmap (XLA custom calls, rt/_ffi.py) with every input, the
+layout included, an operand of the call.
 """
 import contextlib
 import ctypes
@@ -24,9 +25,11 @@ __all__ = ['supported', 'LimbKernel', 'sums_ffi', 'Unsupported', 'release']
 _SOURCE = _cuda.KERNELS / 'limb_emission.cu'
 _NAMES = ('limb_stencils', 'limb_compact', 'limb_pack', 'limb_partial',
           'limb_reduce')
-# The kernel file's kWidth, kSlots and kWave.
+# The kernel file's kWidth, kSlots, kMaxSlots (the slots with Doppler shifts)
+# and kWave.
 _WIDTH = 4
 _SLOTS = 16
+_MAX_SLOTS = 32
 _WAVE = 16
 # Rays per block of limb_partial.
 _THREADS = 128
@@ -60,7 +63,8 @@ def supported(model, clouds, deck, return_rays, table):
             np.dtype(model.dtype) == np.float32 and _cuda.nvrtc_available())
 
 
-_Layout, _Stencils, _Cells = (_cuda.pointers(n) for n in (3, 5, 6))
+_Layout, _Stencils, _Cells, _Shifts = (_cuda.pointers(n)
+                                       for n in (3, 5, 6, 2))
 
 
 @jax.jit
@@ -92,12 +96,13 @@ class _Plan:
         return self.n_steps * self.n_rays
 
 
-def _plan(first, nl, nt):
+def _plan(first, nl, nt, n_slots=_SLOTS):
     """The _Plan of a layout of nl latitudes and nt levels.
 
     Args:
         first: (nf, nt + 1) bool, which crossings are a folded row's first
             ray's (Transit3D._limb_geometry).
+        n_slots: Slots the kernels keep per crossing.
 
     Raises:
         ValueError: If first is not (ceil(nt / 2), nt + 1).
@@ -137,10 +142,10 @@ def _plan(first, nl, nt):
     ray_of, col = np.nonzero(mine)
     pair = ray_l2 * nf + ray_f
     order[ray_of, rank[ray_of, col]] = crossings[pair][ray_of, col]
-    if n_steps * n_rays * _SLOTS > _INT32_MAX:
+    if n_steps * n_rays * n_slots > _INT32_MAX:
         raise Unsupported(
             f'{n_steps * n_rays} limb crossings, over the '
-            f'{_INT32_MAX // _SLOTS} the kernels\' int indices can address: '
+            f'{_INT32_MAX // n_slots} the kernels\' int indices can address: '
             'use fewer latitudes or levels')
     return _Plan(n_rows, n_rays, n_steps,
                  np.ascontiguousarray(order.T, np.int32),
@@ -191,6 +196,14 @@ def _ordered_layout(idx, wts, area2, plan):
     area = jnp.asarray(area2, jnp.float64).reshape(-1, 2)[plan.pair, plan.side]
     return (idx[plan.order].astype(jnp.int32), what[plan.order],
             wsum[plan.order], area)
+
+
+def _ordered(values, plan, dtype):
+    """(n_rows, <= 4) values of the crossings' cells in the kernels' order,
+    (steps, rays, 4) in dtype: 0 for a missing cell and an empty crossing."""
+    values = jnp.asarray(values, dtype)
+    values = jnp.pad(values, ((0, 1), (0, _WIDTH - values.shape[1])))
+    return values[plan.order]
 
 
 @jax.jit
@@ -329,11 +342,14 @@ class LimbKernel:
             launch('limb_stencils', (-(-n_x // _STENCIL_THREADS), 1),
                    _STENCIL_THREADS, 0, [
                        self.layout,
-                       _Cells(*(ptr(c) for c in cells)), self.stencils,
+                       _Cells(*(ptr(c) for c in cells)),
+                       _Shifts(0, 0),  # no Doppler shifts: pad 0
+                       self.stencils,
                        ptr(self.used),
                        i32(n_x),
                        i32(self.n_rays),
-                       i32(n_p)
+                       i32(n_p),
+                       i32(0)
                    ])
             launch('limb_compact', (1, 1), 1, 0, [
                 ptr(self.used),
@@ -351,6 +367,7 @@ class LimbKernel:
                        ptr(self.slots),
                        i32(n_x),
                        i32(self.n_rays),
+                       i32(0),
                        i32(0)
                    ])
             n_used = int(self.n_used.read(np.zeros(1, np.int32))[0])
@@ -379,7 +396,8 @@ class LimbKernel:
                        i32(self.n_rays),
                        i32(nw),
                        i32(nw_pad),
-                       i32(n_used)
+                       i32(n_used),
+                       i32(0)
                    ])
             launch('limb_reduce', (-(-nw // _REDUCE_THREADS), 1),
                    _REDUCE_THREADS, 0, [ptr(self.partial),
@@ -398,15 +416,15 @@ def _f32(*shape):
 
 
 def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
-             max_table_rows=None, gray=None):
+             max_table_rows=None, gray=None, shift=None):
     """The limb sums at every wavelength, as XLA custom calls: usable inside
     jax.jit, jax.vmap and jax.lax.map, with every input an operand.
 
     The same kernels as LimbKernel.sums on the same arrays: the results
     agree bit for bit, under jit too, when the crossing layout is the
-    model's. Each call
-    allocates its stencils (about 300 bytes per crossing, per vmapped
-    sample). The first call of the process builds the FFI launcher (rt/_ffi).
+    model's. Each call allocates its stencils (about 300 bytes per crossing,
+    per vmapped sample; twice that with Doppler shifts). The first call of
+    the process builds the FFI launcher (rt/_ffi).
 
     Device limit: the kernels are loaded on the table's device. Under jit,
     vmap or lax.map the table is a tracer, which names no device, so they
@@ -423,7 +441,9 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     else can signal it in jit).
 
     Args:
-        tab: (nT, nP, nw_pad) float32 log10 kappa table on the device.
+        tab: (nT, nP, nw_pad) float32 log10 kappa table on the device; with
+            shift, nw_pad is at least nw + 2 pad and wavelength i is at
+            pixel i + pad (TableOpacity.pad).
         prep: TableOpacity.prepare of the pairs: (m, w_temp, q, w_pres,
             shift) arrays of the same shape.
         tav: The pairs' temperatures [K], as many as prep's cells.
@@ -444,6 +464,13 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             a crossing's cells add theirs, weighted by their path lengths,
             to its optical depth (a gray cloud deck, as _limb_kernel's
             linear term).
+        shift: None, or (pixel, fraction, pad), the Doppler shifts of the
+            crossings' cells: at wavelength i a cell's ln kappa is (1 -
+            fraction) times the table's at i + pixel plus fraction times
+            that at i + pixel + 1. pixel is idx's shape, int, clipped to
+            [-pad, pad - 1] as fast_transit.doppler_rows clips it; fraction
+            is idx's shape, float32; pad is the int count of pixels the
+            table is padded by on each side.
 
     Returns:
         (nw,) float64 sum over the limb rays of I * (projected area) /
@@ -455,15 +482,18 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             many crossings for the kernels' int indices.
         ValueError: If an argument does not fit the others.
     """
+    pad = 0 if shift is None else int(shift[2])
+    n_slots = _SLOTS if shift is None else _MAX_SLOTS
     n_t, n_p, nw_pad = tab.shape
     nw, n_nodes = pref.shape[0], n_t * n_p
     for name, x in (('tab', tab), ('pref', pref), ('x0', x0)):
         if x.dtype != jnp.float32:
             raise ValueError(f'{name} must be float32; it is {x.dtype}')
-    if x0.shape != pref.shape or pref.ndim != 1 or nw_pad < nw:
+    if x0.shape != pref.shape or pref.ndim != 1 or nw_pad < nw + 2 * pad:
         raise ValueError(f'tab {tab.shape}, pref {pref.shape} and x0 '
                          f'{x0.shape} must be (nT, nP, nw_pad), (nw,) and '
-                         '(nw,) with nw <= nw_pad')
+                         f'(nw,) with nw + {2 * pad} (the Doppler padding) '
+                         '<= nw_pad')
     if not jax.config.jax_enable_x64:
         raise ValueError('sums_ffi needs float64 (areas, weights): enable '
                          'jax_enable_x64, as importing striker does')
@@ -478,7 +508,7 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             'the limb kernels need NVRTC and a table on one GPU; the table '
             f'is on {device or "several devices"}')
     mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
-    smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS)
+    smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS, pad)
     if smem > mod.max_dynamic_shared('limb_partial'):
         raise Unsupported(
             f'{max_rows} table rows need {smem} bytes of shared memory, over '
@@ -488,10 +518,21 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     mod.allow_shared('limb_partial', smem)
 
     nl = area2.shape[0]
-    plan = _plan(first, nl, first.shape[1] - 1)
+    plan = _plan(first, nl, first.shape[1] - 1, n_slots)
     n_steps, n_rays, n_x = plan.n_steps, plan.n_rays, plan.n_x
     cell, what, wsum, area = _ordered_layout(idx, wts, area2, plan)
     cells = _cell_arrays(prep, tav)
+    # (Not read without shifts.)
+    pixel, fraction = jnp.zeros(1, jnp.int32), jnp.zeros(1, jnp.float32)
+    if shift is not None:
+        pixel, fraction = (jnp.asarray(x) for x in shift[:2])
+        if not (pixel.shape == fraction.shape == jnp.shape(idx) and pad > 0):
+            raise ValueError(
+                f'shift is (pixel {pixel.shape}, fraction {fraction.shape}, '
+                f'pad {pad}); it must have the shape of idx, '
+                f'{jnp.shape(idx)}, and a pad of at least 1')
+        pixel = _ordered(jnp.clip(pixel, -pad, pad - 1), plan, jnp.int32)
+        fraction = _ordered(fraction, plan, jnp.float32)
     if gray is None:
         gray_depth = jnp.zeros(1, jnp.float32)  # not read
     elif jnp.shape(gray) != prep[0].shape:
@@ -507,7 +548,8 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     # turns the skip off: inf x 0 is NaN, which never compares as small. Then
     # an inf or NaN behind an opaque crossing reaches the sums, as on the XLA
     # path.
-    b_max = _b_bound(cells[5], pref, x0, (*cells[2:5], wts, gray_depth))
+    b_max = _b_bound(cells[5], pref, x0,
+                     (*cells[2:5], wts, gray_depth, fraction))
     fn = mod.fn
     blocks_x = -(-n_x // _STENCIL_THREADS)
 
@@ -515,27 +557,27 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     # and slots it uses.
     count, node, weight, offset, inv_temp, used = _ffi.launch(
         fn['limb_stencils'], (blocks_x,), (_STENCIL_THREADS,),
-        (cell, what, wsum, *cells),
-        (_i32(n_steps, n_rays), _i32(n_steps, _SLOTS, n_rays),
-         _f32(n_steps, _SLOTS, n_rays), _f32(n_steps, n_rays),
+        (cell, what, wsum, *cells, pixel, fraction),
+        (_i32(n_steps, n_rays), _i32(n_steps, n_slots, n_rays),
+         _f32(n_steps, n_slots, n_rays), _f32(n_steps, n_rays),
          _f32(n_steps, n_rays), _i32(n_nodes)),
-        scalars=(n_x, n_rays, n_p), zero_outputs=True)
+        scalars=(n_x, n_rays, n_p, pad), zero_outputs=True)
     remap, rows, n_used = _ffi.launch(
         fn['limb_compact'], (1,), (1,), (used,),
         (_i32(n_nodes), _i32(n_nodes), _i32(1)), scalars=(n_nodes,))
     heads, slots = _ffi.launch(
         fn['limb_pack'], (blocks_x,), (_STENCIL_THREADS,),
         (count, node, weight, offset, inv_temp, gray_depth, remap),
-        (_i32(n_steps, n_rays, 4), _i32(n_steps, _SLOTS, n_rays, 2)),
-        scalars=(n_x, n_rays, int(gray is not None)))
+        (_i32(n_steps, n_rays, 4), _i32(n_steps, n_slots, n_rays, 2)),
+        scalars=(n_x, n_rays, int(gray is not None), pad))
     blocks = -(-n_rays // _THREADS)
     partial, = _ffi.launch(
         fn['limb_partial'], (-(-nw // _WAVE), blocks), (_THREADS,),
         (tab, rows, heads, slots, plan.steps, area, pref, x0, b_max, n_used),
         (jax.ShapeDtypeStruct((blocks, nw), jnp.float64),),
-        scalars=(n_rays, nw, nw_pad, max_rows), shared_bytes=smem,
-        shared_count=(n_used, _cuda.tile_row_bytes(_WAVE),
-                      _cuda.tile_bytes(0, _WAVE, _THREADS)))
+        scalars=(n_rays, nw, nw_pad, max_rows, pad), shared_bytes=smem,
+        shared_count=(n_used, _cuda.tile_row_bytes(_WAVE, pad),
+                      _cuda.tile_bytes(0, _WAVE, _THREADS, pad)))
     total, = _ffi.launch(
         fn['limb_reduce'], (-(-nw // _REDUCE_THREADS),), (_REDUCE_THREADS,),
         (partial,), (jax.ShapeDtypeStruct((nw,), jnp.float64),),

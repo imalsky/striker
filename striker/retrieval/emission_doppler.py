@@ -136,12 +136,26 @@ class DopplerShifts:
         return (pixels(disc, self.dlnlam),
                 [pixels(v, self.dlnlam).astype(dtype) for v in limb], over)
 
-    def read_disc_rows(self, ln_kappa, shift, n):
-        """Reads each cell's ln kappa at its own shift, as the forward disc.
+    def disc_blend(self, shift):
+        """Splits the disc's shifts into a pixel and the next pixel's weight.
 
         The forward disc interpolates between the two table pixels linearly
         in wavelength (lookup_kappa), not in pixels as the limb does, so the
         fraction of a pixel is converted to the wavelength's.
+
+        Args:
+          shift: Shifts [pixels], any shape.
+
+        Returns:
+          (pixel, weight): the int32 floor of the shift, and the weight of
+          pixel + 1 in the cell's ln kappa (pixel has the rest).
+        """
+        pixel, fraction = split_shift(shift)
+        return pixel, (jnp.expm1(fraction * self.dlnlam) /
+                       np.expm1(self.dlnlam))
+
+    def read_disc_rows(self, ln_kappa, shift, n):
+        """Reads each cell's ln kappa at its own shift, as the forward disc.
 
         Args:
           ln_kappa: (nlat, ncol, nlev, n + 2 pad) ln kappa of a wavelength
@@ -152,8 +166,7 @@ class DopplerShifts:
         Returns:
           (nlat, ncol, nlev, n) ln kappa.
         """
-        pixel, fraction = split_shift(shift.reshape(-1))
-        weight = jnp.expm1(fraction * self.dlnlam) / np.expm1(self.dlnlam)
+        pixel, weight = self.disc_blend(shift.reshape(-1))
         rows = ln_kappa.reshape(-1, n + 2 * self.pad)
         shifted = fast_transit.doppler_rows(rows, pixel, weight, self.pad, n)
         return shifted.reshape(shift.shape + (n,))

@@ -80,13 +80,13 @@ Retrieval models
 ``Emission3D`` runs its disc and limb as CUDA kernels when all of these hold:
 
 - the provider is a float32 ``TableOpacity`` and its table is on a GPU;
-- the model has no clouds, and ``doppler`` is off;
+- the model has no clouds;
 - NVRTC is importable, the launcher builds, and the table-row budget fits in
   a block's shared memory (see "When a kernel cannot run").
 
 ``Emission3D`` decides this when it is built (``uses_kernels``). A call to
 ``model`` with ``abundances`` takes the JAX path. A gray deck
-(``cloud_top_pa``) runs in the kernels.
+(``cloud_top_pa``) and Doppler shifts run in the kernels.
 
 The section "CUDA kernels" of :doc:`retrievals` says which models and calls
 take the JAX path instead, and how the kernels' shared memory is sized: each
@@ -137,8 +137,8 @@ Forward emission:
 
 ``Emission3D``:
 
-- A model that has a float32 ``TableOpacity`` on a GPU, no clouds and no
-  Doppler, but cannot use the kernels, logs why once and runs the JAX path.
+- A model that has a float32 ``TableOpacity`` on a GPU and no clouds, but
+  cannot use the kernels, logs why once and runs the JAX path.
   The causes include a missing NVRTC, a table-row budget that does not fit
   in shared memory, a limb with more crossings than the kernels can index,
   and a launcher that cannot be built or loaded (no ``g++``, no ``jaxlib``

@@ -23,7 +23,7 @@ from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
 from striker.retrieval.grid import Grid
 from striker.retrieval.settings import DopplerSettings, Starlight
-from striker.rt import _cuda, fast_transit, two_stream
+from striker.rt import fast_transit, two_stream
 from striker.rt import emission as forward_emission
 from striker.utils import constants
 
@@ -377,30 +377,11 @@ def test_construction_refuses_what_it_cannot_shift(atm, opac):
     # Without Doppler the winds are not read.
     _model(atm, opac).model(bad)
     # The kernels cannot be switched on for a model that has none (here:
-    # float64, no GPU table, Doppler on); switching them off is always fine.
+    # float64); switching them off is always fine.
     with pytest.raises(ValueError, match='uses_kernels cannot be set'):
         model.uses_kernels = True
     model.uses_kernels = False
     assert not model.uses_kernels
-
-
-@pytest.mark.skipif(jax.default_backend() != 'gpu',
-                    reason='the kernel path needs a GPU')
-def test_a_model_with_doppler_takes_the_jax_path(atm, opac):
-    """A float32 table on a GPU runs the CUDA kernels without Doppler shifts,
-    and the plain-JAX path with them."""
-    # Every 50th temperature and a temperature range, so that the rows a call
-    # uses fit a block's shared memory.
-    coarse = table.OpacityTable(opac.temperatures[::50], opac.pressures,
-                                opac.lambdas,
-                                opac.log10_kappa[::50])
-    still = _model(atm, coarse, dtype=np.float32,
-                   temperature_range=(800.0, 2100.0))
-    moving = _model(atm, coarse, dtype=np.float32, doppler=_doppler())
-    assert still.uses_kernels == _cuda.nvrtc_available()
-    assert not moving.uses_kernels
-    res = moving.model(_state(atm, np.float32))
-    assert np.all(np.isfinite(np.asarray(res.fp_fs_ppm)))
 
 
 def test_doppler_with_clouds_and_reflected_light_matches_forward(

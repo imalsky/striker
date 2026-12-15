@@ -1,8 +1,9 @@
 """The CUDA kernels of Emission3D's GPU path, on a call's own geometry.
 
-For a float32 TableOpacity on a GPU, without Doppler shifts, the disc's column
-solve (rt.column_cuda.flux_ffi) and the limb's ray sums (rt.limb_cuda.sums_ffi)
-run as XLA custom calls in place of plain JAX. The kernels are not
+For a float32 TableOpacity on a GPU, the disc's column solve
+(rt.column_cuda.flux_ffi) and the limb's ray sums (rt.limb_cuda.sums_ffi) run
+as XLA custom calls in place of plain JAX, with a gray deck and with Doppler
+shifts too. The kernels are not
 differentiable: Emission3D takes the gradient from its plain-JAX path. Each
 launch's shared memory is sized for the table rows the call uses, up to a
 limit that must fit in a block: row_budget computes it from the temperature
@@ -14,6 +15,7 @@ import numpy as np
 from jax import lax
 
 from striker.opacity import lookup as opacity_lookup
+from striker.retrieval import emission_doppler
 from striker.rt import column_cuda, limb_cuda
 from striker.utils import constants
 
@@ -86,14 +88,15 @@ def temperature_outside_range(temperature, temperature_range):
 
 
 def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows,
-              sampled=None, deck=None):
+              sampled=None, deck=None, shifts=None):
     """Computes the thermal flux of the visible disc at each phase.
 
     Args:
       prep: TableOpacity.prepare of the cells, each (nlat, nlon, nlev).
       temperature: (nlat, nlon, nlev) [K], float32.
       tab: (T nodes, log10 P nodes, wavelengths [m] (nw_pad,), padded log10
-        kappa table (nT, nP, nw_pad)); only the last two are read.
+        kappa table (nT, nP, nw_pad)); only the last two are read. With
+        shifts the table has their pad more pixels on each side.
       per_phase: (columns (nphase, ncol) int, path (nphase, nlat, ncol,
         nlev) float32 line-of-sight lengths [m], weight (nphase, nlat, ncol),
         real (nphase, ncol), solid (nphase,)): the visible columns and
@@ -106,14 +109,20 @@ def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows,
         are then not read. Else None.
       deck: None, or (nlat, nlon, nlev) gray-cloud kappa [1/m] of the
         grid's cells.
+      shifts: None, or (the model's DopplerShifts, shift (nphase, nlat,
+        ncol, nlev) [pixels] of the visible cells): each cell's kappa is
+        read at its own shift, as emission_disc.Disc.flux reads it.
 
     Returns:
       (nphase, nw) float64 flux [W m^-2 Hz^-1], pi times the weighted mean
       intensity (the thermal flux of emission_disc.Disc.flux).
     """
+    doppler, pixels = (None, None) if shifts is None else shifts
 
     def phase_flux(x):
-        (columns, path, weight, real, solid), cells = x
+        (columns, path, weight, real, solid), cells, blend = x
+        if blend is not None:
+            blend = (*doppler.disc_blend(blend), doppler.pad)
         if cells is None:
             brackets = tuple(a[:, columns] for a in prep)
             visible = temperature[:, columns]
@@ -127,20 +136,21 @@ def disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows,
                    (shift / constants.LN10)[..., None])
         flux = column_cuda.flux_ffi(bracket, path, visible, tab, weight, real,
                                     solid, max_table_rows=max_table_rows,
-                                    gray=gray)
+                                    gray=gray, shift=blend)
         return flux[:nw]
 
-    return lax.map(phase_flux, (per_phase, sampled))
+    return lax.map(phase_flux, (per_phase, sampled, pixels))
 
 
 def limb_sums(prep, temperature, table, planck, crossings, first, nw,
-              max_table_rows, deck=None):
+              max_table_rows, deck=None, shifts=None):
     """Sums the limb rays' emission at each phase.
 
     Args:
       prep: As disc_flux's.
       temperature: As disc_flux's.
-      table: (nT, nP, nw_pad) padded log10 kappa table, float32.
+      table: (nT, nP, nw_pad) padded log10 kappa table, float32; with
+        shifts it has their pad more pixels on each side.
       planck: (pref, x0): (nw,) float32 2 h nu^3 / c^2 and h nu / k [K]
         (fast_transit.limb_planck_factors).
       crossings: (idx (nphase, n_rows, width) int, wts (nphase, n_rows, width)
@@ -151,16 +161,23 @@ def limb_sums(prep, temperature, table, planck, crossings, first, nw,
       nw: Number of wavelengths.
       max_table_rows: Most table rows a phase's crossings may use, or None.
       deck: As disc_flux's.
+      shifts: None, or (pad, shift (nphase, n_rows, width) [pixels] of the
+        crossings' cells): each cell's kappa is read at its own shift, as
+        emission_limb.Limb.sums reads it.
 
     Returns:
       (nphase, nw) float64 sums of I * area / r_star^2 [W m^-2 Hz^-1 sr^-1].
     """
     idx, wts, area2 = crossings
+    pad, pixels = (None, None) if shifts is None else shifts
 
     def phase_sums(x):
+        shift = x[2]
+        if shift is not None:
+            shift = (*emission_doppler.split_shift(shift), pad)
         return limb_cuda.sums_ffi(table, prep, temperature, *planck, x[0],
                                   x[1], area2, first,
                                   max_table_rows=max_table_rows,
-                                  gray=deck)[:nw]
+                                  gray=deck, shift=shift)[:nw]
 
-    return lax.map(phase_sums, (idx, wts))
+    return lax.map(phase_sums, (idx, wts, pixels))
