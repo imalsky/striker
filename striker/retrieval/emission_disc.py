@@ -27,8 +27,9 @@ __all__ = ['DISC_BATCH', 'Disc', 'DiscCells', 'RaySamples', 'Scattering',
            'VisibleColumns', 'visible_columns']
 
 M_PER_UM = 1e-6
-# Wavelengths the disc's thermal solve takes together (lax.map's batch_size).
-# 1 is what the forward code uses on a CPU: the solve is memory-bound there.
+# Wavelengths the disc's clear thermal solve takes together (lax.map's
+# batch_size). 1 is what the forward code uses on a CPU: the solve is
+# memory-bound there.
 DISC_BATCH = 1
 # Slant sampling refuses latitude rows closer to a pole than this [deg]: at a
 # pole the ray's latitude and longitude have no finite slope in the radii at
@@ -435,10 +436,13 @@ class Disc:
                         solve_q, wl, phase, incident_q, mu_0_q,
                         scattering.star, scattering.options)
 
+                # As the forward code: one wavelength at a time on a CPU,
+                # where the solve is memory-bound, and together on a GPU
+                # (the model's chunk counts the solve's arrays there).
                 thermal, reflected = lax.map(
                     wavelength_intensity,
                     (kappa_q, wavelength, jnp.arange(n)),
-                    batch_size=DISC_BATCH)
+                    batch_size=1 if jax.default_backend() == 'cpu' else n)
                 return (forward.visible_flux(thermal, weight, real, solid),
                         forward.visible_flux(reflected, weight, real, solid)
                         if scattering.options.reflected else None)

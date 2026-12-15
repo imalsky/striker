@@ -471,7 +471,10 @@ serves the disc and the limb. ``chunk`` is the number of wavelengths per
 batch. By default it is the most wavelengths that fit a quarter of
 ``WORKING_MEMORY_GB``, by an estimate. The estimate is an upper bound of the
 memory of the compiled program. With Doppler shifts, the 2 ``pad`` padding
-pixels of a batch count against the budget. A value that you give is also
+pixels of a batch count against the budget. With clouds on a GPU, the arrays
+of the disc's float64 solve count too, so the batch is smaller (8 wavelengths
+in place of 18 on a 48 × 96 × 60 grid, 5 with starlight). A value that you
+give is also
 replaced by an equal-sized split: with 49 wavelengths, ``chunk=47`` gives two
 batches of 25, not one of 47 and one of 2. The results do not change.
 
@@ -521,8 +524,13 @@ one. The clouds act in two ways.
 
 - **Disc.** Their extinction adds to the gas's, and the mixture's
   single-scattering albedo and asymmetry go to the forward code's two-stream
-  solve (``rt.emission.scattering_solve``), one wavelength at a time. With
-  clouds the solve is in float64, whatever ``dtype``, as in the forward code.
+  solve (``rt.emission.scattering_solve``): one wavelength at a time on a
+  CPU, and a batch's wavelengths together on a GPU, as the forward code
+  does. With clouds the solve is in float64, whatever ``dtype``, as in the
+  forward code. That solve sets the time of a call with clouds: about 11 s
+  on an RTX 6000 Ada at 31,783 wavelengths (21 s with starlight), against
+  0.06 s clear. Those cards run float64 at about 1/64 of their float32
+  speed.
   The asymmetry is weighted by scattering or by extinction, as the
   ``asymmetry_weighting`` of the ``RMClouds`` says.
 - **Limb.** Only their extinction counts, added to the gas's linearly, as in

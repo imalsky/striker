@@ -324,8 +324,7 @@ class Emission3D:
                 ]))
             on_columns = jnp.asarray(
                 np.stack([incident[:, index] for index in columns.index]))
-        options = forward.Options(batch_size=emission_disc.DISC_BATCH,
-                                  reflected=reflected,
+        options = forward.Options(reflected=reflected,
                                   g0_weighting=self.clouds.asymmetry_weighting,
                                   delta_eddington=bool(delta_eddington))
         return emission_disc.Scattering(options,
@@ -341,7 +340,11 @@ class Emission3D:
         clouds; measured at 0.35 to 0.45 of it here, in float32 and float64,
         with and without clouds and reflected light). The two parts run one
         after the other, so the sum is an upper bound. The clouds' solve of
-        the disc takes one wavelength at a time, so it adds no slope.
+        the disc takes one wavelength at a time on a CPU, so it adds no
+        slope there. On a GPU it takes the chunk's wavelengths together: the
+        forward code's count of float64 arrays of the visible cells (with
+        the reflected system if there is starlight) is added. Measured on a
+        48 x 96 x 60 grid: 0.67 of that count without starlight, 1.03 with.
 
         The provider's tables are not counted. With slant sampling over
         more than one phase the batch's slice of them is a temporary too
@@ -352,8 +355,14 @@ class Emission3D:
         cells = self.nlat * self.nlon * self.nlev
         limb = fast_transit.limb_bytes_per_wavelength(
             *self._rows_shape, self.clouds is not None, self.pad > 0)
-        return self.dtype.itemsize * (_DISC_CELL_ARRAYS * cells +
-                                  limb // _LIMB_VALUE_BYTES)
+        solve = 0
+        if self.clouds is not None and jax.default_backend() != 'cpu':
+            arrays = (forward.SOLVE_ARRAYS_FULL if self.starlight is None else
+                      forward.SOLVE_ARRAYS_REFLECTED)
+            solve = (arrays * self.nlat * self.ncol * self.nlev *
+                     self.solve_dtype.itemsize)
+        return solve + self.dtype.itemsize * (_DISC_CELL_ARRAYS * cells +
+                                              limb // _LIMB_VALUE_BYTES)
 
     def _pick_chunk(self, chunk):
         """Returns chunk, or the most wavelengths that fit the budget.
