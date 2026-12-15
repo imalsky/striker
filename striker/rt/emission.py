@@ -35,6 +35,7 @@ import tqdm
 from striker.atmosphere import clouds as clouds_lib
 from striker.utils import checks
 from striker.utils import constants
+from striker.rt import _ffi
 from striker.rt import column_cuda
 from striker.rt import column_kernel
 from striker.rt import doppler as doppler_lib
@@ -446,8 +447,8 @@ def clear_model_cache():
     """Drops everything emission() keeps between calls.
 
     That is the transmission models, the device copies of the opacity
-    table, the table fingerprint memo, the last grid's geometry and the
-    last star flux.
+    table (the padded one too), the table fingerprint memo, the last grid's
+    geometry and the last star flux.
     """
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE.clear()
@@ -456,6 +457,7 @@ def clear_model_cache():
         _FINGERPRINT_MEMO.clear()
         _GRID_CACHE.clear()
         _STAR_CACHE.clear()
+        _PADDED_CACHE.clear()
 
 
 # The column solve's device copy of the opacity table, kept between calls
@@ -2104,6 +2106,147 @@ def _start_columns(temperature, temperature_solve, pressure, dl, tab, disc):
         temperature_solve, tab, *disc)
 
 
+# Line-of-sight speed [m/s] the kernel columns' padded table allows for at
+# least. Slower winds then all give one padding, so a change of winds
+# compiles nothing new and pads no new table.
+KERNEL_VMAX = 30e3
+# The last padded table of _padded_table: (the table, its padding, the
+# padded copy).
+_PADDED_CACHE = {}
+
+
+def _padded_table(table, pad):
+    """The log10 kappa table with pad more pixels on each side, repeating
+    its edge (as fast_transit.TableOpacity.pad), on the device. The last
+    one is kept (see clear_model_cache), if MODEL_CACHE_SIZE > 0."""
+    with _MODEL_CACHE_LOCK:
+        hit = _PADDED_CACHE.get('last')
+    if hit is not None and hit[0] is table and hit[1] == pad:
+        return hit[2]
+    padded = jnp.pad(table, ((0, 0), (0, 0), (pad, pad)), mode='edge')
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            _PADDED_CACHE['last'] = (table, pad, padded)
+    return padded
+
+
+def _gray_absorbers(clouds):
+    """Sums the clouds' extinction per cell, if they are gray absorbers.
+
+    Args:
+        clouds: A Setup's CloudArrays.
+
+    Returns:
+        (nlat, ncol, ntau) float32 kappa [1/m], or None if a cloud scatters
+        or its extinction changes with wavelength: such clouds need the
+        scattering solve.
+    """
+    ext = np.asarray(clouds.ext)
+    scatters = [
+        np.any(np.asarray(albedo) > 0) and np.any(np.asarray(scale) > 0)
+        for albedo, scale in zip(clouds.albedo, clouds.albedo_scale)
+    ]
+    if any(scatters) or np.any(ext != ext[..., :1]):
+        return None
+    cloud = np.arange(ext.shape[0]).reshape(-1, 1, 1, 1)
+    kappa = np.asarray(clouds.fields) * ext[cloud, np.asarray(clouds.bins), 0]
+    return kappa.sum(0).astype(np.float32)
+
+
+@functools.partial(jax.jit,
+                   static_argnames=('dlnlam', 'pad', 'max_table_rows'))
+def _ffi_fluxes(temperature, pressure, dl, tab, disc, gray, v_los, dlnlam, *,
+                pad, max_table_rows):
+    """The disc's thermal flux at every wavelength by column_cuda.flux_ffi.
+
+    Args:
+        temperature: (nlat, ncol, ntau) float32 cell temperatures [K].
+        pressure: The cells' pressures [Pa].
+        dl: The cells' path lengths toward the observer [m].
+        tab: The opacity table (Setup.tab); with v_los its log10 kappa is
+            padded by pad pixels on each side (_padded_table).
+        disc: _visible_disc(st).
+        gray: None, or the cells' gray kappa [1/m] (_gray_absorbers).
+        v_los: None, or the cells' line-of-sight speeds [m/s].
+        dlnlam: The wavelength grid's ln-uniform step, a float (read with
+            v_los).
+        pad: The table's padding [pixels], 0 without v_los.
+        max_table_rows: column_cuda.row_limit of the table.
+
+    Returns:
+        (nw,) float64 thermal flux [W m^-2 Hz^-1]; NaN at every wavelength
+        if the cells use more than max_table_rows table rows.
+    """
+    shift = None
+    if v_los is not None:
+        # Each cell reads the table at its own shift, linearly in wavelength
+        # between two pixels, as lookup_kappa does at the shifted wavelength.
+        pixel, fraction = doppler_lib.split_shift(
+            doppler_lib.pixel_shift(v_los, dlnlam))
+        shift = (pixel, doppler_lib.wavelength_weight(fraction, dlnlam), pad)
+    return column_cuda.flux_ffi(
+        _pair_lookup(temperature, pressure, tab[0], tab[1]), dl, temperature,
+        tab, *disc, max_table_rows=max_table_rows, gray=gray, shift=shift)
+
+
+def _kernel_columns(st, dl):
+    """Solves the disc's columns with the CUDA kernels' gray and Doppler
+    features: columns with Doppler shifts, or with clouds that are gray
+    absorbers (an opaque deck with albedo 0).
+
+    Without scattering the column solve is thermal_pure_absorption, which
+    is what the kernels compute in float32 (the 'point' kernel solves such
+    clouds in float64 with the two-stream formulas: the same intensity to
+    rounding, and no reflected light).
+
+    Args:
+        st: A Setup with v_los or clouds.
+        dl: The cells' path lengths [m].
+
+    Returns:
+        (nw,) thermal flux, or None if the kernels cannot do these columns
+        (then the 'point' kernel does): the full solve was asked for, a
+        cloud scatters or is not gray, the table is not float32 on a GPU or
+        not ln-uniform with Doppler; or, counted in _FALLBACKS and warned
+        about, the table rows do not fit a block's shared memory or the
+        kernels' launcher cannot be built (rt/_ffi).
+    """
+    if st.opts.full_solve or not column_cuda.supported(st.T, st.tab[3]):
+        return None
+    gray = None if st.clouds is None else _gray_absorbers(st.clouds)
+    if st.clouds is not None and gray is None:
+        return None
+    tab, pad, dlnlam = st.tab, 0, 0.0
+    if st.v_los is not None:
+        if (fast_transit.ln_uniform_deviation(st.wl) >
+                fast_transit.LN_UNIFORM_TOLERANCE):
+            return None
+        dlnlam = float(np.log(st.wl[-1] / st.wl[0]) / (st.wl.size - 1))
+        fastest = max(KERNEL_VMAX, float(jnp.abs(st.v_los).max()))
+        pad = fast_transit.doppler_pad(fastest, dlnlam)
+        tab = [*st.tab[:3], _padded_table(st.tab[3], pad)]
+    try:
+        rows = column_cuda.row_limit(tab[3], pad)
+        thermal = np.asarray(
+            _ffi_fluxes(st.T, st.P, dl, tab, _visible_disc(st), gray,
+                        st.v_los, dlnlam, pad=pad, max_table_rows=rows))
+        if not np.all(np.isnan(thermal)):
+            return thermal
+        reason = (f'the columns use more than the {rows} table rows a '
+                  'block\'s shared memory holds (or every flux is NaN)')
+    except (column_cuda.Unsupported, _ffi.FFIError) as err:
+        reason = str(err)
+    _FALLBACKS['column_cuda.flux_ffi'] += 1
+    n_calls = _FALLBACKS['column_cuda.flux_ffi']
+    log.warn_once(_logger,
+                  '%s; the columns ran on a slower path instead, %d calls '
+                  'so far',
+                  reason,
+                  n_calls,
+                  key=('column_cuda.flux_ffi', log.magnitude(n_calls, 10.0)))
+    return None
+
+
 def _same_arguments(a, b):
     """Whether two _r_emit arguments are the same: the same objects, equal
     strings or numbers, or lists, tuples and dicts of those."""
@@ -2432,7 +2575,15 @@ def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
         if progress is not None:
             progress.update(n)
 
-    if choose_kernel(st, idx) == 'block':
+    kernel = choose_kernel(st, idx)
+    if (kernel == 'point' and by is None and
+            np.array_equal(idx, np.arange(nw))):
+        thermal = _kernel_columns(st, dl)
+        if thermal is not None:
+            if progress is not None:
+                progress.update(nw)
+            return thermal, np.zeros(nw), None, None
+    if kernel == 'block':
         n = min(BLOCK, nw)
         # Fixed-size blocks: the last one ends at the table's end.
         starts = np.arange(0, nw, n)

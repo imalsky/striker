@@ -21,7 +21,8 @@ from jax.custom_derivatives import SymbolicZero
 from striker.rt import _cuda, _ffi, two_stream
 from striker.utils import constants
 
-__all__ = ['supported', 'start', 'flux_ffi', 'Unsupported', 'Pending']
+__all__ = ['supported', 'start', 'flux_ffi', 'row_limit', 'Unsupported',
+           'Pending']
 
 _SOURCE = _cuda.KERNELS / 'column_emission.cu'
 _NAMES = ('column_partial', 'column_partial_shifted', 'column_reduce',
@@ -371,6 +372,53 @@ def _disc_sums(call):
     return sums_vjp
 
 
+def _block_room(table, shifted):
+    """The kernels of a flux_ffi call and their blocks' shared memory.
+
+    Args:
+        table: The log10 kappa table the kernels will read.
+        shifted: Whether the call has Doppler shifts.
+
+    Returns:
+        (the loaded module, the names of the call's sum and adjoint kernels,
+        the dynamic shared memory a block of either has, bytes).
+
+    Raises:
+        Unsupported: If the table is not on one GPU or NVRTC is missing.
+    """
+    device = _cuda.device_of(table)
+    if (device is None or device.platform != 'gpu' or
+            not _cuda.nvrtc_available()):
+        raise Unsupported(
+            'the column kernels need NVRTC and a table on one GPU; the table '
+            f'is on {device or "several devices"}')
+    mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
+    kernels = [name + ('_shifted' if shifted else '')
+               for name in ('column_partial', 'column_adjoint')]
+    return mod, kernels, min(mod.max_dynamic_shared(k) for k in kernels)
+
+
+def row_limit(table, pad=0):
+    """Counts the table rows flux_ffi can stage in a block's shared memory.
+
+    Args:
+        table: The (nT, nP, nw + 2 pad) log10 kappa table the kernels will
+            read.
+        pad: Pixels the table is padded by on each side for Doppler shifts
+            (0: a call without shifts).
+
+    Returns:
+        The largest max_table_rows flux_ffi takes for this table, an int: at
+        most the table's rows.
+
+    Raises:
+        Unsupported: If the table is not on one GPU or NVRTC is missing.
+    """
+    room = _block_room(table, pad > 0)[2]
+    return min(table.shape[0] * table.shape[1],
+               room // _cuda.tile_row_bytes(_WAVE, pad))
+
+
 def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
              max_table_rows=None, gray=None, shift=None):
     """The thermal flux of the visible disc at every wavelength of the
@@ -458,17 +506,8 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
     if not 1 <= max_rows <= n_nodes:
         raise ValueError(f'max_table_rows is {max_table_rows}, must be in '
                          f'[1, {n_nodes}] (the table\'s rows)')
-    device = _cuda.device_of(tab[3])
-    if (device is None or device.platform != 'gpu' or
-            not _cuda.nvrtc_available()):
-        raise Unsupported(
-            'the column kernels need NVRTC and a table on one GPU; the table '
-            f'is on {device or "several devices"}')
-    mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
-    kernels = [name + ('' if shift is None else '_shifted')
-               for name in ('column_partial', 'column_adjoint')]
+    mod, kernels, room = _block_room(tab[3], shift is not None)
     smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS, pad)
-    room = min(mod.max_dynamic_shared(kernel) for kernel in kernels)
     if smem > room:
         raise Unsupported(
             f'{max_rows} table rows need {smem} bytes of shared memory, over '

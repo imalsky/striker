@@ -39,6 +39,25 @@ solve, and ``phase_curve`` adds a third:
    wavelengths. How: the opacity is looked up per wavelength, and shifted per
    cell with Doppler. The solve is ``thermal_pure_absorption`` without
    clouds, and the full ``two_stream`` with clouds or ``full_solve``.
+
+   Two of these cases run on the CUDA column kernels instead
+   (``column_cuda.flux_ffi``, the kernels ``Emission3D`` uses): Doppler
+   shifts, and clouds that are gray and do not scatter (an opaque deck with
+   albedo 0, the default of ``gray_deck``). Such clouds add a gray kappa to
+   each cell, and the solve is ``thermal_pure_absorption``: without
+   scattering it equals ``two_stream`` to rounding (1e-15 in float64), and
+   there is no reflected light. The conditions are those of the ``'block'``
+   path's CUDA kernels (float32 on a GPU, NVRTC, the total flux, every
+   wavelength, no ``full_solve``), and with Doppler a wavelength grid that is
+   ln-uniform to 0.01 pixel. With Doppler the kernels read a copy of the
+   table with a few more pixels on each side (for 30 km/s, or the fastest
+   line-of-sight speed if that is more).
+
+   These spectra differ from the ``'point'`` kernel's at float32 rounding:
+   up to 5e-7 of the largest flux against the float64 model on a test grid.
+   With Doppler the float32 ``'point'`` kernel itself is 1.3e-5 from the
+   float64 model there, because it shifts float32 wavelengths; the CUDA
+   kernels compute each cell's shift in float64.
 ``'phases'``
    When: ``phase_curve`` with ``slant_sampling=False`` and no clouds,
    Doppler, ``full_solve`` or ``return_columns`` (``slant_sampling`` is on by
@@ -66,8 +85,16 @@ The limb of forward emission (``emitting_radius='limb'``) is summed by
 - the opacity is a table (``TableOpacity``) on a GPU, and the model is
   float32;
 - ``kappa_blend`` is not ``'linear'``;
-- no clouds, no deck, no Doppler and no returned rays (``return_columns``);
+- no clouds as extinction and no returned rays (``return_columns``);
 - NVRTC is available.
+
+Doppler shifts and an opaque deck run in the same kernels, through
+``limb_cuda.sums_ffi``. The deck is the hard surface of the XLA path: it adds
+its optical depth to each crossing below its top, and a near-side crossing
+there emits at the temperature of the surface that the ray meets
+(``fast_transit.limb_surface``). On a test grid the limb sums are within
+1e-7 of the float64 XLA path's. A cloud that is not an opaque deck is
+extinction on the limb, and keeps the XLA path.
 
 Otherwise the XLA path runs. The kernels can also raise
 ``limb_cuda.Unsupported``: for example, the limb crossings exceed the kernels'
@@ -106,8 +133,9 @@ Requirements
   forward emission's ``'block'`` path uses the Pallas kernel, and
   ``Emission3D`` uses the JAX path.
 - ``g++`` on ``PATH``, only for the kernels that run inside ``jax.jit`` and
-  ``jax.vmap`` as XLA custom calls. ``Emission3D`` uses them. Forward
-  ``emission()`` does not.
+  ``jax.vmap`` as XLA custom calls. ``Emission3D`` uses them, and forward
+  ``emission()`` with Doppler shifts or a cloud deck. A clear forward call
+  does not.
 
 At first use of those kernels, striker compiles a small launcher
 (``striker/rt/kernels/ffi_launch.cc``) against the FFI headers of the
@@ -137,6 +165,12 @@ Forward emission:
   is for the process. The limb's count is for each model, but each of its
   messages shows once in a process: a second model's first such call is
   silent.
+- With Doppler shifts or a deck, the kernels stage the table rows a call
+  uses in a block's shared memory: at most 1487 rows without Doppler and
+  1011 with a padding of 4 pixels (RTX 6000 Ada). A call that uses more, or
+  a launcher that cannot be built, falls to the ``'point'`` kernel and the
+  XLA limb with the same kind of warning. A table with many temperature
+  nodes inside the atmosphere's range can reach that limit.
 
 ``Emission3D``:
 

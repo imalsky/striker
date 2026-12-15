@@ -22,7 +22,8 @@ from jax.custom_derivatives import SymbolicZero
 
 from striker.rt import _cuda, _ffi
 
-__all__ = ['supported', 'LimbKernel', 'sums_ffi', 'Unsupported', 'release']
+__all__ = ['supported', 'ffi_supported', 'LimbKernel', 'sums_ffi', 'row_limit',
+           'Unsupported', 'release']
 
 _SOURCE = _cuda.KERNELS / 'limb_emission.cu'
 _NAMES = ('limb_stencils', 'limb_compact', 'limb_pack', 'limb_partial',
@@ -39,6 +40,8 @@ _HEAD_ROWS = 3
 # The kernel file's 1 << kRefShift: a slot's table node and pixel share an
 # int with its reference slot (reverse mode), so nodes x pixels stay under it.
 _NODE_KEYS = 2**24
+# The kernels that stage table rows in dynamic shared memory.
+_SHARED_KERNELS = ('limb_partial', 'limb_adjoint')
 # Wavelength tiles a block of limb_adjoint sums in float32 before the groups
 # are summed in float64. More tiles: less memory (4 bytes per group, crossing
 # and row) and more rounding. Fewer than about 300 blocks leave the GPU idle.
@@ -72,6 +75,14 @@ def supported(model, clouds, deck, return_rays, table):
     return (_cuda.on_gpu(table) and
             clouds is None and deck is None and not return_rays and
             not model.doppler and model.kappa_blend != 'linear' and
+            np.dtype(model.dtype) == np.float32 and _cuda.nvrtc_available())
+
+
+def ffi_supported(model, clouds, return_rays, table):
+    """Whether sums_ffi runs for this limb_emission call: as supported, but
+    with Doppler shifts and an opaque deck too (LimbKernel has neither)."""
+    return (_cuda.on_gpu(table) and clouds is None and not return_rays and
+            model.kappa_blend != 'linear' and
             np.dtype(model.dtype) == np.float32 and _cuda.nvrtc_available())
 
 
@@ -445,6 +456,7 @@ class _Launch:
     has_gray: bool
     pad: int  # Doppler padding of the table, 0 without shifts
     smem: int  # the most dynamic shared memory of a block, bytes
+    has_surface: bool = False  # crossings that emit at a given temperature
 
     @property
     def n_slots(self):
@@ -459,7 +471,7 @@ class _Launch:
                 _cuda.tile_bytes(0, _WAVE, _THREADS, self.pad))
 
 
-def _packed(call, layout, cells, shifts, gray_depth, keep):
+def _packed(call, layout, cells, shifts, gray_depth, keep, surface_inv=None):
     """Packs the crossings for limb_partial and limb_adjoint: limb_stencils,
     limb_compact and limb_pack.
 
@@ -471,6 +483,8 @@ def _packed(call, layout, cells, shifts, gray_depth, keep):
         gray_depth: The crossings' gray optical depths.
         keep: Whether a table node of weight 0 keeps its slot (reverse
             mode).
+        surface_inv: None, or (steps, rays) float32 1 / T [1/K] of the
+            crossings that emit at a given temperature, 0 for the others.
 
     Returns:
         (heads, slots, rows, n_used): the packed crossings, the table rows
@@ -489,6 +503,8 @@ def _packed(call, layout, cells, shifts, gray_depth, keep):
          _f32(n_steps, n_rays), _i32(call.n_nodes)),
         scalars=(n_x, n_rays, call.n_p, call.pad, int(keep)),
         zero_outputs=True)
+    if surface_inv is not None:
+        inv_temp = jnp.where(surface_inv > 0, surface_inv, inv_temp)
     remap, rows, n_used = _ffi.launch(
         fn['limb_compact'], (1,), (1,), (used,),
         (_i32(call.n_nodes), _i32(call.n_nodes), _i32(1)),
@@ -504,7 +520,7 @@ def _packed(call, layout, cells, shifts, gray_depth, keep):
 # The operands of _limb_sums' function that have no gradient.
 _FIXED = ('the crossings\' cells', 'the T brackets', 'the P brackets',
           'the Doppler pixels', 'the opacity table', 'the wavelengths',
-          'the wavelengths', 'the bound of B')
+          'the wavelengths', 'the bound of B', 'the surface temperatures')
 
 
 def _limb_sums(call):
@@ -516,22 +532,24 @@ def _limb_sums(call):
 
     Returns:
         f(what, wsum, w_temp, w_pres, shift, temp, fraction, gray_depth,
-        area, cell, m, q, pixel, tab, pref, x0, b_max) -> (nw,) float64 limb
-        sums. The arrays are _ordered_layout's, _cell_arrays' and the
-        shifts and gray depths in the kernels' order. Reverse mode gives the
-        cotangents of the first nine (fraction's and gray_depth's only where
-        the call has them); a gradient with respect to one of the others
-        raises TypeError.
+        area, cell, m, q, pixel, tab, pref, x0, b_max, surface_inv) -> (nw,)
+        float64 limb sums. The arrays are _ordered_layout's, _cell_arrays'
+        and the shifts, gray depths and surface temperatures (_packed) in
+        the kernels' order. Reverse mode gives the cotangents of the first
+        nine (fraction's and gray_depth's only where the call has them); a
+        gradient with respect to one of the others, or of a call with a
+        surface, raises TypeError.
     """
     mod, plan, nw, pad = call.mod, call.plan, call.nw, call.pad
     n_steps, n_rays, n_x = plan.n_steps, plan.n_rays, plan.n_x
     tiles = -(-nw // _WAVE)
 
     def sums(what, wsum, w_temp, w_pres, shift, temp, fraction, gray_depth,
-             area, cell, m, q, pixel, tab, pref, x0, b_max):
+             area, cell, m, q, pixel, tab, pref, x0, b_max, surface_inv):
         heads, slots, rows, n_used = _packed(
             call, (cell, what, wsum), (m, q, w_temp, w_pres, shift, temp),
-            (pixel, fraction), gray_depth, keep=False)
+            (pixel, fraction), gray_depth, keep=False,
+            surface_inv=surface_inv if call.has_surface else None)
         partial, = _ffi.launch(
             mod.fn['limb_partial'], (tiles, call.blocks), (_THREADS,),
             (tab, rows, heads, slots, plan.steps, area, pref, x0, b_max,
@@ -545,6 +563,13 @@ def _limb_sums(call):
         return total
 
     def forward(*operands):
+        if call.has_surface:
+            # The adjoint kernels take each crossing's temperature from its
+            # cells; a surface's is another function of them.
+            raise TypeError(
+                'the limb kernels have no gradient for crossings with a '
+                'surface temperature (an opaque deck as a hard surface): '
+                'take that gradient on the XLA path')
         for name, x in zip(_FIXED, operands[9:]):
             if x.perturbed:
                 raise TypeError(
@@ -557,7 +582,7 @@ def _limb_sums(call):
         if isinstance(cotangent, SymbolicZero):
             return (None,) * len(values)
         (what, wsum, w_temp, w_pres, shift, temp, fraction, gray_depth, area,
-         cell, m, q, pixel, tab, pref, x0, b_max) = values
+         cell, m, q, pixel, tab, pref, x0, b_max, _) = values
         layout, cells = (cell, what, wsum), (m, q, w_temp, w_pres, shift, temp)
         heads, slots, rows, n_used = _packed(
             call, layout, cells, (pixel, fraction), gray_depth, keep=True)
@@ -593,15 +618,51 @@ def _limb_sums(call):
                   for x in (by_w_temp, by_w_pres, by_shift, by_temp)),
                 by_fraction.astype(f32) if pad else None,
                 by_gray.astype(f32) if call.has_gray else None,
-                by_ray.sum(0), *(None,) * 8)
+                by_ray.sum(0), *(None,) * 9)
 
     sums_vjp = jax.custom_vjp(sums)
     sums_vjp.defvjp(forward, backward, symbolic_zeros=True)
     return sums_vjp
 
 
+def _block_room(table):
+    """The loaded limb kernels and the dynamic shared memory a block of the
+    sums' kernel and of the adjoint kernel has, bytes.
+
+    Raises:
+        Unsupported: If the table is not on one GPU or NVRTC is missing.
+    """
+    device = _cuda.device_of(table)
+    if (device is None or device.platform != 'gpu' or
+            not _cuda.nvrtc_available()):
+        raise Unsupported(
+            'the limb kernels need NVRTC and a table on one GPU; the table '
+            f'is on {device or "several devices"}')
+    mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
+    return mod, min(mod.max_dynamic_shared(k) for k in _SHARED_KERNELS)
+
+
+def row_limit(table, pad=0):
+    """Counts the table rows sums_ffi can stage in a block's shared memory.
+
+    Args:
+        table: The (nT, nP, nw_pad) log10 kappa table the kernels will read.
+        pad: Pixels the table is padded by on each side for Doppler shifts
+            (0: a call without shifts).
+
+    Returns:
+        The largest max_table_rows sums_ffi takes for this table, an int: at
+        most the table's rows.
+
+    Raises:
+        Unsupported: If the table is not on one GPU or NVRTC is missing.
+    """
+    return min(table.shape[0] * table.shape[1],
+               _block_room(table)[1] // _cuda.tile_row_bytes(_WAVE, pad))
+
+
 def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
-             max_table_rows=None, gray=None, shift=None):
+             max_table_rows=None, gray=None, shift=None, surface=None):
     """The limb sums at every wavelength, as XLA custom calls: usable inside
     jax.jit, jax.vmap and jax.lax.map, with every input an operand.
 
@@ -674,6 +735,13 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             [-pad, pad - 1] as fast_transit.doppler_rows clips it; fraction
             is idx's shape, float32; pad is the int count of pixels the
             table is padded by on each side.
+        surface: None, or (depth, temperature, covered), each (n_rows,): an
+            opaque deck as a hard surface (fast_transit.limb_surface).
+            depth is the float32 optical depth the deck adds to each
+            crossing; a crossing with covered (bool) emits at temperature
+            [K], that of the surface its ray meets there, in place of its
+            cells' mean. A call with a surface has no reverse mode
+            (TypeError).
 
     Returns:
         (nw,) float64 sum over the limb rays of I * (projected area) /
@@ -709,23 +777,15 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     if not 1 <= max_rows <= n_nodes:
         raise ValueError(f'max_table_rows is {max_table_rows}, must be in '
                          f'[1, {n_nodes}] (the table\'s rows)')
-    device = _cuda.device_of(tab)
-    if (device is None or device.platform != 'gpu' or
-            not _cuda.nvrtc_available()):
-        raise Unsupported(
-            'the limb kernels need NVRTC and a table on one GPU; the table '
-            f'is on {device or "several devices"}')
-    mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
+    mod, room = _block_room(tab)
     smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS, pad)
-    kernels = ('limb_partial', 'limb_adjoint')
-    room = min(mod.max_dynamic_shared(kernel) for kernel in kernels)
     if smem > room:
         raise Unsupported(
             f'{max_rows} table rows need {smem} bytes of shared memory, over '
             f'the {room} a block has left after its static arrays: allow '
             'fewer table rows (max_table_rows; Emission3D derives it from '
             'temperature_range)')
-    for kernel in kernels:
+    for kernel in _SHARED_KERNELS:
         mod.allow_shared(kernel, smem)
 
     nl = area2.shape[0]
@@ -757,18 +817,42 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
         # (An empty crossing is the row after the last.)
         gray_depth = jnp.concatenate([depth,
                                       jnp.zeros(1, jnp.float32)])[plan.order]
+    surface_inv = jnp.zeros(1, jnp.float32)  # not read
+    hottest = cells[5]
+    if surface is not None:
+        depth, at_surface, covered = (jnp.asarray(x) for x in surface)
+        if not depth.shape == at_surface.shape == covered.shape == (
+                plan.n_rows,):
+            raise ValueError(
+                f'surface is (depth {depth.shape}, temperature '
+                f'{at_surface.shape}, covered {covered.shape}); each must be '
+                f'({plan.n_rows},), one value per crossing')
+
+        def ordered(per_crossing):
+            # (An empty crossing is the row after the last.)
+            return jnp.concatenate([per_crossing.astype(jnp.float32),
+                                    jnp.zeros(1, jnp.float32)])[plan.order]
+
+        deck_depth = ordered(depth)
+        gray_depth = deck_depth if gray is None else gray_depth + deck_depth
+        # 1 / max(T, 1 K) rounded from float64, as limb_stencils rounds it.
+        inverse = 1.0 / jnp.maximum(at_surface.astype(jnp.float64), _T_FLOOR)
+        surface_inv = ordered(jnp.where(covered, inverse, 0.0))
+        hottest = jnp.concatenate([
+            hottest, jnp.where(covered, at_surface, 0.0).astype(jnp.float32)])
     # An infinite bound (T beyond float32's B) or a NaN one (a NaN input)
     # turns the skip off: inf x 0 is NaN, which never compares as small. Then
     # an inf or NaN behind an opaque crossing reaches the sums, as on the XLA
     # path. The sums do not depend on the bound.
     b_max = jax.lax.stop_gradient(
-        _b_bound(cells[5], pref, x0, (*cells[2:5], wts, gray_depth, fraction)))
+        _b_bound(hottest, pref, x0, (*cells[2:5], wts, gray_depth, fraction)))
     call = _Launch(mod, plan, n_p, n_nodes, nw, nw_pad, max_rows,
-                   gray is not None, pad, smem)
+                   gray is not None or surface is not None, pad, smem,
+                   surface is not None)
     m, q, w_temp, w_pres, low_shift, temp = cells
     return _limb_sums(call)(what, wsum, w_temp, w_pres, low_shift, temp,
                             fraction, gray_depth, area, cell, m, q, pixel, tab,
-                            pref, x0, b_max)
+                            pref, x0, b_max, surface_inv)
 
 
 def release(kernels):

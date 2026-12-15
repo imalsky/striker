@@ -17,6 +17,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from striker.opacity import lookup as opacity_lookup
+from striker.rt import _ffi
 from striker.rt import doppler as doppler_lib
 from striker.rt import flux
 from striker.rt import geometry
@@ -764,6 +765,32 @@ def _prepare_still(T, P, m):
     return m.prepare(T, P)
 
 
+def _deck_depth(P, deck, m):
+    """Transit3D m's deck_top_altitude(P, deck) and its _limb_deck_depth,
+    for a jit."""
+    z_deck = m.deck_top_altitude(P, deck)
+    # pylint: disable-next=protected-access
+    return z_deck, m._limb_deck_depth(P, deck, z_deck)
+
+
+def _crossing_shifts(m, pre, xing):
+    """Each phase's crossing-cell Doppler shifts of Transit3D m, (n_rows,
+    width) float32 [pixels]: the cell's wind projected at the crossing's
+    longitude."""
+    # pylint: disable-next=protected-access
+    speeds = (m._cell_velocities(pre, idx, lon, q)
+              for q, (idx, lon) in enumerate(zip(xing['idx'], xing['lon'])))
+    return [(jnp.log1p(v / constants.C_M_S) / m.dlnlam).astype(jnp.float32)
+            for v in speeds]
+
+
+def _prepare_moving(T, P, u, v, arrs, m):
+    """Transit3D m's prepare(T, P, u, v, arrs) with Doppler and its
+    _crossing_shifts, for a jit."""
+    pre = m.prepare(T, P, u, v, arrs)
+    return pre, _crossing_shifts(m, pre, arrs['xing'])
+
+
 def doppler_pad(vmax, dlnlam, margin=DOPPLER_PAD_MARGIN):
     """Returns the pixels to pad each side of the wavelength grid for Doppler.
 
@@ -1267,6 +1294,9 @@ class Transit3D:
         self._limb_sweep_jits = {}
         self._limb_prepare_jit = None
         self._limb_cuda = None
+        self._limb_ffi_jit = None
+        self._limb_moving_jit = None
+        self._limb_deck_jit = None
         self._limb_xla_calls = 0  # calls limb_cuda could not do
 
     def _crossing_layout(self, dtype):
@@ -1580,7 +1610,8 @@ class Transit3D:
 
         Returns:
           A dict with 'tav', 'pav', 'kw', and with Doppler 'vs', 'vc'
-          (_velocity_parts) and 'over'.
+          (_velocity_parts), 'v_range' (the lowest and highest line-of-sight
+          speed [m/s]) and 'over'.
 
         Raises:
           ValueError: With Doppler, if the line-of-sight speeds exceed vmax
@@ -1610,24 +1641,29 @@ class Transit3D:
                                      xing['wts'], xing['lon'],
                                      jnp.asarray(self.phases),
                                      self.convention == 'obs')
-            try:
-                v_los = float(max(abs(float(vlo)), abs(float(vhi))))
-            except (jax.errors.TracerArrayConversionError,
-                    jax.errors.ConcretizationTypeError):
-                # Traced (jit / grad): flagged by pre['over'] instead.
-                v_los = None
-            if v_los is not None:
-                if v_los > self.vmax:
-                    raise ValueError(
-                        f'line-of-sight speeds reach {v_los:.0f} m/s, above '
-                        f'vmax={self.vmax:.0f} m/s; build the model with a '
-                        'larger vmax')
+            self._check_vmax(vlo, vhi)
+            pre['v_range'] = (vlo, vhi)
             # A shift the padding can't hold would be clipped silently:
             # flag it (the depths become NaN).
             lo = jnp.floor(jnp.log1p(vlo / constants.C_M_S) / self.dlnlam)
             hi = jnp.floor(jnp.log1p(vhi / constants.C_M_S) / self.dlnlam)
             pre['over'] = (lo < -self.pad) | (hi > self.pad - 1)
         return pre
+
+    def _check_vmax(self, vlo, vhi):
+        """Raises ValueError if the line-of-sight speeds [m/s] exceed vmax.
+        Traced speeds (jit / grad) are not checked here: pre['over'] flags
+        them instead."""
+        try:
+            v_los = float(max(abs(float(vlo)), abs(float(vhi))))
+        except (jax.errors.TracerArrayConversionError,
+                jax.errors.ConcretizationTypeError):
+            return
+        if v_los > self.vmax:
+            raise ValueError(
+                f'line-of-sight speeds reach {v_los:.0f} m/s, above '
+                f'vmax={self.vmax:.0f} m/s; build the model with a larger '
+                'vmax')
 
     @staticmethod
     def _nan_if_over(pre, d):
@@ -2211,8 +2247,25 @@ class Transit3D:
             n, n_rows, width, clouds is not None, bool(self.doppler),
             self.max_memory_gb if max_memory_gb is None else max_memory_gb)
         cp = None if clouds is None else self.cloud_pairs(clouds)
-        if self.doppler:
+        # limb_cuda.sums_ffi does the calls with Doppler shifts or a deck:
+        # the same kernels as LimbKernel, through XLA custom calls.
+        ffi = (self._has_table() and
+               (self.doppler or deck is not None) and
+               limb_cuda.ffi_supported(self, clouds, return_rays,
+                                       arrs['opac']['tab']) and
+               not any(isinstance(x, jax.core.Tracer)
+                       for x in (T, P, u, v, deck)))
+        shifts = [None] * nq
+        if self.doppler and ffi:
+            # One compiled program, as without Doppler below.
+            if self._limb_moving_jit is None:
+                self._limb_moving_jit = jax.jit(
+                    functools.partial(_prepare_moving, m=weakref.proxy(self)))
+            pre, shifts = self._limb_moving_jit(T, P, u, v, arrs)
+            self._check_vmax(*pre['v_range'])
+        elif self.doppler:
             pre = self.prepare(T, P, u, v, arrs)
+            shifts = _crossing_shifts(self, pre, xing)
         else:
             # One compiled program instead of ~20 eager operations (~25 ms
             # per call on a GPU).
@@ -2220,22 +2273,22 @@ class Transit3D:
                 self._limb_prepare_jit = jax.jit(
                     functools.partial(_prepare_still, m=weakref.proxy(self)))
             pre = self._limb_prepare_jit(T, P)
-        deck_rel = None if deck is None else self._limb_deck_depth(P, deck)
+        z_deck = deck_rel = None
+        if deck is not None and ffi:
+            # One compiled program, as the prepare above.
+            if self._limb_deck_jit is None:
+                self._limb_deck_jit = jax.jit(
+                    functools.partial(_deck_depth, m=weakref.proxy(self)))
+            z_deck, deck_rel = self._limb_deck_jit(P, deck)
+        elif deck is not None:
+            z_deck, deck_rel = _deck_depth(P, deck, self)
         # Each crossing's temperature is the same weighted mean of its
         # cells' (linear in T), computed in the kernel.
         tav = jnp.asarray(pre['tav'], jnp.float32).reshape(-1)
         first = jnp.asarray(geo['first'])
-        area2 = [jnp.asarray(a) for a in self._limb_areas(P, deck)]
+        area2 = [jnp.asarray(a) for a in self._limb_areas(P, deck, z_deck)]
         deck_geo = None if deck_rel is None else jnp.asarray(geo['deck'])
         pref_all, x0_all = limb_planck_factors(self.wl)
-        # With Doppler, each crossing cell's shift (pixels, float32), per
-        # phase: its wind projected at the crossing's longitude.
-        shifts = [
-            (jnp.log1p(
-                self._cell_velocities(pre, xing['idx'][q], xing['lon'][q], q) /
-                constants.C_M_S) / self.dlnlam).astype(jnp.float32)
-            if self.doppler else None for q in range(nq)
-        ]
         phases = [(xing['idx'][q], xing['wts'][q].astype(jnp.float32),
                    area2[q], shifts[q]) for q in range(nq)]
         kern = (('nl', self.nlat), ('nt', self.ntau), ('n', n), ('nb', nb),
@@ -2264,6 +2317,11 @@ class Transit3D:
                     'so far', err, self._limb_xla_calls,
                     key=('limb_cuda.Unsupported',
                          log_lib.magnitude(self._limb_xla_calls, 10.0)))
+        if ffi:
+            sums = self._limb_ffi_sums(arrs, pre, phases, deck_rel, deck_geo,
+                                       pref_all, x0_all)
+            if sums is not None:
+                return sums
         if table not in self._limb_sweep_jits:
             fn = (functools.partial(_limb_sweep_table) if table else
                   functools.partial(_limb_sweep_model, m=weakref.proxy(self)))
@@ -2297,6 +2355,51 @@ class Transit3D:
         # (q, limb, l, j, nw), the limb_map order.
         return total, np.concatenate(rays, axis=-1)[..., :self.nw], geo['area']
 
+    def _limb_ffi_sums(self, arrs, pre, phases, deck_rel, deck_geo, pref, x0):
+        """limb_emission's sums by limb_cuda.sums_ffi, with Doppler shifts
+        and an opaque deck's surface.
+
+        Args:
+          arrs: The model's arrays, with a table-backed opacity.
+          pre: prepare() of the call.
+          phases: Per phase, (idx, wts, area2, shift [pixels] or None).
+          deck_rel, deck_geo: None, or as _limb_kernel's.
+          pref, x0: limb_planck_factors of the wavelengths.
+
+        Returns:
+          (nphase, nw) float64 limb sums, or None if the kernels cannot do
+          this call: the table rows it uses do not fit a block's shared
+          memory, or the kernels' launcher cannot be built (warned about;
+          the XLA path then runs).
+        """
+        tab = arrs['opac']['tab']
+        try:
+            rows = limb_cuda.row_limit(tab, self.pad)
+            if self._limb_ffi_jit is None:
+                self._limb_ffi_jit = jax.jit(
+                    functools.partial(_limb_ffi_phases,
+                                      first=self._limb_geometry()['first']),
+                    static_argnames=('nl', 'nt', 'pad', 'max_table_rows'))
+            sums = np.asarray(
+                self._limb_ffi_jit(tab, pre['kw']['prep'], pre['tav'], pref,
+                                   x0, phases, deck_rel, deck_geo,
+                                   nl=self.nlat, nt=self.ntau, pad=self.pad,
+                                   max_table_rows=rows), float)
+            if not np.any(np.all(np.isnan(sums), axis=1)):
+                return sums
+            reason = (f'the crossings use more than the {rows} table rows a '
+                      'block\'s shared memory holds (or every sum is NaN)')
+        except (limb_cuda.Unsupported, _ffi.FFIError) as err:
+            reason = str(err)
+        self._limb_xla_calls += 1
+        log_lib.warn_once(
+            _logger, '%s; the limb ran on the XLA path instead (slower, '
+            'same results to float32 rounding), %d calls so far', reason,
+            self._limb_xla_calls,
+            key=('limb_cuda.sums_ffi',
+                 log_lib.magnitude(self._limb_xla_calls, 10.0)))
+        return None
+
     def _limb_kernels(self, arrs, area2):
         """limb_cuda.LimbKernel per phase, for these crossing arrays: built
         on first use and again if the arrays are other objects; their
@@ -2328,7 +2431,7 @@ class Transit3D:
         weakref.finalize(self, limb_cuda.release, kernels)
         return kernels
 
-    def _limb_areas(self, P, deck):
+    def _limb_areas(self, P, deck, z_deck=None):
         """Each phase's limb-ray areas, split at an opaque deck.
 
         The rays' areas (_limb_geometry: the trapezoid rule in r^2, half
@@ -2342,6 +2445,11 @@ class Transit3D:
         in the level spacing instead of first; the rays' own intensities
         and areas (return_rays) are not changed by it.
 
+        Args:
+          P: (nlat, nlon, ntau) pressure.
+          deck: None, or opaque deck-top pressures (in P's units).
+          z_deck: deck_top_altitude(P, deck), if already computed.
+
         Returns:
           A list of (nlat, 2 [east, west limb], nf, 2) float64 areas /
           r_star^2, one per phase (the same for both limbs without a deck,
@@ -2354,7 +2462,9 @@ class Transit3D:
         if deck is None:
             return [base] * nq
         try:
-            z_deck = np.asarray(self.deck_top_altitude(P, deck), float)
+            z_deck = np.asarray(
+                self.deck_top_altitude(P, deck) if z_deck is None else z_deck,
+                float)
         except jax.errors.TracerArrayConversionError:
             return [base] * nq
         alt = np.asarray(self.alt, float)
@@ -2392,11 +2502,15 @@ class Transit3D:
         """Whether the opacity is a TableOpacity with nothing but its own
         brackets in pre['kw'] (then the module-level jits can look it up
         from the arrays alone)."""
-        arrs_ok = self._opac_arrs is not None and 'tab' in self._opac_arrs
-        return (isinstance(self.opacity, TableOpacity) and arrs_ok and
-                set(pre['kw']) == {'prep'})
+        return self._has_table() and set(pre['kw']) == {'prep'}
 
-    def _limb_deck_depth(self, P, deck):
+    def _has_table(self):
+        """Whether the opacity is a TableOpacity with its padded table in
+        the model's arrays."""
+        arrs_ok = self._opac_arrs is not None and 'tab' in self._opac_arrs
+        return isinstance(self.opacity, TableOpacity) and arrs_ok
+
+    def _limb_deck_depth(self, P, deck, z_deck=None):
         """How far each pair lies below the deck top, in layers.
 
         (z_deck(column) - z_level) / (the level's layer thickness): > 0
@@ -2406,6 +2520,11 @@ class Transit3D:
         deck doesn't make the crossing opaque) and turns it into an
         optical depth (_limb_kernel). A deck below the grid adds nothing.
 
+        Args:
+          P: (nlat, nlon, ntau) pressure.
+          deck: Opaque deck-top pressures (in P's units).
+          z_deck: deck_top_altitude(P, deck), if already computed.
+
         Returns:
           (nlat * npair,) float32.
         """
@@ -2414,7 +2533,8 @@ class Transit3D:
         dz = np.empty(nt)
         dz[1:] = alt[:-1] - alt[1:]
         dz[0] = dz[1] if nt > 1 else 1.0
-        z_deck = jnp.asarray(self.deck_top_altitude(P, deck))
+        z_deck = jnp.asarray(
+            self.deck_top_altitude(P, deck) if z_deck is None else z_deck)
         rel = (z_deck[:, self.pm] - alt[self.pk]) / dz[self.pk]
         return rel.astype(jnp.float32).reshape(-1)
 
@@ -2711,6 +2831,142 @@ def _limb_row_order(nl, nf, p):
     return rows[ll, limb, f, seen ^ limb, k].reshape(-1).astype(np.int32)
 
 
+def _crossing_means(idx, wts, tav):
+    """The crossings' total weights, normalized weights and temperatures.
+
+    Args:
+      idx: (n_rows, width) int32 crossing sources.
+      wts: (n_rows, width) float32 weights [m].
+      tav: (nlat * A,) float32 pair temperatures [K].
+
+    Returns:
+      (wsum, what, tseg): (n_rows,) the weights' sums [m], (n_rows, width)
+      the weights over their sum (0 for a crossing without weight: the
+      horizontal weights of the log-kappa, geometric, mean) and (n_rows,)
+      the cells' mean temperature [K] (1 K without weight).
+    """
+    wsum = wts.sum(-1)
+    pos = wsum > 0
+    what = jnp.where(pos[:, None], wts / jnp.where(pos, wsum, 1.0)[:, None],
+                     0.0)
+    return wsum, what, jnp.where(pos, (tav[idx] * what).sum(-1), 1.0)
+
+
+def _deck_on_crossings(deck_rel, deck_geo, idx, what, tseg, nl, nt):
+    """An opaque deck's optical depth and surface temperature per crossing.
+
+    Args:
+      deck_rel: (nlat * A,) depth below the deck's top in layers
+        (Transit3D._limb_deck_depth).
+      deck_geo: None, or Transit3D._limb_deck_geometry(): each crossing's
+        place along its ray.
+      idx: (n_rows, width) crossing sources, in _limb_kernel's order (nf,
+        near / far, p, nl, limb).
+      what, tseg: _crossing_means of those rows.
+      nl, nt: Latitudes and levels.
+
+    Returns:
+      (deck_tau, t_hit), each (n_rows,): DECK_TAU times the depth below the
+      deck blended over the crossing's cells and clipped to [0, 1]; and,
+      with deck_geo, the temperature [K] where a ray that meets the deck in
+      this crossing meets it (interpolated linearly in distance along the
+      ray between the crossing above and this one), the crossing's own
+      where the deck is not (None without deck_geo).
+    """
+    nf, p = -(-nt // 2), nt + 1
+    rho = jnp.clip((deck_rel[idx] * what).sum(-1), 0.0, 1.0)
+    if deck_geo is None:
+        return DECK_TAU * rho, None
+    # (nf, side, p, l, limb): the deck's distance from the tangent point,
+    # and the fraction of the way from the crossing above (level k - 1) to
+    # this one (level k) it lies at.
+    h, dz, c, s_k, s_up = deck_geo[:, :, None, :, None, None]
+    rr = rho.reshape(nf, 2, p, nl, 2)
+    x = rr * dz
+    s_d = geometry.sqrt_pos((h + x) * (c + x))
+    den = s_up - s_k
+    frac = jnp.where(den > 0,
+                     jnp.clip((s_up - s_d) / jnp.where(den > 0, den, 1.0),
+                              0.0, 1.0), 1.0)
+    t5 = tseg.reshape(nf, 2, p, nl, 2)
+    t_up = jnp.concatenate([t5[:, :, :1], t5[:, :, :-1]], 2)
+    t_hit = t_up + frac * (t5 - t_up)
+    # Only where the deck is (else the crossing's own T).
+    return DECK_TAU * rho, jnp.where(rr > 0, t_hit, t5).reshape(-1)
+
+
+def limb_surface(deck_rel, deck_geo, idx, wts, tav, nl, nt):
+    """An opaque deck as limb_cuda.sums_ffi's surface, in the layout's order.
+
+    What _limb_kernel does with deck_rel and deck_geo: the deck's optical
+    depth on every crossing, and for a near-side crossing below the deck
+    the temperature of the surface its ray meets.
+
+    Args:
+      deck_rel: (nlat * A,) depth below the deck's top in layers
+        (Transit3D._limb_deck_depth).
+      deck_geo: Transit3D._limb_deck_geometry().
+      idx: (n_rows, width) int32 crossing sources (crossing_rows).
+      wts: (n_rows, width) float32 weights.
+      tav: (nlat * A,) float32 pair temperatures [K].
+      nl, nt: Latitudes and levels.
+
+    Returns:
+      (depth, temperature, covered), each (n_rows,): float32 optical depth,
+      float32 surface temperature [K] and bool, True for the near-side
+      crossings below the deck's top.
+    """
+    nf, p = -(-nt // 2), nt + 1
+    order = _limb_row_order(nl, nf, p)
+    idx, wts = idx[order], wts[order]
+    _, what, tseg = _crossing_means(idx, wts, tav)
+    deck_tau, t_hit = _deck_on_crossings(deck_rel, deck_geo, idx, what, tseg,
+                                         nl, nt)
+    near = np.zeros((nf, 2, p, nl, 2), bool)
+    near[:, 0] = True
+    covered = (deck_tau > 0) & near.reshape(-1)
+    layout = np.argsort(order)
+    return deck_tau[layout], t_hit[layout], covered[layout]
+
+
+def _limb_ffi_phases(tab, prep, tav, pref, x0, phases, deck_rel, deck_geo,
+                     *, first, nl, nt, pad, max_table_rows):
+    """Every phase's limb sums by limb_cuda.sums_ffi (one program).
+
+    Args:
+      tab: (nT, nP, nw_pad) log10 kappa table, padded by pad with shifts.
+      prep: TableOpacity.prepare of the pairs.
+      tav: (nlat, A) pair temperatures [K].
+      pref, x0: limb_planck_factors of the nw wavelengths.
+      phases: Per phase, (idx, wts, area2, shift): the crossings (float32
+        weights), the rays' areas and, with Doppler, each crossing cell's
+        shift [pixels] (else None).
+      deck_rel, deck_geo: None, or as _limb_kernel's.
+      first: (nf, nt + 1) bool numpy array, which crossings are ray r's.
+      nl, nt: Latitudes and levels.
+      pad: The table's Doppler padding [pixels].
+      max_table_rows: limb_cuda.row_limit of the table.
+
+    Returns:
+      (nphase, nw) float64 limb sums; a phase whose crossings use more than
+      max_table_rows table rows is NaN at every wavelength.
+    """
+    out = []
+    for idx, wts, area2, shift in phases:
+        surface = None
+        if deck_rel is not None:
+            surface = limb_surface(deck_rel, deck_geo, idx, wts,
+                                   tav.astype(jnp.float32).reshape(-1), nl,
+                                   nt)
+        if shift is not None:
+            shift = (*doppler_lib.split_shift(shift), pad)
+        out.append(
+            limb_cuda.sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2,
+                               first, max_table_rows=max_table_rows,
+                               shift=shift, surface=surface))
+    return jnp.stack(out)
+
+
 def _planck_ratio(pref, u):
     """pref / expm1(u), the Planck function, with 0 where expm1 overflows.
 
@@ -2810,34 +3066,11 @@ def _limb_kernel(lnk,
     idx, wts = idx[order], wts[order]
     if shift is not None:
         shift = shift[order]
-    wsum = wts.sum(-1)
-    pos = wsum > 0
-    # Normalized horizontal weights for the log-kappa (geometric) mean.
-    what = jnp.where(pos[:, None], wts / jnp.where(pos, wsum, 1.0)[:, None],
-                     0.0)
-    tseg = jnp.where(pos, (tav[idx] * what).sum(-1), 1.0)
+    wsum, what, tseg = _crossing_means(idx, wts, tav)
     deck_tau = t_hit = None
     if deck_rel is not None:
-        rho = jnp.clip((deck_rel[idx] * what).sum(-1), 0.0, 1.0)
-        deck_tau = DECK_TAU * rho
-        if deck_geo is not None:
-            # (nf, side, p, l, limb): the deck's distance from the tangent
-            # point, and the fraction of the way from the crossing above
-            # (level k - 1) to this one (level k) it lies at.
-            h, dz, c, s_k, s_up = deck_geo[:, :, None, :, None, None]
-            rr = rho.reshape(nf, 2, p, nl, 2)
-            x = rr * dz
-            s_d = geometry.sqrt_pos((h + x) * (c + x))
-            den = s_up - s_k
-            frac = jnp.where(den > 0,
-                             jnp.clip((s_up - s_d) / jnp.where(den > 0, den,
-                                                               1.0), 0.0, 1.0),
-                             1.0)
-            t5 = tseg.reshape(nf, 2, p, nl, 2)
-            t_up = jnp.concatenate([t5[:, :, :1], t5[:, :, :-1]], 2)
-            t_hit = t_up + frac * (t5 - t_up)
-            # Only where the deck is (else the crossing's own T).
-            t_hit = jnp.where(rr > 0, t_hit, t5).reshape(-1)
+        deck_tau, t_hit = _deck_on_crossings(deck_rel, deck_geo, idx, what,
+                                             tseg, nl, nt)
     in_a = first.astype(f32)
     in_b = 1.0 - in_a
     # (nf, nt + 1, nt + 1) [p, q]: crossing q is on the same ray as p, and
