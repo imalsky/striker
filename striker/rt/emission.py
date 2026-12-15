@@ -449,7 +449,8 @@ def clear_model_cache():
 
     That is the transmission models, the device copies of the opacity
     table (the padded one too), the table fingerprint memo, the last grid's
-    geometry, the last winds' line-of-sight speeds and the last star flux.
+    geometry, the last winds' line-of-sight speeds, the last star flux and
+    the cloud tables (clouds.clear_cache).
     """
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE.clear()
@@ -461,6 +462,7 @@ def clear_model_cache():
         _PADDED_CACHE.clear()
         _V_LOS_CACHE.clear()
         _CLOUD_TABLES.clear()
+        clouds_lib.clear_cache()
 
 
 # The column solve's device copy of the opacity table, kept between calls
@@ -2196,9 +2198,9 @@ _CLOUD_TABLES = {}
 
 def _same_tables(last, source):
     """Whether a cache entry is of these tables: the same arrays, which
-    cannot have changed in place (clouds.prepare's are read-only)."""
+    cannot have changed in place (clouds.prepare's are frozen)."""
     return last is not None and all(
-        a is b and not (isinstance(a, np.ndarray) and a.flags.writeable)
+        a is b and (clouds_lib.frozen(a) or not isinstance(a, np.ndarray))
         for a, b in zip(last[0], source))
 
 

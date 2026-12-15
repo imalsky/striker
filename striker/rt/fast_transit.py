@@ -1740,8 +1740,8 @@ class Transit3D:
                                               self.pk, shell=self.shell,
                                               dtype=np.dtype(self.dtype))
         # The padded device table of the last call's table, kept while that
-        # is the same read-only array (clouds.prepare returns the same
-        # tables for the same clouds): the copy takes longer than a limb's
+        # is the same frozen array (clouds.prepare returns the same tables
+        # for the same clouds): the copy takes longer than a limb's
         # kernels.
         kept = self._cloud_table
         if kept is None or kept[0] is not tab:
@@ -1750,7 +1750,9 @@ class Transit3D:
                 ((0, 0), (0, 0),
                  (0, self.nchunk * self.chunk - np.shape(tab)[-1])))
             kept = (tab, padded)
-            if isinstance(tab, np.ndarray) and not tab.flags.writeable:
+            # (Read-only and its own data: a view could change in place.)
+            if (isinstance(tab, np.ndarray) and not tab.flags.writeable and
+                    tab.base is None):
                 self._cloud_table = kept
         return fields, bins, kept[1]
 
@@ -2271,7 +2273,7 @@ class Transit3D:
         # clouds: the same kernels as LimbKernel, through XLA custom calls.
         # (Not under a tracer: the kernels' cloud weights carry no
         # derivative, so a gradient in the cloud fields would be 0.)
-        traced = (T, P, u, v, deck, *(() if clouds is None else clouds[:2]))
+        traced = (T, P, u, v, deck, *(clouds or ()))
         ffi = (self._has_table() and
                (self.doppler or deck is not None or clouds is not None) and
                limb_cuda.ffi_supported(self, return_rays,

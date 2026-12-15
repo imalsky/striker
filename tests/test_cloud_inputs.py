@@ -198,6 +198,14 @@ def test_prepare_reuses_its_tables_and_sees_a_changed_one():
     assert moved.ext[0, 0, 10] == np.interp(w[10], binned.table_wavelength_um,
                                             binned.ext[0])
     assert moved.ext[1, 0, 10] != changed.ext[1, 0, 10]
+    # A spectrum that returns its own array, changed in place between calls.
+    spectrum = np.ones(w.size)
+    own = clouds.Cloud(lambda t, p: np.full(np.shape(p), 1e-7),
+                       lambda wavelength: spectrum, name='own')
+    before = clouds.prepare([own], T, P, w).ext.copy()
+    spectrum *= 5.0
+    np.testing.assert_array_equal(clouds.prepare([own], T, P, w).ext,
+                                  5.0 * before)
     # As many clouds as the RM GCM has species are all kept.
     many = [dataclasses.replace(binned, ext=binned.ext * (i + 1))
             for i in range(13)]

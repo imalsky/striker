@@ -42,9 +42,25 @@ _INTERPOLATED = {}
 # call whose clouds do not all fit interpolates them every time.
 _INTERPOLATED_BYTES = 2 << 30
 _STACKED = {}
-# A table this small [bytes] is compared by its contents; a larger one is the
-# last call's only if it is the same read-only array (a cached one).
+# A table this small [bytes] is compared by its contents, with a copy kept
+# of the last call's; a larger one is the last call's only if it is the same
+# frozen array (a cached one).
 _SMALL_TABLE_BYTES = 1 << 20
+
+
+def frozen(a):
+    """Whether a numpy array's values cannot change in place: it is
+    read-only and owns its data (a read-only view can change through its
+    base). Such an array is the same data for as long as it is the same
+    object."""
+    return (isinstance(a, np.ndarray) and not a.flags.writeable and
+            a.base is None)
+
+
+def clear_cache():
+    """Empties this module's caches of interpolated and stacked tables."""
+    _INTERPOLATED.clear()
+    _STACKED.clear()
 
 
 def _check_nonnegative(name, what, values):
@@ -548,7 +564,7 @@ class CloudArrays:
         asymmetry_scale: (ncloud, nlat, nlon, ntau) spatial factor on
             asymmetry.
         names: The clouds' names.
-        ext_peak: The largest |ext|, kept with the tables so that a range
+        ext_peak: The largest abs(ext), kept with the tables so that a range
             check does not read them again.
     """
     fields: np.ndarray
@@ -650,12 +666,12 @@ def _stacked(tables):
     Returns:
         (ext, albedo, asymmetry, ext_peak): the tables, each (ncloud, nbin,
         nw) with nbin the largest of the clouds', the others padded with
-        zeros, and the largest |ext|: the same arrays as on the last call
+        zeros, and the largest abs(ext): the same arrays as on the last call
         if the tables are the same.
     """
     last = _STACKED.get('last')
     if last is not None and len(last[0]) == len(tables) and all(
-            (a is b and not a.flags.writeable) or
+            (a is b and frozen(a)) or
             (a.shape == b.shape and a.nbytes <= _SMALL_TABLE_BYTES and
              np.array_equal(a, b)) for a, b in zip(tables, last[0])):
         return last[1]
@@ -667,7 +683,11 @@ def _stacked(tables):
         t.setflags(write=False)
     ext = stacked[0]
     peak = float(max(ext.max(), -ext.min())) if ext.size else 0.0
-    _STACKED['last'] = (list(tables), (*stacked, peak))
+    # (A copy of a small table that could change in place: the comparison
+    # above must not be with the caller's own array.)
+    kept = [t if frozen(t) or t.nbytes > _SMALL_TABLE_BYTES else t.copy()
+            for t in tables]
+    _STACKED['last'] = (kept, (*stacked, peak))
     return _STACKED['last'][1]
 
 
