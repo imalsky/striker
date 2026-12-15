@@ -27,9 +27,6 @@ __all__ = [
 ]
 
 _ASYMMETRY_WEIGHTINGS = ('scattering', 'extinction')
-# Opacity of the gray cloud deck in the cells at or below its top [1/m]: tau
-# >> 1 on any path.
-GRAY_DECK_KAPPA_PER_M = 1.0
 
 
 def gray_deck_kappa(pressure_pa, cloud_top_pa, dtype):
@@ -47,11 +44,13 @@ def gray_deck_kappa(pressure_pa, cloud_top_pa, dtype):
       dtype: Precision of the result.
 
     Returns:
-      Array of pressure_pa's shape [1/m]: GRAY_DECK_KAPPA_PER_M in the cells
-      at or below the top, 0 above; NaN everywhere for a NaN top (a NaN
+      Array of pressure_pa's shape [1/m]: the forward code's
+      clouds.OPAQUE_KAPPA (its gray_deck default) in the cells at or below
+      the top, 0 above; NaN everywhere for a NaN top (a NaN
       compares False, which would silently mean no deck).
     """
-    deck = GRAY_DECK_KAPPA_PER_M * (pressure_pa >= cloud_top_pa).astype(dtype)
+    deck = clouds_lib.OPAQUE_KAPPA * (pressure_pa >=
+                                      cloud_top_pa).astype(dtype)
     return jnp.where(jnp.isnan(cloud_top_pa), jnp.asarray(jnp.nan, dtype),
                      deck)
 

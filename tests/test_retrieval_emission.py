@@ -21,7 +21,6 @@ from striker import spectra
 from striker.atmosphere import clouds as clouds_lib
 from striker.opacity import table
 from striker.opacity.providers import PCAOpacity
-from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import geometry as retrieval_geometry
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
@@ -153,8 +152,8 @@ def test_slant_sampling_matches_the_default_forward_emission(opac, dtype):
 
     The rays' cells are the forward sampler's on the same levels, so the
     float64 disc agrees to rounding and the float32 one to its lookups'
-    rounding. The deck's reference is the forward gray_deck with the
-    retrieval's kappa. The limb does not depend on the sampling.
+    rounding. The deck's reference is the forward gray_deck (the same
+    kappa). The limb does not depend on the sampling.
     """
     atm = ae.atmosphere(NLAT, NLON, NLEV, _tilted, Z_TOP)
     state = _state(atm, dtype)
@@ -163,8 +162,7 @@ def test_slant_sampling_matches_the_default_forward_emission(opac, dtype):
     p_top = float(np.median(np.asarray(state.pressure_pa)))
     clear = jax.jit(model.model)(state)
     decked = jax.jit(lambda s: model.model(s, cloud_top_pa=p_top))(state)
-    deck = [clouds_lib.gray_deck(p_top / clouds_lib.PA_PER_BAR,
-                                 kappa=retrieval_clouds.GRAY_DECK_KAPPA_PER_M)]
+    deck = [clouds_lib.gray_deck(p_top / clouds_lib.PA_PER_BAR)]
     f_star = _star_flux(LAM)
     disc_tol, limb_tol = (1e-12, 1e-7) if dtype is np.float64 else (1e-5, 1e-7)
     for q, phase in enumerate(PHASES):

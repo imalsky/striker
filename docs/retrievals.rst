@@ -610,7 +610,7 @@ columns' own cells (``slant_sampling=False``) unless stated.
   ``10**log10 kappa`` there).
 - With slant sampling, on an atmosphere whose temperature is not symmetric
   in longitude: the float64 disc agrees to 4e-16, clear and with a gray deck
-  (against the forward ``gray_deck`` with kappa = 1 / m). The disc with
+  (against the forward ``gray_deck``). The disc with
   Doppler shifts and the disc and reflected light with RM clouds pass the
   same 1e-12 tolerance as on the columns' own cells. On that atmosphere the
   sampling changes the disc by up to 0.8% to 5.6%, depending on the phase.
@@ -713,10 +713,15 @@ The forward emission has these. Emission3D does not.
 
 - The Doppler modes ``'first'`` and ``'second'``. ``doppler`` accepts a
   ``DopplerSettings`` with mode ``'off'`` or ``'exact'``.
-- Opaque decks. ``cloud_top_pa`` is a gray absorber: kappa = 1 / m in the
-  cells at or below the top
-  (:func:`striker.retrieval.clouds.gray_deck_kappa`, the same function as in
-  ``Transmission3D``). It is not a continuous deck, and it does not scatter.
+- Decks as hard surfaces. ``cloud_top_pa`` is a gray absorber: the forward
+  ``gray_deck``'s kappa (``clouds.OPAQUE_KAPPA``) in the cells at or below the
+  top (:func:`striker.retrieval.clouds.gray_deck_kappa`, the same function as
+  in ``Transmission3D``). The disc then equals the forward code's. On the limb
+  the forward code makes an opaque deck a surface at its top, interpolated
+  between columns; here the deck's extinction is blended between a crossing's
+  cells. On a HAT-P-32b run (48 x 96 x 60 cells) Fp/Fs differs by up to 2% to
+  4% of single wavelengths at phase 0 and under 0.1% at phase 180. The deck
+  does not scatter.
 - The emitting-radius options. The reflected light uses the radius of the
   limb rays (``'limb'``) only.
 - The disc's latitude weights follow the grid's cells, not ``lat_weights``.
