@@ -109,13 +109,17 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
   const bool live = g < ncol;
   const int c = live ? g : ncol - 1;
 
-  // The layer's dtau at wavelength j: the bilinear log10 kappa (P first, then T), 10^, plus the gray kappa, times
-  // the path. x: clipped for the exponentials; y: for the slope b1 = Delta B / dtau, the layer's own dtau (both
-  // floored at kDtauMin). The clips keep a NaN, as jnp.clip does (fmaxf and fminf would return the bound).
-  auto dtau = [&](const int4& at, const float4& cl, float gray, int j) {
+  // The cell's log10 kappa at wavelength j of the tile, before its shift: bilinear, P first, then T.
+  auto log_kappa = [&](const int4& at, const float4& cl, int j) {
     const float c0 = tile[at.x + j] * (1.0f - cl.y) + tile[at.y + j] * cl.y;
     const float c1 = tile[at.z + j] * (1.0f - cl.y) + tile[at.w + j] * cl.y;
-    const float gas = exp10f(c0 * (1.0f - cl.x) + c1 * cl.x + cl.z);
+    return c0 * (1.0f - cl.x) + c1 * cl.x;
+  };
+  // The layer's dtau from its log10 kappa: 10^ with the shift, plus the gray kappa, times the path. x: clipped
+  // for the exponentials; y: for the slope b1 = Delta B / dtau, the layer's own dtau (both floored at kDtauMin).
+  // The clips keep a NaN, as jnp.clip does (fmaxf and fminf would return the bound).
+  auto dtau = [&](float lk, const float4& cl, float gray) {
+    const float gas = exp10f(lk + cl.z);
     const float raw = (has_gray ? gas + gray : gas) * cl.w;
     const float d = raw < kDtauMin ? kDtauMin : raw;
     return make_float2(d > kDtauMax ? kDtauMax : d, d > kDtauSlopeMax ? kDtauSlopeMax : d);
@@ -130,7 +134,7 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
     const float2 lo = ly.iface[ntau * ncol + c], hi = ly.iface[(ntau - 1) * ncol + c];
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float2 dd = dtau(at, cl, gray, j);
+      const float2 dd = dtau(log_kappa(at, cl, j), cl, gray);
       const float d = dd.x;
       b_lo[j] = planck(scale[j], x0[j], lo.x, lo.y);
       const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
@@ -148,7 +152,7 @@ extern "C" __global__ void column_partial(const float* __restrict__ table, const
     const float2 hi = ly.iface[k * ncol + c];
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float2 dd = dtau(at, cl, gray, j);
+      const float2 dd = dtau(log_kappa(at, cl, j), cl, gray);
       const float d = dd.x;
       const float b_hi = planck(scale[j], x0[j], hi.x, hi.y);
       // e^-d, 1 - e^-d and (1 - (1 + d) e^-d) / d_slope; the last two from their series below d = 1, where they
