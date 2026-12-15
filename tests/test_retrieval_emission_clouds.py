@@ -21,6 +21,7 @@ from striker.atmosphere import clouds as clouds_lib
 from striker.atmosphere import rm_clouds
 from striker.opacity import table
 from striker.retrieval import clouds as rclouds
+from striker.retrieval import emission as emission_module
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
 from striker.retrieval.grid import Grid
@@ -396,6 +397,37 @@ def test_memory_estimate_bounds_the_cloudy_program(atm, opac, ref, mie_dir):
             temps.append(compiled.memory_analysis().temp_size_in_bytes)
         slope = (temps[1] - temps[0]) / 2
         assert slope <= model._memory_per_wavelength(), grid_atm.lon.size
+
+
+def test_a_chunk_given_by_hand_does_not_set_the_solve_batch(
+        monkeypatch, opac, ref, mie_dir):
+    """On a GPU the clouds' solve takes together only the wavelengths whose
+    arrays fit the chunk's budget. With a budget that holds one, the growth
+    of the compiled program's temporaries with a chunk given by hand has no
+    term of the solve, and the spectrum is that of the default budget."""
+    wide = ae.atmosphere(8, 384, 10, _hot, Z_TOP)
+    state = _state(wide).astype(np.float32)
+
+    def run(chunk):
+        clouds = _clouds(ref, mie_dir, opac.wavelength_um, np.float32)
+        model = _model(wide, opac, clouds, dtype=np.float32, chunk=chunk,
+                       starlight=STAR)
+        cloud_state = _cloud_state(ref, clouds, state)
+        compiled = jax.jit(model.model).lower(
+            state, cloud_state=cloud_state).compile()
+        return (model, compiled.memory_analysis().temp_size_in_bytes,
+                np.asarray(compiled(state, cloud_state=cloud_state).fp_fs_ppm))
+
+    model, _, want = run(4)
+    one_wavelength = (emission_module._SOLVE_CELL_ARRAYS_REFLECTED *
+                      model.nlat * model.ncol * model.nlev * 8)
+    monkeypatch.setattr(
+        emission_module, 'WORKING_MEMORY_GB', 1.5 * one_wavelength /
+        (1e9 * emission_module.CHUNK_MEMORY_FRACTION))
+    (model, low, _), (_, high, got) = run(2), run(4)
+    assert ((high - low) / 2 <=
+            model._memory_per_wavelength() - model._solve_bytes())
+    np.testing.assert_allclose(got, want, rtol=1e-12)
 
 
 def test_cloudy_gradient_memory_does_not_grow_with_the_chunks(ref, mie_dir):
