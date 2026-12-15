@@ -5,10 +5,9 @@ line-of-sight speed v sees kappa(lambda (1 + v / c)), a step of
 ln(1 + v / c) in ln lambda. These helpers turn that into pixels of the
 ln-uniform wavelength grid. See docs/retrievals.rst.
 """
-import jax.numpy as jnp
 import numpy as np
 
-from striker.utils import constants
+from striker.rt.doppler import pixel_shift
 
 __all__ = ['log_wavelength_step', 'pixel_shift']
 
@@ -23,18 +22,3 @@ def log_wavelength_step(wavelength_um):
       The mean step in ln wavelength, a float.
     """
     return float(np.diff(np.log(wavelength_um)).mean())
-
-
-def pixel_shift(speed, dlnlam):
-    """Returns the shift of the opacity, in pixels, of gas moving at speed.
-
-    Args:
-      speed: Line-of-sight speeds [m/s], any shape, positive toward the
-        observer.
-      dlnlam: The wavelength grid's ln-uniform step.
-
-    Returns:
-      Shifts [pixels], the shape of speed.
-    """
-    return jnp.log1p(speed / constants.C_M_S) / dlnlam
-

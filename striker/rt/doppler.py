@@ -222,3 +222,53 @@ def doppler_shift_wavelength(wavelength, v_los):
       The rest-frame wavelength, in the same unit as `wavelength`.
     """
     return wavelength * (1.0 + v_los / constants.C)
+
+
+def pixel_shift(speed, dlnlam):
+    """Returns the shift of the opacity, in pixels, of gas moving at speed.
+
+    Gas moving at a line-of-sight speed v is read at lambda (1 + v / c), a
+    step of ln(1 + v / c) in ln lambda.
+
+    Args:
+      speed: Line-of-sight speeds [m/s], any shape, positive toward the
+        observer.
+      dlnlam: The wavelength grid's ln-uniform step.
+
+    Returns:
+      Shifts [pixels], the shape of speed.
+    """
+    return jnp.log1p(speed / constants.C_M_S) / dlnlam
+
+
+def split_shift(shift):
+    """Splits shifts [pixels] into whole pixels and a fraction.
+
+    Args:
+      shift: Shifts [pixels], any shape.
+
+    Returns:
+      (pixel, fraction): the int32 floor of the shift, and shift - pixel in
+      [0, 1).
+    """
+    pixel = jnp.floor(shift)
+    return pixel.astype(jnp.int32), shift - pixel
+
+
+def wavelength_weight(fraction, dlnlam):
+    """Returns the next pixel's weight in a lookup linear in wavelength.
+
+    opacity.lookup.lookup_kappa interpolates between two table pixels
+    linearly in wavelength, not in pixels: on an ln-uniform grid a point a
+    fraction of a pixel past a node lies expm1(fraction dlnlam) /
+    expm1(dlnlam) of the way to the next node.
+
+    Args:
+      fraction: Fractions of a pixel in [0, 1), any shape.
+      dlnlam: The wavelength grid's ln-uniform step.
+
+    Returns:
+      The weight of the next pixel, the shape of fraction (the pixel itself
+      has the rest).
+    """
+    return jnp.expm1(fraction * dlnlam) / np.expm1(dlnlam)

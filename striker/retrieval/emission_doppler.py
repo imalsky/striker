@@ -15,6 +15,7 @@ import numpy as np
 from striker.retrieval import doppler as retrieval_doppler
 from striker.rt import doppler as doppler_lib
 from striker.rt import fast_transit, flux
+from striker.rt.doppler import split_shift
 
 __all__ = ['DopplerShifts', 'crossing_longitudes', 'split_shift']
 
@@ -40,20 +41,6 @@ def crossing_longitudes(phi, centers, n_levels):
     _, _, ray_of, level_of, _ = fast_transit.limb_fold(n_levels)
     folded = longitude[:, :, :, ray_of, level_of].transpose(0, 1, 3, 2, 4)
     return folded.reshape(-1)
-
-
-def split_shift(shift):
-    """Splits shifts [pixels] into whole pixels and a fraction.
-
-    Args:
-      shift: Shifts [pixels], any shape.
-
-    Returns:
-      (pixel, fraction): the int32 floor of the shift, and shift - pixel in
-      [0, 1).
-    """
-    pixel = jnp.floor(shift)
-    return pixel.astype(jnp.int32), shift - pixel
 
 
 class DopplerShifts:
@@ -151,8 +138,7 @@ class DopplerShifts:
           pixel + 1 in the cell's ln kappa (pixel has the rest).
         """
         pixel, fraction = split_shift(shift)
-        return pixel, (jnp.expm1(fraction * self.dlnlam) /
-                       np.expm1(self.dlnlam))
+        return pixel, doppler_lib.wavelength_weight(fraction, self.dlnlam)
 
     def read_disc_rows(self, ln_kappa, shift, n):
         """Reads each cell's ln kappa at its own shift, as the forward disc.
