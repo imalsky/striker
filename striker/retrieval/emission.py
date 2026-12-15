@@ -14,6 +14,7 @@ docs/retrievals.rst.
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.custom_derivatives import SymbolicZero
 
 from striker.retrieval import clouds as retrieval_clouds
 from striker.retrieval import (emission_disc, emission_doppler,
@@ -724,12 +725,12 @@ class Emission3D:
     def _jax_terms(self, inputs, row):
         """Returns zeros for the cloudy kernel path's (thermal, limb), and
         (reflected, radius) with reflected light, that carry the plain-JAX
-        path's gradient.
+        path's derivative.
 
-        The kernels have no reverse mode with clouds. In reverse mode these
-        zeros' cotangents go to the inputs through jax.vjp of the plain-JAX
-        path, recomputed then: a gradient costs what it does without the
-        kernels.
+        The kernels have no derivative with clouds. These zeros' tangent is
+        the plain-JAX path's (jax.jvp of it, recomputed then), so forward
+        and reverse mode both work, and a gradient costs what it does
+        without the kernels.
 
         Args:
           inputs: (arrs, the state's four fields, cloud_top_pa or None, the
@@ -746,24 +747,40 @@ class Emission3D:
                 winds)
             return (thermal, limb) + ((reflected, radius) if reflects else ())
 
-        @jax.custom_vjp
+        @jax.custom_jvp
         def zeros(inputs, row):
             del inputs, row
             shape = (len(self.phases_deg), self.nw)
             return (jnp.zeros(shape),) * (4 if reflects else 2)
 
-        def backward(saved, cotangent):
-            inputs, row = saved
+        def tangent(primals, tangents):
+            inputs, row = primals
             log.warn_once(
                 _logger, 'Emission3D with clouds takes its gradient on the '
                 'plain-JAX path (the float64 scattering solve): the kernel '
-                'path has no reverse mode with clouds, so a gradient takes '
+                'path has no derivative with clouds, so a gradient takes '
                 'far longer than a forward call')
-            _, pullback = jax.vjp(lambda x: plain(x, row), inputs)
-            return (*pullback(cotangent),
-                    np.zeros(row.shape, jax.dtypes.float0))
+            # Only the inputs with a tangent are differentiated: a tangent
+            # of zeros for the opacity table would be computed like any
+            # other.
+            leaves, tree = jax.tree.flatten(inputs)
+            dots = jax.tree.leaves(tangents[0])
+            moving = [i for i, dot in enumerate(dots)
+                      if not isinstance(dot, SymbolicZero)]
 
-        zeros.defvjp(lambda *saved: (zeros(*saved), saved), backward)
+            def of_moving(*values):
+                full = list(leaves)
+                for i, value in zip(moving, values):
+                    full[i] = value
+                return plain(tree.unflatten(full), row)
+
+            out = zeros(inputs, row)
+            if not moving:
+                return out, out
+            return out, jax.jvp(of_moving, [leaves[i] for i in moving],
+                                [dots[i] for i in moving])[1]
+
+        zeros.defjvp(tangent, symbolic_zeros=True)
         return zeros(inputs, row)
 
     def _table_terms(self, arrs, fields, cloud_top_pa, winds):

@@ -575,7 +575,8 @@ If such a model cannot use the kernels (no NVRTC, no C++ compiler for the
 launcher, or a table-row budget that does not fit a block's shared memory), it
 logs why once and runs the JAX path. Reverse mode on the kernel path runs
 adjoint kernels (see Gradients). Forward mode does not work on it: ``jax.jvp``
-raises ``TypeError``, with a gray deck or Doppler shifts too.
+raises ``TypeError``, with a gray deck or Doppler shifts too. (A model with
+clouds takes every derivative on the JAX path, so forward mode works there.)
 ``model.uses_kernels`` says which path runs. Set it to False to force the JAX
 path. Results agree with the JAX path to float32 rounding (5e-7 relative at
 most on the test grid).
@@ -590,11 +591,10 @@ parts stay on the JAX path:
 
 - The radius of the reflected light (the chords' optical depth of 2/3), with
   ``starlight``. It then sets the time of a call.
-- Every gradient. The kernels have no reverse mode with clouds, so a
-  gradient is the JAX path's, recomputed in the backward pass: it costs
-  what it does without the kernels, and the model warns once. Forward mode
-  (``jax.jvp``, ``jax.jacfwd``) raises ``TypeError``, as on the kernel path
-  without clouds: set ``uses_kernels = False`` for it.
+- Every derivative. The kernels have none with clouds, so a gradient is
+  the JAX path's, recomputed then: it costs what it does without the
+  kernels, and the model warns once. Forward mode (``jax.jvp``,
+  ``jax.jacfwd``) works the same way.
 
 Each kernel stages the table rows a call uses in a block's shared memory,
 and the size of that memory sets the speed. So the launcher reads the count

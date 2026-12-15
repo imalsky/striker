@@ -389,7 +389,8 @@ def test_clouds_on_the_kernel_path_equal_the_jax_path(case, ref, mie_dir):
     deck, Doppler shifts, an incident fraction per column with the phase's
     stellar angle, and the other weighting and scaling. In the first case a
     vmap over states equals single calls, and the gradient in the
-    temperature and in the clouds' extinction is the JAX path's."""
+    temperature and in the clouds' extinction, and a forward-mode tangent
+    in the temperature, are the JAX path's."""
     arguments, cloud_arguments, deck = CLOUD_CASES[case]
     doppler = 'doppler' in arguments
     atm = doppler_tests._atmosphere(NLAT, NLON, NLEV)
@@ -443,6 +444,20 @@ def test_clouds_on_the_kernel_path_equal_the_jax_path(case, ref, mie_dir):
     for mine, reference in zip(gradient(kernel), gradient(plain)):
         assert np.abs(reference).max() > 0
         assert _peak_rtol(mine, reference) < GRAD_RTOL
+
+    def tangent(model):
+        def spectrum(temperature):
+            return model.model(
+                dataclasses.replace(state, temperature=temperature),
+                cloud_state=cloud_state).fp_fs_ppm
+
+        return jax.jit(lambda t: jax.jvp(spectrum, (t,), (0.01 * t,))[1])(
+            state.temperature)
+
+    # Forward mode, which the kernels alone do not have.
+    mine, reference = tangent(kernel), tangent(plain)
+    assert np.abs(reference).max() > 0
+    assert _peak_rtol(mine, reference) < GRAD_RTOL
 
 
 def test_the_disc_kernel_blends_pixels_linearly_in_wavelength():
