@@ -432,12 +432,13 @@ __device__ __forceinline__ void column_adjoint_block(const float* __restrict__ t
                 to_lo += tr_seed * (kTwoPi * (1.0f + slope));
               }
               const float x = seed[j] * ((clipped_e ? 0.0f : by_e) + (clipped_s ? 0.0f : by_s));  // d / d raw
-              const float in_gas = x * (2.30258509299404568f * gas * cl.w);  // d / d log10 kappa
+              // d / d log10 kappa. (Past the slope's clip x is 0 and the gas's depth may be inf: 0 x inf.)
+              const float in_gas = clipped_s ? 0.0f : x * (2.30258509299404568f * gas * cl.w);
               by_temp += in_gas * lk.y;
               by_pres += in_gas * lk.z;
               by_shift += in_gas;
               by_blend += in_gas * across;
-              by_path += x * (has_gray ? gas + gray : gas);
+              by_path += clipped_s ? 0.0f : x * (has_gray ? gas + gray : gas);
               by_gray += x * cl.w;
               by_hi += seed[j] * to_hi * slope_hi[j];
               by_lo += seed[j] * to_lo * b_lo.y;

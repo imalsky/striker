@@ -199,15 +199,17 @@ def test_column_gradient_equals_the_float64_solves(name):
 
 
 def test_column_gradient_past_the_clips_is_finite():
-    """Checks layers whose dtau is far past the clips (1e20 and more): the flux does not depend on their opacity
-    there, and the opacity inputs' cotangents are finite and negligible beside the temperature's."""
-    c = _column_case(26.0, 36.0, False)
-    got = _gradients(_column_kernel(c), _column_inputs(c))
-    assert all(np.all(np.isfinite(g)) for g in got)
-    by = dict(zip(COLUMN_INPUTS, (np.abs(np.asarray(g)).max() for g in got)))
-    assert by['temperature'] > 0
-    for label in ('w_temp', 'w_pres', 'shift', 'path', 'gray'):
-        assert by[label] < 1e-12 * by['temperature'], label
+    """Checks layers whose dtau is far past the clips (1e20 and more, then past float32's largest: inf): the flux
+    does not depend on their opacity there, and the opacity inputs' cotangents are finite and negligible beside
+    the temperature's."""
+    for low, high in ((26.0, 36.0), (40.0, 46.0)):
+        c = _column_case(low, high, False)
+        got = _gradients(_column_kernel(c), _column_inputs(c))
+        assert all(np.all(np.isfinite(g)) for g in got)
+        by = dict(zip(COLUMN_INPUTS, (np.abs(np.asarray(g)).max() for g in got)))
+        assert by['temperature'] > 0
+        for label in ('w_temp', 'w_pres', 'shift', 'path', 'gray'):
+            assert by[label] < 1e-12 * by['temperature'], label
 
 
 def test_column_gradient_runs_the_adjoint_kernels_and_repeats(monkeypatch):
