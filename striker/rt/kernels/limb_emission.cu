@@ -194,27 +194,35 @@ extern "C" __global__ void limb_pack(Stencils s, const float* __restrict__ gray,
   }
 }
 
+// The cloud extinction of the crossings, for limb_partial_clouds. A crossing's cloud optical depth at a wavelength
+// is the sum over its slots of weight x table[row, wavelength].
+struct CloudSlots {
+  const int* count;    // [step, ray] the crossing's slots to read: those after are empty
+  const int2* slot;    // [step, slot, ray] (row of the table, weight [m] x the cloud's field [1/m] as float bits)
+  const float* table;  // [row, wavelength] extinction per unit field
+};
+
 // partial[blockIdx.y, lam] = sum over the block's rays of I area, in r_star^2 (the areas' unit) times
 // W m^-2 Hz^-1 sr^-1. Each block stages the used table rows for its wavelengths in shared memory; each lane
 // walks one ray's crossings, the near side of the limb top-down and then the far side back up, carrying its optical
 // depth so far: its transmission is exp(-tau), as in _limb_kernel. (A running product of 1 + expm1(-dtau) is exactly 0
 // in float32 from dtau ~ 17 on, and one of exp(-dtau) drifts by its roundings.)
-// Grid (ceil(nw / kWave), ceil(n_rays / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
-// max(n_used * (kWave + 2 pad + 1) * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in
-// list. max_rows is the most rows the launch may have memory for (the FFI launcher's limit): partial is NaN instead
-// if n_used[0] is more. The table has nw + 2 pad wavelengths a row (nw_pad at least that).
-// Pointer parameters come before the int ones, as the FFI launcher (rt/_ffi.py) passes them.
+// n_used[0] is the count of rows in list; max_rows is the most rows the launch may have memory for (the FFI
+// launcher's limit): partial is NaN instead if n_used[0] is more. The table has nw + 2 pad wavelengths a row
+// (nw_pad at least that). smem is the block's dynamic shared memory; pref, x0 and b_max its static [kWave] arrays.
+// kClouds: each crossing also adds the extinction of its clouds, which depends on the wavelength: the sum over its
+// cloud slots of weight x the slot's row of the clouds' table (_limb_kernel's klin term).
 // Three ordered steps: stage the used table rows, walk each ray's crossings, then sum over the block.
-// size-limit-ok: one kernel; split, its steps would share the tile and the per-lane sums by pointer.
-extern "C" __global__ void limb_partial(const float* __restrict__ table, const int* __restrict__ list,
-                                        const int4* __restrict__ heads, const int2* __restrict__ slots,
-                                        const int* __restrict__ steps, const double* __restrict__ area,
-                                        const float* __restrict__ pref_all, const float* __restrict__ x0_all,
-                                        const float* __restrict__ b_max_all, const int* __restrict__ n_used_ptr,
-                                        double* __restrict__ partial, int n_rays, int nw, int nw_pad, int max_rows,
-                                        int pad) {
-  extern __shared__ float smem[];
-  __shared__ float pref[kWave], x0[kWave], b_max[kWave];
+// size-limit-ok: one kernel's body; split, its steps would share the tile and the per-lane sums by pointer.
+template <bool kClouds>
+__device__ __forceinline__ void limb_block(const float* __restrict__ table, const int* __restrict__ list,
+                                           const int4* __restrict__ heads, const int2* __restrict__ slots,
+                                           const int* __restrict__ steps, const double* __restrict__ area,
+                                           const float* __restrict__ pref_all, const float* __restrict__ x0_all,
+                                           const float* __restrict__ b_max_all, const int* __restrict__ n_used_ptr,
+                                           CloudSlots cloud, double* __restrict__ partial, int n_rays, int nw,
+                                           int nw_pad, int max_rows, int pad, int n_cloud_slots, int nw_cloud,
+                                           float* smem, float* pref, float* x0, float* b_max) {
   const int n_slots = slot_count(pad);
   const int width = kWave + 2 * pad;  // wavelengths staged per table row
   const int stride = width + 1;       // the row's stride in floats, odd against bank conflicts
@@ -266,10 +274,24 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
     const float off = __int_as_float(head.x);
     const float inv_t = __int_as_float(head.y);
     const float gray = __int_as_float(head.w);  // 0 without a gray cloud: the sum below is then the gas's bits
+    if (kClouds) {
+      // mix becomes the crossing's optical depth: the gas's and the gray one, then each cloud slot's.
+#pragma unroll
+      for (int j = 0; j < kWave; ++j) mix[j] = expf(mix[j] + off) + gray;
+      const int n_cloud = cloud.count[at];
+      for (int c = 0; c < n_cloud; ++c) {
+        const int2 slot = cloud.slot[(st * n_cloud_slots + c) * n_rays + g];
+        const float w = __int_as_float(slot.y);
+        if (w == 0.0f) continue;
+        const float* row = cloud.table + static_cast<long long>(slot.x) * nw_cloud;
+#pragma unroll
+        for (int j = 0; j < kWave; ++j) mix[j] += w * row[min(lam0 + j, nw - 1)];
+      }
+    }
     bool still = false;
 #pragma unroll
     for (int j = 0; j < kWave; ++j) {
-      const float raw = expf(mix[j] + off) + gray;
+      const float raw = kClouds ? mix[j] : expf(mix[j] + off) + gray;
       const float d = raw > kDtauMax ? kDtauMax : raw;  // NaN stays NaN, as in jnp.minimum (not so fminf)
       // B = pref / expm1(x), x = h nu / k T; from x = 1 on as pref e / (1 - e), e = exp(-x), whose 1 - e
       // keeps float32 accuracy there (as 1 - exp(-d) below).
@@ -302,6 +324,40 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
     for (int w = 0; w < static_cast<int>(blockDim.x / kWarp); ++w) total += warp_sum[w * kWave + tid];
     partial[static_cast<long long>(blockIdx.y) * nw + lam0 + tid] = total;
   }
+}
+
+// The limb's sums without clouds: see limb_block.
+// Grid (ceil(nw / kWave), ceil(n_rays / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
+// max(n_used * (kWave + 2 pad + 1) * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in
+// list. Pointer parameters come before the int ones, as the FFI launcher (rt/_ffi.py) passes them.
+extern "C" __global__ void limb_partial(const float* __restrict__ table, const int* __restrict__ list,
+                                        const int4* __restrict__ heads, const int2* __restrict__ slots,
+                                        const int* __restrict__ steps, const double* __restrict__ area,
+                                        const float* __restrict__ pref_all, const float* __restrict__ x0_all,
+                                        const float* __restrict__ b_max_all, const int* __restrict__ n_used_ptr,
+                                        double* __restrict__ partial, int n_rays, int nw, int nw_pad, int max_rows,
+                                        int pad) {
+  extern __shared__ float smem[];
+  __shared__ float pref[kWave], x0[kWave], b_max[kWave];
+  limb_block<false>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr, CloudSlots{},
+                    partial, n_rays, nw, nw_pad, max_rows, pad, 0, 0, smem, pref, x0, b_max);
+}
+
+// The limb's sums with clouds: as limb_partial, and each crossing adds its cloud slots (see CloudSlots).
+// n_cloud_slots: the slots a crossing has room for; nw_cloud: the wavelengths a row of the clouds' table has
+// (at least nw).
+extern "C" __global__ void limb_partial_clouds(const float* __restrict__ table, const int* __restrict__ list,
+                                               const int4* __restrict__ heads, const int2* __restrict__ slots,
+                                               const int* __restrict__ steps, const double* __restrict__ area,
+                                               const float* __restrict__ pref_all, const float* __restrict__ x0_all,
+                                               const float* __restrict__ b_max_all,
+                                               const int* __restrict__ n_used_ptr, CloudSlots cloud,
+                                               double* __restrict__ partial, int n_rays, int nw, int nw_pad,
+                                               int max_rows, int pad, int n_cloud_slots, int nw_cloud) {
+  extern __shared__ float smem[];
+  __shared__ float pref[kWave], x0[kWave], b_max[kWave];
+  limb_block<true>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr, cloud, partial,
+                   n_rays, nw, nw_pad, max_rows, pad, n_cloud_slots, nw_cloud, smem, pref, x0, b_max);
 }
 
 // total[lam] = sum over b of partial[b, lam], in order. Grid: ceil(nw / blockDim.x) blocks.

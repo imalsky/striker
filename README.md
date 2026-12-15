@@ -140,10 +140,11 @@ The opacity tables that striker builds (`from_dat`, `from_pca`, `from_prt`) incl
 
 Transmission and emission run in float32 by default (`dtype=np.float64` for a reference run), the emission two-stream
 solve included when there are no clouds. That changes transit depths by ~0.01 ppm (more with more rays) and clear-sky
-emission by ~1e-6 relative (measured on a GCM grid). With clouds the emission solve runs in float64: the
-scattering solve in float32 lost 2-5% on some toy columns. One case differs on a GPU: clouds that are gray and do not
-scatter (a `gray_deck` with albedo 0) leave no scattering solve, and run on the float32 kernels, within 3e-7 of the
-float64 model on a GCM grid. Measured on the tutorial grid (48 × 96 × 60), R = 10⁶
+emission by ~1e-6 relative (measured on a GCM grid). With clouds the emission solve runs in float64 on a CPU: the
+tridiagonal scattering solve in float32 lost 2-5% on some toy columns. On a GPU, columns with clouds run on float32
+kernels: clouds that are gray and do not scatter (a `gray_deck` with albedo 0) leave no scattering solve (within 3e-7
+of the float64 model on a GCM grid), and the others take another arithmetic for the same equations (within 7e-7; see
+`docs/method_emission.rst`). Measured on the tutorial grid (48 × 96 × 60), R = 10⁶
 window (2,598 wavelengths), against the original C codes (striker timed with a float64 clear-sky solve):
 
 | | C code (-O2, 1 core) | striker, M1 Pro CPU | striker, H200 GPU |
@@ -160,7 +161,8 @@ call also builds the geometry and compiles: ~0.8–1.8 s on either device, ~0.25
 cache (on by default; `STRIKER_COMPILATION_CACHE=0` turns it off) holds the compiled code. Emission times are second
 calls. For a clear (non-scattering) atmosphere, emission skips the two-stream tridiagonal solves, which cannot change
 the result there; with `full_solve=True` (as the C code does) it runs at ~0.75× the C code's speed per core. With
-clouds the full solve runs (on a GPU, gray clouds that do not scatter skip it: it cannot change the result there).
+clouds the full solve runs (on a GPU, gray clouds that do not scatter skip it: it cannot change the result there,
+and clouds that scatter run a float32 kernel for the same equations).
 The CPU times use ~4–6 cores.
 
 Memory: both transmission backends keep to `max_memory_gb` (default 2 GB). In the fast backend that covers the ray

@@ -735,7 +735,7 @@ def _check_cloud_range(ca, dtype):
       ValueError: If extinction x efficiency reaches dtype's largest value
         / 1e6 (path lengths reach ~1e6 m), which would give inf * 0 = NaN.
     """
-    biggest = float(np.max(ca.fields)) * float(np.max(np.abs(ca.ext)))
+    biggest = float(np.max(ca.fields)) * ca.ext_peak
     limit = float(np.finfo(dtype).max) / 1e6
     if not biggest < limit:
         raise ValueError(

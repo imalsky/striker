@@ -42,6 +42,7 @@ from striker.rt import doppler as doppler_lib
 from striker.rt import fast_transit
 from striker.rt import flux
 from striker.rt import geometry
+from striker.rt import scatter_cuda
 from striker.utils import log
 from striker.opacity import lookup as opacity_lookup
 from striker import results
@@ -459,6 +460,7 @@ def clear_model_cache():
         _STAR_CACHE.clear()
         _PADDED_CACHE.clear()
         _V_LOS_CACHE.clear()
+        _CLOUD_TABLES.clear()
 
 
 # The column solve's device copy of the opacity table, kept between calls
@@ -2185,6 +2187,44 @@ def _padded_table(table, pad):
     return padded
 
 
+# What the last call's cloud tables hold, and their device copies for the
+# scattering kernels (a documented cache): clouds.prepare returns the same
+# tables for the same clouds, and reading 2e7 table values takes longer than
+# the solve.
+_CLOUD_TABLES = {}
+
+
+def _same_tables(last, source):
+    """Whether a cache entry is of these tables: the same arrays, which
+    cannot have changed in place (clouds.prepare's are read-only)."""
+    return last is not None and all(
+        a is b and not (isinstance(a, np.ndarray) and a.flags.writeable)
+        for a, b in zip(last[0], source))
+
+
+def _table_facts(clouds):
+    """Whether each cloud's albedo table has a positive value, and whether
+    every extinction table is gray: ([ncloud] bool, bool)."""
+    source = (clouds.ext, clouds.albedo)
+    last = _CLOUD_TABLES.get('facts')
+    if not _same_tables(last, source):
+        ext = np.asarray(clouds.ext)
+        bright = [bool(np.any(np.asarray(a) > 0)) for a in clouds.albedo]
+        last = (source, (bright, not np.any(ext != ext[..., :1])))
+        _CLOUD_TABLES['facts'] = last
+    return last[1]
+
+
+def _scatter_tables(clouds):
+    """scatter_cuda.cloud_tables of a CloudArrays' tables, on the device."""
+    source = (clouds.ext, clouds.albedo, clouds.asymmetry)
+    last = _CLOUD_TABLES.get('device')
+    if not _same_tables(last, source):
+        last = (source, scatter_cuda.cloud_tables(*source))
+        _CLOUD_TABLES['device'] = last
+    return last[1]
+
+
 def _gray_absorbers(clouds, longest):
     """Sums the clouds' extinction per cell, if they are gray absorbers.
 
@@ -2200,11 +2240,12 @@ def _gray_absorbers(clouds, longest):
         kernels).
     """
     ext = np.asarray(clouds.ext)
+    bright, gray = _table_facts(clouds)
     scatters = [
-        np.any(np.asarray(albedo) > 0) and np.any(np.asarray(scale) > 0)
-        for albedo, scale in zip(clouds.albedo, clouds.albedo_scale)
+        b and np.any(np.asarray(scale) > 0)
+        for b, scale in zip(bright, clouds.albedo_scale)
     ]
-    if any(scatters) or np.any(ext != ext[..., :1]):
+    if any(scatters) or not gray:
         return None
     cloud = np.arange(ext.shape[0]).reshape(-1, 1, 1, 1)
     kappa = (np.asarray(clouds.fields) *
@@ -2303,6 +2344,35 @@ class _Launched:
         return np.asarray(self._array)
 
 
+def _kernel_table(st):
+    """The opacity table the column kernels read for a Setup.
+
+    Returns:
+        (tab, pad, dlnlam): st.tab, 0 and 0.0 without Doppler shifts; with
+        them the table padded by pad pixels on each side (_padded_table)
+        and the grid's ln-uniform step. None, with a warning, if the grid is
+        more than KERNEL_LN_UNIFORM from ln-uniform with Doppler shifts.
+    """
+    if st.v_los is None:
+        return st.tab, 0, 0.0
+    deviation = fast_transit.ln_uniform_deviation(st.wl)
+    if deviation > KERNEL_LN_UNIFORM:
+        log.warn_once(
+            _logger,
+            'the wavelength grid is %.2g pixels from ln-uniform, over the %g '
+            'the Doppler column kernels take: the columns run on the slower '
+            '\'point\' kernel (OpacityTable.to_ln_uniform gives an exact '
+            'grid)',
+            deviation,
+            KERNEL_LN_UNIFORM,
+            key='column_cuda.flux_ffi ln-uniform')
+        return None
+    dlnlam = float(np.log(st.wl[-1] / st.wl[0]) / (st.wl.size - 1))
+    pad = fast_transit.doppler_pad(float(jnp.abs(st.v_los).max()), dlnlam)
+    pad = -(-pad // _KERNEL_PAD_STEP) * _KERNEL_PAD_STEP
+    return [*st.tab[:3], _padded_table(st.tab[3], pad)], pad, dlnlam
+
+
 def _kernel_columns(st, dl):
     """Solves the disc's columns with the CUDA kernels' gray and Doppler
     features: columns with Doppler shifts, or with clouds that are gray
@@ -2333,24 +2403,10 @@ def _kernel_columns(st, dl):
         gray = _gray_absorbers(st.clouds, float(jnp.max(dl)))
         if gray is None:
             return None
-    tab, pad, dlnlam = st.tab, 0, 0.0
-    if st.v_los is not None:
-        deviation = fast_transit.ln_uniform_deviation(st.wl)
-        if deviation > KERNEL_LN_UNIFORM:
-            log.warn_once(
-                _logger,
-                'the wavelength grid is %.2g pixels from ln-uniform, over '
-                'the %g the Doppler column kernels take: the columns run on '
-                'the slower \'point\' kernel (OpacityTable.to_ln_uniform '
-                'gives an exact grid)',
-                deviation,
-                KERNEL_LN_UNIFORM,
-                key='column_cuda.flux_ffi ln-uniform')
-            return None
-        dlnlam = float(np.log(st.wl[-1] / st.wl[0]) / (st.wl.size - 1))
-        pad = fast_transit.doppler_pad(float(jnp.abs(st.v_los).max()), dlnlam)
-        pad = -(-pad // _KERNEL_PAD_STEP) * _KERNEL_PAD_STEP
-        tab = [*st.tab[:3], _padded_table(st.tab[3], pad)]
+    shifted = _kernel_table(st)
+    if shifted is None:
+        return None
+    tab, pad, dlnlam = shifted
     try:
         rows = column_cuda.row_limit(tab[3], pad)
         launch = _KernelLaunch(st.P, dl, tab, _visible_disc(st), gray,
@@ -2375,6 +2431,110 @@ def _kernel_columns(st, dl):
                   reason,
                   n_calls,
                   key=('column_cuda.flux_ffi', log.magnitude(n_calls, 10.0)))
+    return None
+
+
+@functools.partial(jax.jit,
+                   static_argnames=('dlnlam', 'pad', 'max_table_rows', 'nbin',
+                                    'opts'))
+def _scatter_fluxes(temperature, pressure, dl, tab, disc, clouds, optics,
+                    starlight, v_los, dlnlam, *, pad, max_table_rows, nbin,
+                    opts):
+    """The disc's thermal and reflected light at every wavelength by
+    scatter_cuda.flux_ffi.
+
+    Args:
+        temperature, pressure, dl, tab, disc, v_los, dlnlam, pad,
+            max_table_rows: As _ffi_fluxes takes them.
+        clouds: (fields, bins, albedo_scale, asymmetry_scale) of the
+            Setup's CloudArrays.
+        optics, nbin: Its scatter_cuda.CloudTables.
+        starlight: None, or the columns' (mu_0, incident_frac).
+        opts: The static Options (g0_weighting, delta_eddington).
+
+    Returns:
+        scatter_cuda.flux_ffi's (thermal, reflected over B_star (r_star /
+        orb_sep)^2 or None).
+    """
+    shift = None
+    if v_los is not None:
+        pixel, fraction = doppler_lib.split_shift(
+            doppler_lib.pixel_shift(v_los, dlnlam))
+        shift = (pixel, doppler_lib.wavelength_weight(fraction, dlnlam), pad)
+    return scatter_cuda.flux_ffi(
+        _pair_lookup(temperature, pressure, tab[0], tab[1]), dl, temperature,
+        tab, *disc, clouds, scatter_cuda.CloudTables(optics, nbin),
+        max_table_rows=max_table_rows, shift=shift, starlight=starlight,
+        delta_eddington=opts.delta_eddington, g0_weighting=opts.g0_weighting)
+
+
+def _scatter_columns(st, dl):
+    """Solves the disc's columns with clouds that scatter, or whose
+    extinction changes with wavelength, with the float32 CUDA kernels
+    (scatter_cuda): two_stream's equations as one sweep up each column.
+
+    Args:
+        st: A Setup with clouds.
+        dl: The cells' path lengths [m].
+
+    Returns:
+        ((nw,) thermal flux, (nw,) reflected flux), or None if the kernels
+        cannot do these columns (then the 'point' kernel does, in float64):
+        the full solve was asked for, a cloud's extinction is beyond
+        float32, the table is not float32 on a GPU; or, warned about, the
+        grid is not ln-uniform with Doppler (_kernel_table); or, counted in
+        _FALLBACKS and warned about, the table rows do not fit a block's
+        shared memory or the kernels' launcher cannot be built (rt/_ffi).
+    """
+    ca = st.clouds
+    if (ca is None or st.opts.full_solve or
+            not column_cuda.supported(st.T, st.tab[3])):
+        return None
+    # (inf x a path length of 0 would be NaN in the kernels.)
+    longest = max(float(jnp.max(dl)), 1.0)
+    if not (np.max(ca.fields) * ca.ext_peak * longest < np.finfo(
+            np.float32).max):
+        return None
+    shifted = _kernel_table(st)
+    if shifted is None:
+        return None
+    tab, pad, dlnlam = shifted
+    try:
+        rows = scatter_cuda.row_limit(tab[3], pad)
+        tables = _scatter_tables(ca)
+        starlight = None
+        if st.opts.reflected:
+            starlight = (jnp.asarray(st.mu_0), jnp.asarray(st.incident_frac))
+        thermal, star = _scatter_fluxes(
+            st.T, st.P, dl, tab, _visible_disc(st),
+            tuple(jnp.asarray(x) for x in (ca.fields, ca.bins, ca.albedo_scale,
+                                           ca.asymmetry_scale)),
+            tables.optics, starlight, st.v_los, dlnlam, pad=pad,
+            max_table_rows=rows, nbin=tables.nbin, opts=st.opts)
+        thermal = np.asarray(thermal)
+        if not np.all(np.isnan(thermal)):
+            if star is None:
+                return thermal, np.zeros(st.wl.size)
+            # The incident flux factor two_stream forms: B_star (r_star /
+            # orb_sep)^2, in float64.
+            b_star = np.asarray(
+                two_stream.planck_nu(constants.C / np.asarray(st.wl, float),
+                                     jnp.asarray(st.t_star, jnp.float64)))
+            return thermal, np.asarray(star) * b_star * (st.r_star /
+                                                         st.orb_sep)**2
+        reason = (f'the columns use more than the {rows} table rows a '
+                  f'block\'s shared memory holds with {pad} pixels of Doppler '
+                  'padding (or every flux is NaN)')
+    except (column_cuda.Unsupported, _ffi.FFIError) as err:
+        reason = str(err)
+    _FALLBACKS['scatter_cuda.flux_ffi'] += 1
+    n_calls = _FALLBACKS['scatter_cuda.flux_ffi']
+    log.warn_once(_logger,
+                  '%s; the cloudy columns ran on the slower float64 path '
+                  'instead, %d calls so far',
+                  reason,
+                  n_calls,
+                  key=('scatter_cuda.flux_ffi', log.magnitude(n_calls, 10.0)))
     return None
 
 
@@ -2754,6 +2914,11 @@ def _solve(st, idx, dl=None, batch=500, progress=None, by=None):
             if progress is not None:
                 progress.update(nw)
             return thermal, np.zeros(nw), None, None
+        fluxes = _scatter_columns(st, dl)
+        if fluxes is not None:
+            if progress is not None:
+                progress.update(nw)
+            return fluxes[0], fluxes[1], None, None
     if kernel == 'block':
         n = min(BLOCK, nw)
         # Fixed-size blocks: the last one ends at the table's end.

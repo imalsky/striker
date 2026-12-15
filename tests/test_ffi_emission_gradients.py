@@ -336,6 +336,27 @@ def test_limb_gradient_refuses_the_table_and_is_nan_over_the_budget():
     assert all(np.all(np.isnan(g)) for g in got)
 
 
+def test_limb_gradient_with_clouds_is_refused():
+    """Checks a call with clouds has no reverse mode: a gradient in the temperatures, or in the cloud field alone,
+    raises TypeError. (The kernels read each cloud weight's bits as an integer, so the field's gradient would be a
+    silent 0.)"""
+    c = _limb_case(*LIMB_CASES['moderate'])
+    rng = np.random.default_rng(5)
+    field = jnp.asarray(rng.uniform(0.0, 1.0, (2, kernels.LIMB_CELLS)), jnp.float32)
+    row = jnp.asarray(rng.integers(0, 3, (2, kernels.LIMB_CELLS)))
+    table = jnp.asarray(rng.uniform(0.5, 2.0, (3, kernels.NW)), jnp.float32)
+
+    def loss(tav, field):
+        return jnp.sum(c['cot'] * limb_cuda.sums_ffi(c['tab'], c['prep'], tav, c['pref'], c['x0'], c['idx'],
+                                                     c['wts'], c['area2'], c['first'], clouds=(field, row, table)))
+
+    assert np.all(np.isfinite(loss(c['tav'], field)))
+    assert loss(c['tav'], field) != loss(c['tav'], 2.0 * field)
+    for argnum in (0, 1):
+        with pytest.raises(TypeError, match='no gradient for a call with clouds'):
+            jax.grad(loss, argnums=argnum)(c['tav'], field)
+
+
 def test_limb_gradient_reads_no_table_row_for_a_crossing_with_no_path():
     """Checks the table rows that reverse mode counts against the budget: a cell that only crossings with no path
     name adds none, though reverse mode keeps the other crossings' nodes of weight 0."""

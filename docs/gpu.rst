@@ -40,16 +40,20 @@ solve, and ``phase_curve`` adds a third:
    cell with Doppler. The solve is ``thermal_pure_absorption`` without
    clouds, and the full ``two_stream`` with clouds or ``full_solve``.
 
-   Two of these cases run on the CUDA column kernels instead
-   (``column_cuda.flux_ffi``, the kernels ``Emission3D`` uses): Doppler
+   Three of these cases run on CUDA column kernels instead. Two take
+   ``column_cuda.flux_ffi``, the kernels ``Emission3D`` uses: Doppler
    shifts, and clouds that are gray and do not scatter (an opaque deck with
    albedo 0, the default of ``gray_deck``, or a thin gray absorber). Such
    clouds add a gray kappa to each cell, and the solve is
    ``thermal_pure_absorption``: without scattering it equals ``two_stream``
    to rounding (1e-15 in float64), and there is no reflected light. The
-   conditions are those of the ``'block'`` path's CUDA kernels (float32 on a
-   GPU, NVRTC, the total flux, every wavelength, no ``full_solve``), and
-   three more:
+   third takes ``scatter_cuda.flux_ffi``: clouds that scatter or whose
+   extinction changes with wavelength, with or without Doppler shifts and
+   reflected light. It solves ``two_stream``'s equations in float32 by
+   another arithmetic ("The float32 solve with scattering" in
+   :doc:`method_emission`). The conditions are those of the ``'block'``
+   path's CUDA kernels (float32 on a GPU, NVRTC, the total flux, every
+   wavelength, no ``full_solve``), and three more:
 
    - ``g++``, for the launcher of the XLA custom calls (below);
    - the table rows that the cells use fit in a block's shared memory (see
@@ -64,8 +68,8 @@ solve, and ``phase_curve`` adds a third:
    With Doppler the kernels read a copy of the table with more pixels on
    each side: the fastest line-of-sight speed in pixels plus 2, rounded up to
    a multiple of 4 (4 pixels for 8 km/s at R = 10,000, 32 for 8 km/s at
-   R = 10⁶). A gray kappa that float32 cannot hold keeps the ``'point'``
-   kernel.
+   R = 10⁶). A cloud whose optical depth through a cell float32 cannot hold
+   keeps the ``'point'`` kernel.
 
    These spectra differ from the ``'point'`` kernel's at float32 rounding:
    up to 5e-7 of the largest flux against the float64 model on a test grid,
@@ -78,7 +82,14 @@ solve, and ``phase_curve`` adds a third:
    such clouds and ``wavelength_stride=1`` also runs these float32 kernels,
    as it does for a clear atmosphere: a level's change below about 1e-6 of
    the flux is rounding. (With a larger stride it solves a subset of the
-   wavelengths, on the ``'point'`` kernel.)
+   wavelengths, on the ``'point'`` kernel.) With clouds that scatter, the
+   disc's thermal flux is within 5e-7 of the float64 model on the test
+   grid and 7e-7 on the GCM grid with Mg2SiO4 clouds, and the reflected flux
+   within 4e-7 of its largest value on the test grid and 7e-8 on the GCM
+   grid. With Doppler shifts as well, the GCM
+   grid's spectrum is 7e-5 to 4e-4 from the float64 model, as the clear
+   Doppler kernels' is (8e-5 to 3e-4): that is the shifted lookup on that
+   table, not the clouds.
 
    An ``EmissionModel`` starts these columns before its setup from the
    second call on, as it does the clear columns, so they run beside the
@@ -86,7 +97,15 @@ solve, and ``phase_curve`` adds a third:
    wavelengths, an RTX 6000 Ada, idle cores) a call takes 0.09 s with
    Doppler shifts, with or without an opaque deck, and 0.07 s with the deck
    alone, against 0.07 s clear. The ``'point'`` kernel and the XLA limb took
-   3.0 s and 8.0 s.
+   3.0 s and 8.0 s. The columns with clouds that scatter start after the
+   setup. With Mg2SiO4 clouds a call takes 0.10 s on the day side and
+   0.11 s on the night side, where more columns are cloudy, against 9.5 s
+   on the float64 ``'point'`` kernel (calls in a row, as a retrieval makes
+   them: the card slows after about 0.1 s of work without a pause). The
+   time grows with the cloudy cells: 0.13 to 0.20 s with a haze in every
+   layer, and 0.13 to 0.15 s with those clouds and Doppler shifts. With
+   reflected light a call takes 0.5 s: the ``'tau=2/3'`` radius it needs
+   is an XLA pass.
 ``'phases'``
    When: ``phase_curve`` with ``slant_sampling=False`` and no clouds,
    Doppler, ``full_solve`` or ``return_columns`` (``slant_sampling`` is on by
@@ -114,16 +133,20 @@ The limb of forward emission (``emitting_radius='limb'``) is summed by
 - the opacity is a table (``TableOpacity``) on a GPU, and the model is
   float32;
 - ``kappa_blend`` is not ``'linear'``;
-- no clouds as extinction and no returned rays (``return_columns``);
+- no returned rays (``return_columns``);
 - NVRTC is available.
 
-Doppler shifts and an opaque deck run in the same kernels, through
+Doppler shifts, an opaque deck and clouds run in the same kernels, through
 ``limb_cuda.sums_ffi``. The deck is the hard surface of the XLA path: it adds
 its optical depth to each crossing below its top, and a near-side crossing
 there emits at the temperature of the surface that the ray meets
 (``fast_transit.limb_surface``). On a test grid the limb sums are within
 1e-7 of the float64 XLA path's. A cloud that is not an opaque deck is
-extinction on the limb, and keeps the XLA path.
+extinction on the limb: each crossing adds its clouds' optical depth, from
+the clouds' table at the crossing's wavelengths (the clouds are not Doppler
+shifted, as on the XLA path). The kernels have no gradient for a call with
+clouds: ``sums_ffi`` raises ``TypeError`` under ``jax.grad``, also for a
+gradient in the cloud fields alone.
 
 Otherwise the XLA path runs. The kernels can also raise
 ``limb_cuda.Unsupported``: for example, the limb crossings exceed the kernels'
@@ -163,8 +186,8 @@ Requirements
   ``Emission3D`` uses the JAX path.
 - ``g++`` on ``PATH``, only for the kernels that run inside ``jax.jit`` and
   ``jax.vmap`` as XLA custom calls. ``Emission3D`` uses them, and forward
-  ``emission()`` with Doppler shifts, an opaque deck, or gray clouds that do
-  not scatter. A clear forward call does not.
+  ``emission()`` with Doppler shifts or clouds. A clear forward call does
+  not.
 
 At first use of those kernels, striker compiles a small launcher
 (``striker/rt/kernels/ffi_launch.cc``) against the FFI headers of the
@@ -194,7 +217,7 @@ Forward emission:
   is for the process. The limb's count is for each model, but each of its
   messages shows once in a process: a second model's first such call is
   silent.
-- With Doppler shifts or a deck, the kernels stage the table rows a call
+- With Doppler shifts or clouds, the kernels stage the table rows a call
   uses in a block's shared memory. On an RTX 6000 Ada the column kernels
   hold at most 1488 rows without Doppler (the limb kernels 1487), 1011 with
   a padding of 4 pixels and 766 with 8. The padding grows with the

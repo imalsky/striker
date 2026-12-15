@@ -839,6 +839,19 @@ def _cloud_kappa(cpairs, start, n):
     return (f[..., None] * rows).sum(axis=0)
 
 
+@functools.partial(jax.jit, static_argnames=('shell', 'dtype'))
+def _cloud_fields_on_pairs(f, b, pm, pk, *, shell, dtype):
+    """Transit3D.cloud_pairs' fields and bins: the fields in dtype, averaged
+    over each shell's two levels with shell 'c' or 'mid', both on the pairs
+    (columns pm, levels pk). One program instead of several eager gathers."""
+    f = jnp.asarray(f, dtype)
+    if shell == 'c':
+        f = 0.5 * (f + jnp.concatenate([f[..., 1:], f[..., -1:]], axis=-1))
+    elif shell == 'mid':
+        f = 0.5 * (f + jnp.concatenate([f[..., :1], f[..., :-1]], axis=-1))
+    return f[:, :, pm, pk], b[:, :, pm, pk]
+
+
 def crossing_dtau(cell_ln_kappa, klin, idx, wts, log_blend, gas=None):
     """Each crossing's optical depth (n_rows, n) for one phase.
 
@@ -1295,6 +1308,7 @@ class Transit3D:
         self._limb_prepare_jit = None
         self._limb_cuda = None
         self._limb_ffi_jit = None
+        self._cloud_table = None  # cloud_pairs' (tables, device copy)
         self._limb_moving_jit = None
         self._limb_deck_jit = None
         self._limb_xla_calls = 0  # calls limb_cuda could not do
@@ -1721,18 +1735,24 @@ class Transit3D:
           the batches).
         """
         f, b, tab = clouds
-        f = jnp.asarray(f, self.dtype)
-        if self.shell == 'c':
-            f = 0.5 * (f + jnp.concatenate([f[..., 1:], f[..., -1:]], axis=-1))
-        elif self.shell == 'mid':
-            f = 0.5 * (f + jnp.concatenate([f[..., :1], f[..., :-1]], axis=-1))
-        else:
-            check_shell(self.shell)
-        tab = jnp.asarray(tab, self.dtype)
-        tab = jnp.pad(tab, ((0, 0), (0, 0),
-                            (0, self.nchunk * self.chunk - tab.shape[-1])))
-        return f[:, :, self.pm, self.pk], jnp.asarray(b)[:, :, self.pm,
-                                                         self.pk], tab
+        check_shell(self.shell)
+        fields, bins = _cloud_fields_on_pairs(f, jnp.asarray(b), self.pm,
+                                              self.pk, shell=self.shell,
+                                              dtype=np.dtype(self.dtype))
+        # The padded device table of the last call's table, kept while that
+        # is the same read-only array (clouds.prepare returns the same
+        # tables for the same clouds): the copy takes longer than a limb's
+        # kernels.
+        kept = self._cloud_table
+        if kept is None or kept[0] is not tab:
+            padded = jnp.pad(
+                jnp.asarray(tab, self.dtype),
+                ((0, 0), (0, 0),
+                 (0, self.nchunk * self.chunk - np.shape(tab)[-1])))
+            kept = (tab, padded)
+            if isinstance(tab, np.ndarray) and not tab.flags.writeable:
+                self._cloud_table = kept
+        return fields, bins, kept[1]
 
     def cloud_kappa(self, cpairs, start):
         """Computes the cloud extinction for one wavelength batch.
@@ -2247,14 +2267,16 @@ class Transit3D:
             n, n_rows, width, clouds is not None, bool(self.doppler),
             self.max_memory_gb if max_memory_gb is None else max_memory_gb)
         cp = None if clouds is None else self.cloud_pairs(clouds)
-        # limb_cuda.sums_ffi does the calls with Doppler shifts or a deck:
-        # the same kernels as LimbKernel, through XLA custom calls.
+        # limb_cuda.sums_ffi does the calls with Doppler shifts, a deck or
+        # clouds: the same kernels as LimbKernel, through XLA custom calls.
+        # (Not under a tracer: the kernels' cloud weights carry no
+        # derivative, so a gradient in the cloud fields would be 0.)
+        traced = (T, P, u, v, deck, *(() if clouds is None else clouds[:2]))
         ffi = (self._has_table() and
-               (self.doppler or deck is not None) and
-               limb_cuda.ffi_supported(self, clouds, return_rays,
+               (self.doppler or deck is not None or clouds is not None) and
+               limb_cuda.ffi_supported(self, return_rays,
                                        arrs['opac']['tab']) and
-               not any(isinstance(x, jax.core.Tracer)
-                       for x in (T, P, u, v, deck)))
+               not any(isinstance(x, jax.core.Tracer) for x in traced))
         shifts = [None] * nq
         if self.doppler and ffi:
             # One compiled program, as without Doppler below.
@@ -2319,7 +2341,7 @@ class Transit3D:
                          log_lib.magnitude(self._limb_xla_calls, 10.0)))
         if ffi:
             sums = self._limb_ffi_sums(arrs, pre, phases, deck_rel, deck_geo,
-                                       pref_all, x0_all)
+                                       pref_all, x0_all, cp)
             if sums is not None:
                 return sums
         if table not in self._limb_sweep_jits:
@@ -2355,9 +2377,10 @@ class Transit3D:
         # (q, limb, l, j, nw), the limb_map order.
         return total, np.concatenate(rays, axis=-1)[..., :self.nw], geo['area']
 
-    def _limb_ffi_sums(self, arrs, pre, phases, deck_rel, deck_geo, pref, x0):
-        """limb_emission's sums by limb_cuda.sums_ffi, with Doppler shifts
-        and an opaque deck's surface.
+    def _limb_ffi_sums(self, arrs, pre, phases, deck_rel, deck_geo, pref, x0,
+                       cp=None):
+        """limb_emission's sums by limb_cuda.sums_ffi, with Doppler shifts,
+        an opaque deck's surface and the clouds' extinction.
 
         Args:
           arrs: The model's arrays, with a table-backed opacity.
@@ -2365,6 +2388,7 @@ class Transit3D:
           phases: Per phase, (idx, wts, area2, shift [pixels] or None).
           deck_rel, deck_geo: None, or as _limb_kernel's.
           pref, x0: limb_planck_factors of the wavelengths.
+          cp: None, or cloud_pairs of the call's clouds.
 
         Returns:
           (nphase, nw) float64 limb sums, or None if the kernels cannot do
@@ -2382,7 +2406,7 @@ class Transit3D:
                     static_argnames=('nl', 'nt', 'pad', 'max_table_rows'))
             sums = np.asarray(
                 self._limb_ffi_jit(tab, pre['kw']['prep'], pre['tav'], pref,
-                                   x0, phases, deck_rel, deck_geo,
+                                   x0, phases, deck_rel, deck_geo, cp,
                                    nl=self.nlat, nt=self.ntau, pad=self.pad,
                                    max_table_rows=rows), float)
             if not np.any(np.all(np.isnan(sums), axis=1)):
@@ -2930,7 +2954,7 @@ def limb_surface(deck_rel, deck_geo, idx, wts, tav, nl, nt):
 
 
 def _limb_ffi_phases(tab, prep, tav, pref, x0, phases, deck_rel, deck_geo,
-                     *, first, nl, nt, pad, max_table_rows):
+                     cp=None, *, first, nl, nt, pad, max_table_rows):
     """Every phase's limb sums by limb_cuda.sums_ffi (one program).
 
     Args:
@@ -2942,6 +2966,8 @@ def _limb_ffi_phases(tab, prep, tav, pref, x0, phases, deck_rel, deck_geo,
         weights), the rays' areas and, with Doppler, each crossing cell's
         shift [pixels] (else None).
       deck_rel, deck_geo: None, or as _limb_kernel's.
+      cp: None, or Transit3D.cloud_pairs of the call's clouds: (fields
+        (ncloud, nlat, A) [1/m], bins, ext (ncloud, nbin, >= nw)).
       first: (nf, nt + 1) bool numpy array, which crossings are ray r's.
       nl, nt: Latitudes and levels.
       pad: The table's Doppler padding [pixels].
@@ -2951,6 +2977,14 @@ def _limb_ffi_phases(tab, prep, tav, pref, x0, phases, deck_rel, deck_geo,
       (nphase, nw) float64 limb sums; a phase whose crossings use more than
       max_table_rows table rows is NaN at every wavelength.
     """
+    clouds = None
+    if cp is not None:
+        fields, bins, ext = cp
+        nbin = ext.shape[1]
+        first_row = jnp.arange(ext.shape[0]).reshape((-1,) + (1,) *
+                                                     (bins.ndim - 1)) * nbin
+        clouds = (fields.astype(jnp.float32), first_row + bins,
+                  ext.astype(jnp.float32).reshape(-1, ext.shape[2]))
     out = []
     for idx, wts, area2, shift in phases:
         surface = None
@@ -2963,7 +2997,7 @@ def _limb_ffi_phases(tab, prep, tav, pref, x0, phases, deck_rel, deck_geo,
         out.append(
             limb_cuda.sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2,
                                first, max_table_rows=max_table_rows,
-                               shift=shift, surface=surface))
+                               shift=shift, surface=surface, clouds=clouds))
     return jnp.stack(out)
 
 

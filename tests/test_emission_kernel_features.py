@@ -1,9 +1,10 @@
-"""Forward emission with Doppler shifts or an opaque deck, on the CUDA kernels.
+"""Forward emission with Doppler shifts or clouds, on the CUDA kernels.
 
-The kernels' gray and Doppler features (column_cuda.flux_ffi for the disc,
-limb_cuda.sums_ffi with a deck's surface for the limb) against the same
-model in float64, which runs the 'point' kernel and the XLA limb. Skipped
-without a GPU.
+The kernels' features (column_cuda.flux_ffi for a disc with Doppler shifts
+or gray absorbers, scatter_cuda.flux_ffi for one with clouds that scatter
+or are not gray, limb_cuda.sums_ffi with a deck's surface or clouds for the
+limb) against the same model in float64, which runs the 'point' kernel and
+the XLA limb. Skipped without a GPU.
 """
 import dataclasses
 
@@ -16,6 +17,7 @@ from striker import spectra
 from striker.atmosphere import clouds
 from striker.opacity import table
 from striker.rt import emission, fast_transit, limb_cuda
+from striker.utils import log
 
 pytestmark = pytest.mark.skipif(jax.default_backend() != 'gpu',
                                 reason='the emission kernels run on a GPU')
@@ -28,11 +30,53 @@ PERIOD_DAYS = 3.0
 # shifts float32 wavelengths.) Without the deck's surface temperature the
 # limb of the 'deck' case is off by 6.0e-2, without its depth by 3.7e-2.
 RTOL = 2e-6
+
+
+def _between(low_pa, high_pa, kappa):
+    """A cloud field: kappa [1/m] between two pressures [Pa]."""
+
+    def field(temperature, pressure):
+        del temperature
+        return np.where((pressure > low_pa) & (pressure < high_pa), kappa, 0.0)
+
+    return field
+
+
+def _cold(temperature, pressure):
+    """A cloud field: 8e-7 / m where the gas is colder than 1300 K."""
+    del pressure
+    return np.where(temperature < 1300.0, 8e-7, 0.0)
+
+
+# Two clouds on different cells: one that scatters forward, with an
+# extinction and an albedo that change with wavelength, and a gray one that
+# scatters backward.
+CLOUDS = [
+    clouds.Cloud(_between(3e2, 3e4, 2e-6), lambda w: (w / 3.0)**-4,
+                 name='layer', albedo=lambda w: 0.999 - 30.0 * (w - 3.0)**2,
+                 asymmetry=0.7),
+    clouds.Cloud(_cold, name='cold', albedo=0.6, asymmetry=-0.3),
+]
+# A thin cloud in the middle of the columns: clear layers above it, and the
+# layers below it seen through it.
+THIN = [clouds.Cloud(_between(3e2, 3e4, 2e-7), name='thin', albedo=0.9,
+                     asymmetry=0.5)]
+DOPPLER = dict(doppler=True, rotation_period_days=PERIOD_DAYS)
+# Each case's arguments, and the kernel its disc takes.
 CASES = {
-    'doppler': dict(doppler=True, rotation_period_days=PERIOD_DAYS),
-    'deck': dict(clouds=[clouds.gray_deck(0.01)]),
-    'doppler and deck': dict(doppler=True, rotation_period_days=PERIOD_DAYS,
-                             clouds=[clouds.gray_deck(0.01)]),
+    'doppler': (DOPPLER, 'gray'),
+    'deck': (dict(clouds=[clouds.gray_deck(0.01)]), 'gray'),
+    'doppler and deck': (dict(DOPPLER, clouds=[clouds.gray_deck(0.01)]),
+                         'gray'),
+    'clouds and starlight': (dict(clouds=CLOUDS, orbital_distance=ae.ORBIT),
+                             'scatter'),
+    'clouds, other options': (dict(clouds=CLOUDS,
+                                   asymmetry_weighting='extinction',
+                                   delta_eddington=False), 'scatter'),
+    'doppler and clouds': (dict(DOPPLER, clouds=CLOUDS), 'scatter'),
+    'a thin cloud and starlight': (dict(clouds=THIN,
+                                        orbital_distance=ae.ORBIT),
+                                   'scatter'),
 }
 
 
@@ -70,15 +114,23 @@ def _table(temperature_step=100.0, off_grid=0.0):
 
 def _run(monkeypatch, atm, opac, **kw):
     """emission()'s result, its limb sums, and which kernel paths ran:
-    (result, limb, {'disc': bool, 'limb': bool})."""
-    columns = emission._kernel_columns
+    (result, limb, {'disc': 'gray' (column_cuda), 'scatter' (scatter_cuda)
+    or None, 'limb': bool})."""
+    columns, scatter = emission._kernel_columns, emission._scatter_columns
     limb_ffi = fast_transit.Transit3D._limb_ffi_sums
     limb_emission = fast_transit.Transit3D.limb_emission
-    ran, limb = dict(disc=False, limb=False), []
+    ran, limb = dict(disc=None, limb=False), []
 
     def disc_spy(st, dl):
         out = columns(st, dl)
-        ran['disc'] = out is not None
+        if out is not None:
+            ran['disc'] = 'gray'
+        return out
+
+    def scatter_spy(st, dl):
+        out = scatter(st, dl)
+        if out is not None:
+            ran['disc'] = 'scatter'
         return out
 
     def limb_spy(self, *args):
@@ -93,6 +145,7 @@ def _run(monkeypatch, atm, opac, **kw):
         return out
 
     monkeypatch.setattr(emission, '_kernel_columns', disc_spy)
+    monkeypatch.setattr(emission, '_scatter_columns', scatter_spy)
     monkeypatch.setattr(fast_transit.Transit3D, '_limb_ffi_sums', limb_spy)
     monkeypatch.setattr(fast_transit.Transit3D, 'limb_emission', keep)
     res = spectra.emission(atm, opac, ae.R_STAR, ae.T_STAR, verbose=False, **kw)
@@ -107,72 +160,85 @@ def _close(got, want, rtol=RTOL):
 
 @pytest.mark.parametrize('case', CASES)
 def test_kernels_match_the_float64_model(monkeypatch, case):
-    """Checks the disc flux, the limb sums and Fp/Fs against the float64
-    model, at three phases and without slant sampling, and that the kernels
-    ran in float32 and not in float64."""
+    """Checks the disc's thermal and reflected flux, the limb sums and Fp/Fs
+    against the float64 model, at three phases and without slant sampling,
+    and that the kernels ran in float32 and not in float64."""
     atm, opac = _atmosphere(), _table()
+    arguments, disc = CASES[case]
     for phase, slant in ((0.0, True), (70.0, True), (180.0, True),
                          (70.0, False)):
-        kw = dict(CASES[case], phase=phase, slant_sampling=slant)
+        kw = dict(arguments, phase=phase, slant_sampling=slant)
         got, limb, ran = _run(monkeypatch, atm, opac, **kw)
         want, limb64, ran64 = _run(monkeypatch, atm, opac, dtype=np.float64,
                                    **kw)
-        assert ran == dict(disc=True, limb=True), (phase, slant)
-        assert ran64 == dict(disc=False, limb=False)
+        assert ran == dict(disc=disc, limb=True), (phase, slant)
+        assert ran64 == dict(disc=None, limb=False)
         assert np.all(np.asarray(got.thermal_flux) > 0)
         assert _close(got.thermal_flux, want.thermal_flux), (phase, slant)
         assert _close(limb, limb64), (phase, slant)
         assert _close(got.fp_fs_ppm, want.fp_fs_ppm), (phase, slant)
-        assert not np.any(np.asarray(got.reflected_flux))
+        # Starlight only with an orbital distance, and then on the day side.
+        lit = np.any(np.asarray(want.reflected_flux))
+        assert lit <= ('orbital_distance' in arguments), (phase, slant)
+        assert lit or not ('orbital_distance' in arguments and phase == 180.0)
+        assert _close(got.reflected_flux, want.reflected_flux), (phase, slant)
 
 
 def test_the_kernels_decline_what_they_cannot_do(monkeypatch, caplog):
-    """Checks which calls keep the 'point' kernel in the disc: a cloud that
-    scatters, is not gray or has a kappa float32 cannot hold, the full
-    solve, returned columns, and Doppler shifts on a grid that is ln-uniform
-    only to a file's rounding (with a warning). The limb takes its kernels
-    unless a cloud is extinction there or the rays are returned (a deck is a
-    surface on the limb whatever its albedo). A thin gray absorber takes the
-    disc's kernels and not the limb's."""
+    """Checks which calls keep the 'point' kernel in the disc: a cloud whose
+    kappa float32 cannot hold, the full solve, returned columns, and Doppler
+    shifts on a grid that is ln-uniform only to a file's rounding (with a
+    warning), with clouds or without. The limb takes its kernels unless the
+    rays are returned. A deck that scatters and a haze take the scattering
+    kernel; a thin gray absorber takes the gray one, and is extinction on
+    the limb."""
     atm, opac = _atmosphere(), _table()
-    doppler = dict(doppler=True, rotation_period_days=PERIOD_DAYS)
-    declined = {
+    paths = {
         'white deck': (dict(clouds=[clouds.gray_deck(0.01, albedo=0.5)],
-                            orbital_distance=ae.ORBIT), True),
-        'haze': (dict(clouds=[clouds.power_law_haze(1e-30)]), False),
+                            orbital_distance=ae.ORBIT), 'scatter', True),
+        'haze': (dict(clouds=[clouds.power_law_haze(1e-30)]), 'scatter', True),
         'kappa beyond float32': (dict(clouds=[clouds.gray_deck(0.01,
                                                                kappa=1e39)]),
-                                 True),
-        'full solve': (dict(doppler, full_solve=True), True),
-        'columns': (dict(doppler, return_columns=True), False),
+                                 None, True),
+        'white kappa beyond float32': (dict(
+            clouds=[clouds.gray_deck(0.01, kappa=1e39, albedo=0.5)]), None,
+                                       True),
+        'full solve': (dict(DOPPLER, full_solve=True), None, True),
+        'full solve with clouds': (dict(clouds=CLOUDS, full_solve=True), None,
+                                   True),
+        'columns': (dict(DOPPLER, return_columns=True), None, False),
     }
-    for name, (kw, limb_kernels) in declined.items():
+    for name, (kw, disc, limb_kernels) in paths.items():
         res, _, ran = _run(monkeypatch, atm, opac, **kw)
-        assert ran == dict(disc=False, limb=limb_kernels), name
+        assert ran == dict(disc=disc, limb=limb_kernels), name
         assert np.all(np.isfinite(np.asarray(res.fp_fs_ppm))), name
     # The disc's kernels shift by the mean step, so they need a closer grid
     # than the limb, which is defined on the mean step.
     assert 'ln-uniform' not in caplog.text
-    _, _, ran = _run(monkeypatch, atm, _table(off_grid=1e-3), **doppler)
-    assert ran == dict(disc=False, limb=True)
-    assert 'ln-uniform' in caplog.text and "'point' kernel" in caplog.text
-    # A thin gray absorber is extinction on the limb (the XLA path's linear
-    # term), and a gray kappa in the disc's kernels.
+    for kw in (DOPPLER, dict(DOPPLER, clouds=CLOUDS)):
+        caplog.clear()
+        log.reset_once()
+        _, _, ran = _run(monkeypatch, atm, _table(off_grid=1e-3), **kw)
+        assert ran == dict(disc=None, limb=True)
+        assert 'ln-uniform' in caplog.text and "'point' kernel" in caplog.text
+    # A thin gray absorber is a gray kappa in the disc's kernels and
+    # extinction in the limb's.
     thin = dict(clouds=[clouds.gray_deck(0.05, kappa=3e-7)])
-    got, _, ran = _run(monkeypatch, atm, opac, **thin)
-    want, _, _ = _run(monkeypatch, atm, opac, dtype=np.float64, **thin)
-    assert ran == dict(disc=True, limb=False)
+    got, limb, ran = _run(monkeypatch, atm, opac, **thin)
+    want, limb64, _ = _run(monkeypatch, atm, opac, dtype=np.float64, **thin)
+    assert ran == dict(disc='gray', limb=True)
     assert _close(got.thermal_flux, want.thermal_flux)
+    assert _close(limb, limb64)
 
 
 def test_more_table_rows_than_a_block_holds_fall_back(monkeypatch, caplog):
     """Checks a call whose cells use more table rows than fit a block's
     shared memory runs the slower paths, says so, and gives their result."""
     atm, opac = _atmosphere(), _table(temperature_step=2.0)
-    kw = dict(doppler=True, rotation_period_days=PERIOD_DAYS, phase=70.0)
+    kw = dict(DOPPLER, phase=70.0)
     before = emission._FALLBACKS['column_cuda.flux_ffi']
     got, limb, ran = _run(monkeypatch, atm, opac, **kw)
-    assert ran == dict(disc=False, limb=False)
+    assert ran == dict(disc=None, limb=False)
     assert emission._FALLBACKS['column_cuda.flux_ffi'] == before + 1
     assert 'table rows' in caplog.text and 'slower path' in caplog.text
     monkeypatch.setattr(emission, '_kernel_columns', lambda st, dl: None)
@@ -232,10 +298,42 @@ def test_a_model_starts_its_kernel_columns_before_its_setup(monkeypatch):
 
     scales = (1.0, 0.8, 0.9)
     late, early = ['setup', 'launch'], ['launch', 'setup']
-    assert calls(CASES['doppler and deck'], scales) == [late, early, early]
-    assert calls(CASES['doppler'], scales) == [late, early, early]
+    assert calls(CASES['doppler and deck'][0], scales) == [late, early, early]
+    assert calls(CASES['doppler'][0], scales) == [late, early, early]
     # The second call starts the first call's kappa, which the new
     # temperature changes: its columns are launched again, and later calls
     # start none.
     hot = dict(clouds=[clouds.Cloud(_hot_cloud, name='hot cloud')])
     assert calls(hot, scales) == [late, ['launch', 'setup', 'launch'], late]
+
+
+def test_the_scattering_kernel_without_cloud_or_wind_is_the_simpler_one():
+    """Checks the scattering kernel on cells whose cloud fields are all 0
+    against column_cuda's kernel (the same sum by other arithmetic), with
+    Doppler shifts; and that with clouds, its shifted kernel at zero winds
+    equals its kernel without shifts bit for bit."""
+    st = emission.setup(_atmosphere(), _table(), ae.R_STAR, ae.T_STAR,
+                        phase=70.0, clouds=CLOUDS, dtype=np.float32, **DOPPLER)
+    tab, pad, dlnlam = emission._kernel_table(st)
+    disc = emission._visible_disc(st)
+    tables = emission._scatter_tables(st.clouds)
+    spatial = [np.asarray(x) for x in (st.clouds.fields, st.clouds.bins,
+                                       st.clouds.albedo_scale,
+                                       st.clouds.asymmetry_scale)]
+
+    def scatter(fields, v_los, table, pad):
+        rows = emission.scatter_cuda.row_limit(table[3], pad)
+        thermal, _ = emission._scatter_fluxes(
+            st.T, st.P, st.dl, table, disc, (fields, *spatial[1:]),
+            tables.optics, None, v_los, dlnlam, pad=pad, max_table_rows=rows,
+            nbin=tables.nbin, opts=st.opts)
+        return np.asarray(thermal)
+
+    clear = np.asarray(emission._ffi_fluxes(
+        st.T, st.P, st.dl, tab, disc, None, st.v_los, dlnlam, pad=pad,
+        max_table_rows=emission.column_cuda.row_limit(tab[3], pad)))
+    np.testing.assert_allclose(scatter(0 * spatial[0], st.v_los, tab, pad),
+                               clear, rtol=RTOL)
+    still = scatter(spatial[0], 0 * st.v_los, tab, pad)
+    assert still.tobytes() == scatter(spatial[0], None, st.tab, 0).tobytes()
+    assert np.abs(still / clear - 1).max() > 0.01  # the clouds matter here
