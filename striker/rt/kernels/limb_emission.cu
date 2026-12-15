@@ -15,6 +15,10 @@ constexpr long long kQuietNan = 0x7ff8000000000000LL;  // float64 bits
 constexpr float kPlanckXMax = 88.7228f;  // expm1f(x) overflows above it, so fast_transit's B is 0 there
 constexpr float kNegligible = 1.4901161193847656e-8f;  // 2^-26: s x 2^-26 is under a quarter of float32 s's ulp
 constexpr int kHeadRows = 3;  // limb_adjoint's sums per crossing before its slots': offset, 1 / T, gray depth
+// In reverse mode a slot carries, above these bits of its table node (and then of its offset in the tile), the
+// crossing's first slot at the same pixel: limb_adjoint sums it against that one. 0 in a forward call.
+constexpr int kRefShift = 24;
+constexpr int kKeyMask = (1 << kRefShift) - 1;
 
 // Doppler shifts (pad > 0 in every kernel; pad = 0 is none): the table has pad more wavelengths on each side, a
 // staged table row holds kWave + 2 pad of them, and a cell's ln kappa at wavelength j blends the row's pixels
@@ -94,7 +98,9 @@ __device__ __forceinline__ int slot_of(int* node, int& n, int key) {
 // order: the results differ by float32 rounding only, unless kappa itself leaves float32's range (exp(mix) over-
 // or underflows in _limb_kernel, exp(mix + ln path) may not).
 // A node of weight 0 gets no slot, unless keep: reverse mode needs them, since the derivative in such a weight is
-// not 0 (a cell on a table node, a Doppler fraction of 0).
+// not 0 (a cell on a table node, a Doppler fraction of 0). So a call with keep can use more table rows. With keep
+// a slot's node also carries the crossing's first slot at the same pixel (kRefShift). A crossing with no path takes
+// no slot and marks no row.
 // Grid: ceil(n_crossings / blockDim.x) blocks.
 extern "C" __global__ void limb_stencils(Layout lay, Cells cells, Shifts sh, Stencils out, int* used,
                                          int n_crossings, int n_rays, int n_p, int pad, int keep) {
@@ -135,13 +141,18 @@ extern "C" __global__ void limb_stencils(Layout lay, Cells cells, Shifts sh, Ste
   const float wsum = lay.wsum[x];
   // A NaN path length or temperature is kept, as on the XLA path (fmaxf would return the floor).
   const bool empty = wsum <= 0.0f;
-  out.count[x] = empty ? 0 : n;
+  if (empty) n = 0;
+  out.count[x] = n;
   out.offset[x] = empty ? neg_inf : static_cast<float>(shift + log(static_cast<double>(wsum)));
   const float t = empty ? kTempFloor : temp;
   out.inv_temp[x] = static_cast<float>(1.0 / static_cast<double>(t < kTempFloor ? kTempFloor : t));
   const int step = x / n_rays, ray = x % n_rays;
   for (int j = 0; j < n; ++j) {
-    out.node[(step * n_slots + j) * n_rays + ray] = node[j];
+    int ref = 0;
+    if (keep) {
+      while (node[ref] % span != node[j] % span) ++ref;
+    }
+    out.node[(step * n_slots + j) * n_rays + ray] = node[j] | (ref << kRefShift);
     out.weight[(step * n_slots + j) * n_rays + ray] = static_cast<float>(weight[j]);
     used[node[j] / span] = 1;
   }
@@ -176,7 +187,10 @@ extern "C" __global__ void limb_pack(Stencils s, const float* __restrict__ gray,
   const int step = x / n_rays, ray = x % n_rays;
   for (int c = 0; c < n; ++c) {
     const int k = (step * n_slots + c) * n_rays + ray;
-    slots[k] = make_int2(remap[s.node[k] / span] * stride + s.node[k] % span, __float_as_int(s.weight[k]));
+    const int key = s.node[k] & kKeyMask;
+    const int ref = s.node[k] >> kRefShift;
+    slots[k] = make_int2((remap[key / span] * stride + key % span) | (ref << kRefShift),
+                         __float_as_int(s.weight[k]));
   }
 }
 
@@ -341,6 +355,10 @@ __device__ __forceinline__ CrossingTerm crossing_term(float ln_gas, float gray, 
 // crossing's packed values and of the rays' areas.
 //   partial[group, step, row, ray] float32: row 0 the crossing's offset, 1 its 1 / T, 2 its gray depth, then one row
 //     per slot's weight. Summed over the wavelengths of the group's tiles; limb_adjoint_cells sums the groups.
+//     A slot that is the crossing's first at its pixel has the cotangent of its weight. Another has its cotangent
+//     less that slot's, summed as that difference of the two table rows: the cotangents of the bracket weights
+//     are differences between slots at one pixel, which would cancel in float32 where the table is smooth in T
+//     and P.
 //   by_ray[group, ray] float64: the area's.
 // The heads and slots are limb_pack's of stencils made with keep, so a slot of weight 0 gets its cotangent.
 //
@@ -422,7 +440,7 @@ extern "C" __global__ void limb_adjoint(const float* __restrict__ table, const i
         for (int j = 0; j < kWave; ++j) mix[j] = 0.0f;
         for (int c = 0; c < head.z; ++c) {
           const int2 slot = slots[(st * n_slots + c) * n_rays + g];
-          const float* row = tile + slot.x;
+          const float* row = tile + (slot.x & kKeyMask);
           const float w = __int_as_float(slot.y);
 #pragma unroll
           for (int j = 0; j < kWave; ++j) mix[j] += w * row[j];
@@ -467,10 +485,18 @@ extern "C" __global__ void limb_adjoint(const float* __restrict__ table, const i
         here[rays] += by_inv_t;
         here[2 * rays] += by_gray;
         for (int c = 0; c < head.z; ++c) {
-          const float* row = tile + slots[(st * n_slots + c) * n_rays + g].x;
+          const int at = slots[(st * n_slots + c) * n_rays + g].x;
+          const float* row = tile + (at & kKeyMask);
+          const int ref = at >> kRefShift;
           float by_weight = 0.0f;
+          if (ref == c) {
 #pragma unroll
-          for (int j = 0; j < kWave; ++j) by_weight += mix[j] * row[j];
+            for (int j = 0; j < kWave; ++j) by_weight += mix[j] * row[j];
+          } else {
+            const float* first = tile + (slots[(st * n_slots + ref) * n_rays + g].x & kKeyMask);
+#pragma unroll
+            for (int j = 0; j < kWave; ++j) by_weight += mix[j] * (row[j] - first[j]);
+          }
           here[(kHeadRows + c) * rays] += by_weight;
         }
       }
@@ -507,6 +533,9 @@ struct Cotangents {
 
 // Reverse mode of limb_stencils (with keep): from limb_adjoint's sums, the cotangents of each crossing's inputs.
 // One thread per crossing x = step * n_rays + ray; it takes limb_stencils' slots in the same order.
+// At each of a cell's pixels its shares of the four nodes sum to 1, and their derivatives in a bracket weight sum
+// to 0. So a bracket weight's cotangent takes the slots' cotangents only less their pixel's first slot's, as
+// limb_adjoint sums them; a normalized weight's and a Doppler fraction's also take the first slots' own.
 // An empty crossing (no path) gives 0, except to its path length: _limb_kernel's optical depth there is that of a
 // kappa of 1 / m times the path, whose derivative in the path is 1.
 // Grid: ceil(n_crossings / blockDim.x) blocks.
@@ -534,7 +563,8 @@ extern "C" __global__ void limb_adjoint_cells(Layout lay, Cells cells, Shifts sh
   const double inv = 1.0 / static_cast<double>(temp < kTempFloor ? kTempFloor : temp);
   const double by_temp = temp < kTempFloor ? 0.0 : -by_inv_t * inv * inv;
   int node[kMaxSlots];
-  double by_slot[kMaxSlots];
+  int ref[kMaxSlots];     // the crossing's first slot at the slot's pixel
+  double sum[kMaxSlots];  // limb_adjoint's sum for the slot: its cotangent, less its first slot's if it has one
   int n = 0;
   for (int w = 0; w < kWidth; ++w) {
     const int i = x * kWidth + w;
@@ -560,12 +590,18 @@ extern "C" __global__ void limb_adjoint_cells(Layout lay, Cells cells, Shifts sh
       for (int e = 0; e < pixels; ++e) {
         const int known = n;
         const int j = slot_of(node, n, corner[k] * span + first + e);
-        if (j == known) by_slot[j] = kLn10 * group_sum(mine + (kHeadRows + j) * rays, n_groups, group_floats);
+        if (j == known) {
+          ref[j] = 0;
+          while (node[ref[j]] % span != node[j] % span) ++ref[j];
+          sum[j] = kLn10 * group_sum(mine + (kHeadRows + j) * rays, n_groups, group_floats);
+        }
+        const double past_first = ref[j] == j ? 0.0 : sum[j];
+        const double whole = sum[ref[j]] + past_first;
         const double pixel = pad > 0 ? (e == 0 ? 1.0 - next : next) : 1.0;
-        to_what += by_slot[j] * share[k] * pixel;
-        to_wt += by_slot[j] * share_wt[k] * pixel;
-        to_wp += by_slot[j] * share_wp[k] * pixel;
-        to_frac += by_slot[j] * share[k] * (e == 0 ? -1.0 : 1.0);
+        to_what += whole * share[k] * pixel;
+        to_wt += past_first * share_wt[k] * pixel;
+        to_wp += past_first * share_wp[k] * pixel;
+        to_frac += whole * share[k] * (e == 0 ? -1.0 : 1.0);
       }
     }
     out.what[i] = to_what;

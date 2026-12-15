@@ -86,24 +86,35 @@ def _column_reference(c):
     return loss
 
 
-# As COLUMN_RTOL, for what lies behind a crossing (kernels/limb_emission.cu): measured 3.8e-5 at most.
+# As COLUMN_RTOL, for what lies behind a crossing (kernels/limb_emission.cu): measured 4.0e-5 at most. With each
+# slot's sum taken whole, not against its pixel's first slot, the smooth cases are at 6.4e-4 and 1.5e-4.
 LIMB_RTOL = 1e-4
 LIMB_INPUTS = ('w_temp', 'w_pres', 'shift', 'temperature', 'weights', 'areas', 'gray', 'fraction')
 # The cells' ln kappa shift is drawn from this range, on a table of kappa near 1 / m and paths near 4 m: 'thin to
 # opaque' has crossings from 1e-10 to 1e6 in optical depth, so most rays stop early at some wavelengths. With
 # 'still', every Doppler shift is 0: each cell's second pixel has weight 0, and its fraction's cotangent is not 0.
+# 'smooth' has a table that changes by SMOOTH_STEP between neighbouring T and P nodes and by about 1 between
+# wavelengths, as a real table does where kappa is smooth in T and P: the bracket weights' cotangents are then
+# small differences of the nodes' sums.
 LIMB_CASES = {'moderate': (-2.0, 0.0, False, False), 'thin to opaque': (-25.0, 12.0, False, False),
               'moderate, shifted': (-2.0, 0.0, True, False), 'thin to opaque, shifted': (-25.0, 12.0, True, False),
-              'moderate, shifted, still': (-2.0, 0.0, True, True)}
+              'moderate, shifted, still': (-2.0, 0.0, True, True), 'smooth': (-2.0, 0.0, False, False, True),
+              'smooth, shifted': (-2.0, 0.0, True, False, True)}
+SMOOTH_STEP = 1e-4
 
 
-def _limb_case(low, high, shifted, still, seed=3):
+def _limb_case(low, high, shifted, still, smooth=False, seed=3):
     """A limb sample (kernels._limb_sample: some crossings empty, some cells of weight 0) with the cells' shift in
     [low, high], a third of the cells on a table node in T and in P, a gray kappa per cell and, with shifted, a
     padded table and a pixel (some past the padding) and a fraction (a fifth of them 0; all 0 with still) per
     crossing cell, and a cotangent of the sums."""
     rng = np.random.default_rng(seed)
     c = kernels._limb_sample(rng)
+    if smooth:
+        t, p, lam = np.meshgrid(*(np.arange(n) for n in c['tab'].shape), indexing='ij')
+        spectrum = rng.uniform(-1.0, 1.0, c['tab'].shape[2])
+        c['tab'] = jnp.asarray(spectrum[lam] + SMOOTH_STEP * (2.0 * t + 3.0 * p + np.sin(0.7 * lam + t)),
+                               jnp.float32)
     n_cells = kernels.LIMB_CELLS
     m, w_temp, q, w_pres, _ = (np.array(x) for x in c['prep'])
     for weight in (w_temp, w_pres):
@@ -247,7 +258,8 @@ def test_column_gradient_refuses_the_table_and_is_nan_over_the_budget():
 @pytest.mark.parametrize('name', LIMB_CASES)
 def test_limb_gradient_equals_the_float64_kernel(name):
     """Checks every cotangent of sums_ffi against the float64 _limb_kernel: thin, thick and opaque crossings on
-    one ray, empty crossings, cells on table nodes, a gray kappa, and Doppler shifts down to none."""
+    one ray, empty crossings, cells on table nodes, a gray kappa, Doppler shifts down to none, and a table that is
+    smooth in T and P."""
     c = _limb_case(*LIMB_CASES[name])
     inputs = _limb_inputs(c)
     got = _gradients(_limb_kernel(c), inputs)
@@ -320,6 +332,27 @@ def test_limb_gradient_refuses_the_table_and_is_nan_over_the_budget():
         jax.jvp(_limb_kernel(c), inputs, inputs)
     got = _gradients(_limb_kernel(c, max_table_rows=1), inputs)
     assert all(np.all(np.isnan(g)) for g in got)
+
+
+def test_limb_gradient_reads_no_table_row_for_a_crossing_with_no_path():
+    """Checks the table rows that reverse mode counts against the budget: a cell that only crossings with no path
+    name adds none, though reverse mode keeps the other crossings' nodes of weight 0."""
+    c = _limb_case(*LIMB_CASES['moderate'])
+    idx, empty = np.array(c['idx']), np.all(np.asarray(c['wts']) <= 0, axis=1)
+    assert np.any(empty)
+    m, w_temp, q, w_pres, shift = (np.array(x) for x in c['prep'])
+    far = 1  # (the layout's padding crossings name cell 0)
+    m[:], q[:] = 3, 4
+    m[far], q[far] = 7, 1
+    idx[idx == far] = 2
+    idx[empty] = far
+    c['prep'], c['idx'] = tuple(jnp.asarray(x) for x in (m, w_temp, q, w_pres, shift)), jnp.asarray(idx)
+    inputs = _limb_inputs(c)
+    rows = 4  # one bracket's
+    got = _gradients(_limb_kernel(c, max_table_rows=rows), inputs)
+    assert all(np.all(np.isfinite(g)) and np.any(g) for g in got)
+    # (One row fewer is over the budget. The cell of the crossings with no path keeps cotangents of 0.)
+    assert all(np.any(np.isnan(g)) for g in _gradients(_limb_kernel(c, max_table_rows=rows - 1), inputs))
 
 
 def test_gradients_do_not_depend_on_the_tiles_per_group(monkeypatch):

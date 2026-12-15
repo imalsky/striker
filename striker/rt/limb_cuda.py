@@ -36,6 +36,9 @@ _WAVE = 16
 # The kernel file's kHeadRows: limb_adjoint's sums per crossing before its
 # slots'.
 _HEAD_ROWS = 3
+# The kernel file's 1 << kRefShift: a slot's table node and pixel share an
+# int with its reference slot (reverse mode), so nodes x pixels stay under it.
+_NODE_KEYS = 2**24
 # Wavelength tiles a block of limb_adjoint sums in float32 before the groups
 # are summed in float64. More tiles: less memory (4 bytes per group, crossing
 # and row) and more rounding. Fewer than about 300 blocks leave the GPU idle.
@@ -629,10 +632,14 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     slots plus 3, and the groups of _GROUP_TILES wavelength tiles. The
     bracket indices, idx and the shift's pixel are integers. A gradient
     with respect to the table, pref or x0 raises TypeError, as forward mode
-    does. Each cotangent is accurate to about 1e-5 of its largest entry
-    (float32, see kernels/limb_emission.cu). A cell's cotangents sum its
-    crossings' with XLA's scatter, whose order is not fixed: summed in
-    float64 and rounded to float32, they almost always repeat bit for bit.
+    does. Each cotangent is float32: within 4e-5 of its largest entry of the
+    float64 kernel's on the test cases (see kernels/limb_emission.cu). The
+    gradient can use more table rows than the sums: a node of weight 0 (a
+    cell on a table node, a Doppler shift of whole pixels) is not read for
+    the sums, and its row is for the gradient. Over max_table_rows the
+    gradient is NaN. A cell's cotangents sum its crossings' with XLA's
+    scatter, whose order is not fixed: summed in float64 and rounded to
+    float32, they almost always repeat bit for bit.
 
     Args:
         tab: (nT, nP, nw_pad) float32 log10 kappa table on the device; with
@@ -653,7 +660,8 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             row's first ray's (Transit3D._limb_geometry). Fixed: it shapes
             the program.
         max_table_rows: Most table rows (of nT x nP) a call may use; None:
-            all of them. It must fit in a block's shared memory.
+            all of them. It must fit in a block's shared memory, for the
+            sums' kernel and for the gradient's.
         gray: None, or the pairs' float32 gray kappa [1/m] (prep's shape):
             a crossing's cells add theirs, weighted by their path lengths,
             to its optical depth (a gray cloud deck, as _limb_kernel's
@@ -673,13 +681,18 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     Raises:
         Unsupported: If the table is not on a GPU, NVRTC is missing, the
             rows do not fit in a block's shared memory, or there are too
-            many crossings for the kernels' int indices.
+            many crossings or table rows for the kernels' int indices.
         ValueError: If an argument does not fit the others.
     """
     pad = 0 if shift is None else int(shift[2])
     n_slots = _SLOTS if shift is None else _MAX_SLOTS
     n_t, n_p, nw_pad = tab.shape
     nw, n_nodes = pref.shape[0], n_t * n_p
+    if n_nodes * (2 * pad + 1) > _NODE_KEYS:
+        raise Unsupported(
+            f'{n_nodes} table rows at {2 * pad + 1} pixels (a Doppler pad of '
+            f'{pad}) are over the {_NODE_KEYS} the limb kernels can index: '
+            'use a table of fewer (T, P) nodes or a smaller pad')
     for name, x in (('tab', tab), ('pref', pref), ('x0', x0)):
         if x.dtype != jnp.float32:
             raise ValueError(f'{name} must be float32; it is {x.dtype}')
