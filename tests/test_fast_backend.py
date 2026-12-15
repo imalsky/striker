@@ -634,3 +634,23 @@ def test_latitude_dphi_has_one_weight_per_latitude():
         dphi = np.asarray(flux.latitude_dphi(np.array(lat)))
         assert dphi.shape == (len(lat),)
         np.testing.assert_allclose(dphi.sum(), np.pi, rtol=1e-12)
+
+
+def test_a_shift_past_the_padding_reads_the_rows_edge():
+    """A Doppler shift beyond the padding reads the row's first or last
+    pixels. (A shift below the padding read the last ones: lax.dynamic_slice
+    takes a negative start from the end.)"""
+    pad, n = 3, 5
+    rows = np.random.default_rng(0).normal(size=(2, n + 2 * pad))
+    pixel = jnp.asarray([-pad - 4, -pad, pad + 4, pad - 1])
+    got = np.asarray(fast_transit.doppler_rows(
+        jnp.asarray(rows[[0, 0, 1, 1]]), pixel, jnp.full(4, 0.25), pad, n))
+    low = 0.75 * rows[0, :n] + 0.25 * rows[0, 1:n + 1]
+    high = 0.75 * rows[1, -n - 1:-1] + 0.25 * rows[1, -n:]
+    np.testing.assert_allclose(got, [low, low, high, high], rtol=1e-14)
+    assert np.abs(low - high).min() > 1e-3
+    slices = np.asarray(fast_transit._row_slices(
+        jnp.asarray(rows), jnp.asarray([0, 0, 1, 1]), pad + pixel, n + 1))
+    np.testing.assert_array_equal(
+        slices, np.stack([rows[0, :n + 1], rows[0, :n + 1],
+                          rows[1, -n - 1:], rows[1, -n - 1:]]))

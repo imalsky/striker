@@ -785,14 +785,17 @@ def doppler_rows(rows, i0, f, pad, n):
 
     Args:
       rows: (R, n + 2 pad) ln kappa, the batch with pad pixels each side.
-      i0: (R,) integer part of each row's shift [pixels].
+      i0: (R,) integer part of each row's shift [pixels]. A shift that
+        would read outside the row is clipped to the row's edge.
       f: (R,) fractional part, interpolated linearly in ln kappa.
 
     Returns:
       (R, n): row r's n pixels from pad + i0[r].
     """
-    seg = jax.vmap(lambda r, o: lax.dynamic_slice_in_dim(r, pad + o, n + 1))(
-        rows, i0.reshape(-1))
+    # (lax.dynamic_slice would take a negative start from the row's end.)
+    start = jnp.clip(pad + i0.reshape(-1), 0, rows.shape[1] - (n + 1))
+    seg = jax.vmap(lambda r, o: lax.dynamic_slice_in_dim(r, o, n + 1))(
+        rows, start)
     f = f.reshape(-1, 1).astype(rows.dtype)
     return seg[:, :-1] * (1 - f) + seg[:, 1:] * f
 
@@ -917,10 +920,13 @@ def _shifted_cells(lk, idx, i0, f, pad, n):
 
 
 def _row_slices(a, rows, starts, size):
-    """(len(rows), size): a[rows[i], starts[i]:starts[i] + size] (starts
-    clamped into a, as lax.dynamic_slice)."""
+    """(len(rows), size): a[rows[i], starts[i]:starts[i] + size], starts
+    clipped into a (lax.dynamic_slice would take a negative one from a's
+    end)."""
+    starts = jnp.clip(starts.reshape(-1).astype(jnp.int32), 0,
+                      a.shape[1] - size)
     return jax.vmap(lambda r, o: lax.dynamic_slice(a, (r, o), (1, size))[0])(
-        rows.reshape(-1).astype(jnp.int32), starts.reshape(-1).astype(jnp.int32))
+        rows.reshape(-1).astype(jnp.int32), starts)
 
 
 class Transit3D:
