@@ -231,10 +231,10 @@ Doppler shifts, so they check the shapes of the winds only then.
   real disc cells and the limb's crossing cells that carry weight, at every
   phase.
 - A float32 model with Doppler shifts runs the CUDA kernels like one without
-  (see "CUDA kernels"). Reverse-mode gradients with respect to the winds are exact derivatives of
-  the pixel interpolation. A finite difference of the limb is noisy below a
-  step of a few percent in the winds. The reason is that the limb kernel keeps
-  the fractions of its shifts in float32.
+  (see "CUDA kernels"). Reverse-mode gradients with respect to the winds are
+  exact derivatives of the pixel interpolation. A finite difference of the
+  limb is noisy below a step of a few percent in the winds. The reason is
+  that the limb kernel keeps the fractions of its shifts in float32.
 
 Opacity providers
 -----------------
@@ -580,8 +580,8 @@ for them. The budget ``max_table_rows`` is the most rows a call may use: a
 call that uses more gives NaN. The budget must fit in a block's shared memory
 (1488 rows on an RTX 6000 Ada). It does not set the speed. With Doppler
 shifts each staged row also holds the ``pad`` padding pixels of each side
-(17 + 2 ``pad`` values in place of 17), so fewer rows fit: 1099 rows for a
-``pad`` of 3. A model whose budget does not fit then runs the JAX path, so a
+(17 + 2 ``pad`` values in place of 17), so fewer rows fit: 1011 rows for a
+``pad`` of 4. A model whose budget does not fit then runs the JAX path, so a
 table of more rows needs a ``temperature_range``.
 ``temperature_range=(t_min, t_max)`` [K] sets the budget to the rows of the
 temperature nodes that bracket the range, times every pressure node (the
@@ -598,7 +598,7 @@ in turn in the same process. Four phases take 240 to 250 ms: the phases run
 one after another. A vmap or a ``lax.map`` over four states takes the same
 240 to 250 ms: the kernels run one after another. The JAX path took 1127 ms
 on the columns' own cells. With a gray deck at 0.1 bar a call takes 61 ms,
-and with Doppler shifts (winds and rotation, a ``pad`` of 3) 79 ms; the JAX
+and with Doppler shifts (winds and rotation, a ``pad`` of 4) 79 ms; the JAX
 path took 1402 ms and 2040 ms (medians of 5 calls).
 
 Agreement with the forward code
