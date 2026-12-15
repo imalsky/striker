@@ -633,7 +633,8 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     bracket indices, idx and the shift's pixel are integers. A gradient
     with respect to the table, pref or x0 raises TypeError, as forward mode
     does. Each cotangent is float32: within 4e-5 of its largest entry of the
-    float64 kernel's on the test cases (see kernels/limb_emission.cu). The
+    float64 kernel's on the cases of tests/test_ffi_emission_gradients.py
+    (see kernels/limb_emission.cu). The
     gradient can use more table rows than the sums: a node of weight 0 (a
     cell on a table node, a Doppler shift of whole pixels) is not read for
     the sums, and its row is for the gradient. Over max_table_rows the

@@ -400,11 +400,14 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
     Reverse mode (jax.grad, jax.vjp) runs adjoint kernels: the gradient
     with respect to the bracket weights and shift, dl, temperature_solve,
     weight, solid, gray and the shift's weight costs about as much as a few
-    calls, and nothing is stored per layer. The bracket indices and the
-    shift's pixel are integers. A gradient with respect to the table or its
-    wavelengths raises TypeError, as forward mode does. Each cotangent is
-    accurate to about 1e-5 of the largest term of its column (float32, see
-    kernels/column_emission.cu).
+    calls, and nothing is stored per wavelength. Its work array is 4 bytes
+    times the columns of a whole number of blocks, 5 values per layer (6
+    with gray, one more with shifts) and the groups of _GROUP_TILES
+    wavelength tiles. The bracket indices and the shift's pixel are
+    integers. A gradient with respect to the table or its wavelengths
+    raises TypeError, as forward mode does. Each cotangent is float32:
+    within 2.4e-5 of its largest entry of the float64 solve's on the cases
+    of tests/test_ffi_emission_gradients.py (see kernels/column_emission.cu).
 
     Args:
         bracket: emission._pair_lookup of the cells: T and log P bracket

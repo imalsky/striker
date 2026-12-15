@@ -577,7 +577,8 @@ of rows back from the device and sizes each launch for it. The count is known
 only after the kernels that prepare the rows have run, so each launch waits
 for them. The budget ``max_table_rows`` is the most rows a call may use: a
 call that uses more gives NaN. The budget must fit in a block's shared memory
-(1488 rows on an RTX 6000 Ada). It does not set the speed. With Doppler
+(1487 rows on an RTX 6000 Ada, where the limb's adjoint kernel has the least
+room). It does not set the speed. With Doppler
 shifts each staged row also holds the ``pad`` padding pixels of each side
 (17 + 2 ``pad`` values in place of 17), so fewer rows fit: 1011 rows for a
 ``pad`` of 4. A model whose budget does not fit then runs the JAX path, so a
@@ -659,12 +660,23 @@ again. What is left is the light from behind the layer, and with it the
 derivative of I in the layer's optical depth. Nothing is stored per
 wavelength: the kernels sum each layer's or crossing's cotangents over the
 wavelengths as they go. The gradient covers the state's fields, the winds
-included. It agrees with the JAX path's to 1e-5 of the gradient's largest
-entry (float32; 6e-6 at most on the production case below, for the disc and
-the limb apart). The kernels do not differentiate the opacity table. A
-gradient with respect to the provider's arrays (``arrs``) is taken on the JAX
-path in the backward pass. The model logs that once; it costs what the JAX
-path's gradient costs.
+included. The kernels do not differentiate the opacity table. A gradient with
+respect to the provider's arrays (``arrs``) is taken on the JAX path in the
+backward pass. The model logs that once; it costs what the JAX path's
+gradient costs.
+
+The kernels' gradient is float32. On the production case below it was
+compared with the float64 JAX path's, for the disc and the limb apart, clear
+and with Doppler shifts. The gradient in each field is within 2.1e-5 of that
+field's largest entry. The float32 JAX path is within 1.9e-4; its worst is
+the limb's gradient in temperature. Both numbers cover two cotangents: that
+of a chi-square against a hotter model, and the same with a random sign at
+each wavelength, as the residuals of a fit have. On the small test model the
+winds' gradients are less accurate, within 7.4e-5 on the kernel path and
+4.4e-5 on the float32 JAX path. A gradient can read more table rows than its
+call: a cell that lies on a table node, or a Doppler shift of whole pixels,
+gives one of its nodes a weight of 0, and the gradient in that weight needs
+the node's row. Over the budget the gradient is NaN.
 
 Gradients are finite wherever the value is. The ray geometry has square roots,
 arccos and arcsin that are singular at a ray's tangent point and at the clipped
@@ -696,16 +708,18 @@ from the one with every chunk kept at rounding level (1.9e-14 of the largest
 value in float64 on a small test model). The ``Transmission3D`` gradient with
 a ``TableOpacity`` is bitwise the same.
 
-On ``Emission3D``'s kernel path the same gradient takes 0.32 s, against 60 ms
-for the call: 0.10 s for the disc and 0.22 s for the limb (medians of 5
-calls). With a gray deck it takes 0.32 s, and with Doppler shifts 0.43 s
-against a call of 81 ms. The gradient in every field of the state takes 0.01
+On ``Emission3D``'s kernel path the same gradient takes 0.34 s, against 61 ms
+for the call: 0.10 s for the disc and 0.24 s for the limb (medians of 5
+calls). With a gray deck it takes 0.32 s, and with Doppler shifts 0.49 s
+against a call of 80 ms. The gradient in every field of the state takes 0.01
 to 0.02 s more. The limb's adjoint kernel sums its cotangents in a work array
 of 4 bytes for each of the limb's crossings, each of a crossing's 19 sums (35
 with Doppler shifts) and each of the 16 groups of wavelength tiles: 0.84 GB
-on this case, 1.55 GB with Doppler shifts. It is allocated for one phase at
-a time, and once per sample under ``jax.vmap``. The process peaked at 1.4 GB
-(2.2 GB with Doppler shifts).
+on this case, 1.55 GB with Doppler shifts. The disc's has 5 sums per layer and
+column (6 with a deck or with Doppler shifts) for each of 63 groups: 0.19 GB,
+or 0.22 GB. Both are allocated for one phase at a time, and once per sample
+under ``jax.vmap``. The process peaked at 1.4 GB (2.2 GB with Doppler
+shifts).
 
 The test suite compares reverse-mode gradients of the disc and of the limb
 with central differences in float64 (``jax.test_util.check_grads``, order 1)

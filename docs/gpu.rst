@@ -162,11 +162,11 @@ Limits
   that bracket the range. Without it, it is every row of the table. A call
   that uses more rows gives NaN for every flux.
   ``temperature_outside_range`` counts the cells that leave the range.
-- Reverse mode through ``Emission3D``'s kernels needs a work array for the
-  limb: 0.84 GB on a 48 x 96 x 60 grid with 31783 wavelengths, 1.55 GB with
-  Doppler shifts, for each sample of a ``jax.vmap`` ("Gradients" in
-  :doc:`retrievals`). The kernels give no gradient with respect to the
-  opacity table.
+- Reverse mode through ``Emission3D``'s kernels needs two work arrays: 0.84
+  GB for the limb and 0.19 GB for the disc on a 48 x 96 x 60 grid with 31783
+  wavelengths (1.55 GB and 0.22 GB with Doppler shifts), for each sample of a
+  ``jax.vmap`` ("Gradients" in :doc:`retrievals`). The kernels give no
+  gradient with respect to the opacity table.
 - The launcher reads the count of rows a call uses back from the device, to
   size the launch. It waits for the kernels before it, so it cannot be part
   of a CUDA graph.
