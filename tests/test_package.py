@@ -340,9 +340,9 @@ def test_python_copies_of_the_kernel_constants_agree():
     column = _kernel_constants('column_emission.cu')
     # pylint: disable=protected-access
     assert (limb['kWidth'], limb['kSlots'], limb['kMaxSlots'], limb['kWave'],
-            limb['kTempFloor']) == (limb_cuda._WIDTH, limb_cuda._SLOTS,
-                                    limb_cuda._MAX_SLOTS, limb_cuda._WAVE,
-                                    limb_cuda._T_FLOOR)
+            limb['kTempFloor'], limb['kHeadRows']) == (
+                limb_cuda._WIDTH, limb_cuda._SLOTS, limb_cuda._MAX_SLOTS,
+                limb_cuda._WAVE, limb_cuda._T_FLOOR, limb_cuda._HEAD_ROWS)
     assert column['kWave'] == column_cuda._WAVE
     for kernel in (limb, column):
         assert kernel['kWarp'] == _cuda._WARP
