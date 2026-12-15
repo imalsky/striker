@@ -5,15 +5,18 @@ lane walks one visible column up its layers for 16 wavelengths, and the
 kernels sum the columns over the disc. The method of column_kernel (the
 Pallas kernel it replaces where NVRTC is available), with series for the
 thin-layer terms that would cancel in float32. start() launches eagerly;
-flux_ffi runs inside jax.jit and jax.vmap (XLA custom calls, rt/_ffi.py).
+flux_ffi runs inside jax.jit and jax.vmap (XLA custom calls, rt/_ffi.py), and
+its reverse mode runs adjoint kernels.
 """
 import ctypes
+import dataclasses
 import functools
 import weakref
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.custom_derivatives import SymbolicZero
 
 from striker.rt import _cuda, _ffi, two_stream
 from striker.utils import constants
@@ -21,10 +24,19 @@ from striker.utils import constants
 __all__ = ['supported', 'start', 'flux_ffi', 'Unsupported', 'Pending']
 
 _SOURCE = _cuda.KERNELS / 'column_emission.cu'
-_NAMES = ('column_partial', 'column_partial_shifted', 'column_reduce')
+_NAMES = ('column_partial', 'column_partial_shifted', 'column_reduce',
+          'column_adjoint', 'column_adjoint_shifted', 'column_adjoint_reduce')
 _WAVE = 16  # the kernel file's kWave
 _THREADS = 128  # columns per block of column_partial
 _REDUCE_THREADS = 256
+# Wavelength tiles (of _WAVE) that a block of the adjoint kernel sums in
+# float32, before the float64 sum over the groups: 512 wavelengths. More
+# tiles a group mean less memory for the partial sums (groups x rows x columns
+# x 4 bytes) and more float32 rounding in them.
+_GROUP_TILES = 32
+# The kernels' per-call arrays that have no gradient.
+_FIXED = ('the opacity table', 'the table rows', 'the tile offsets',
+          'the Planck scale', 'the Planck x0', 'the row count')
 _Layers = _cuda.pointers(5)
 
 
@@ -242,6 +254,123 @@ def start(bracket, dl, temperature_solve, tab, weight, real, solid):
                    (arrays, tab[3]))
 
 
+@dataclasses.dataclass(frozen=True)
+class _Launch:
+    """The fixed values of one flux_ffi call's launches."""
+    mod: _cuda.Module
+    ncol: int
+    ntau: int
+    nw: int
+    nw_table: int
+    max_rows: int
+    has_gray: bool
+    pad: int  # Doppler padding of the table, 0 without shifts
+    smem: int  # the most dynamic shared memory of a block, bytes
+
+    @property
+    def n_blocks(self):
+        return -(-self.ncol // _THREADS)
+
+    def scalars(self, *more):
+        tail = (self.pad,) if self.pad else ()
+        return (self.ncol, self.ntau, self.nw, self.nw_table, self.max_rows,
+                int(self.has_gray), *more, *tail)
+
+    def shared_count(self, n_used):
+        return (n_used, _cuda.tile_row_bytes(_WAVE, self.pad),
+                _cuda.tile_bytes(0, _WAVE, _THREADS, self.pad))
+
+
+def _disc_sums(call):
+    """The column kernels as a function of their per-call arrays, with the
+    adjoint kernels as its reverse mode.
+
+    Args:
+        call: The call's _Launch.
+
+    Returns:
+        f(cell, iface, gray, blend, weight, table, rows, corner, scale, x0,
+        n_used) -> (nw,) float64 sums over the columns of weight times
+        intensity. The arrays are those of kernels/column_emission.cu, in
+        its [layer, column] layout. Reverse mode gives the cotangents of the
+        first five (gray's and blend's only where the call has them); a
+        gradient with respect to one of the others raises TypeError. The
+        interface temperatures' cotangent is in iface's T, and its 1 / T
+        gets 0: the kernels read the pair as one temperature.
+    """
+    mod, nw, ntau = call.mod, call.nw, call.ntau
+    name = '_shifted' if call.pad else ''
+
+    def sums(cell, iface, gray, blend, weight, table, rows, corner, scale, x0,
+             n_used):
+        partial, = _ffi.launch(
+            mod.fn['column_partial' + name],
+            (-(-nw // _WAVE), call.n_blocks), (_THREADS,),
+            (table, rows, corner, cell, iface, gray, blend, weight, scale, x0,
+             n_used),
+            (jax.ShapeDtypeStruct((call.n_blocks, nw), jnp.float64),),
+            scalars=call.scalars(), shared_bytes=call.smem,
+            shared_count=call.shared_count(n_used))
+        total, = _ffi.launch(
+            mod.fn['column_reduce'], (-(-nw // _REDUCE_THREADS),),
+            (_REDUCE_THREADS,), (partial,),
+            (jax.ShapeDtypeStruct((nw,), jnp.float64),),
+            scalars=(call.n_blocks, nw))
+        return total
+
+    def forward(*operands):
+        for what, x in zip(_FIXED, operands[5:]):
+            if x.perturbed:
+                raise TypeError(
+                    f'the column kernels have no gradient with respect to '
+                    f'{what}: take that gradient on the XLA path')
+        values = tuple(x.value for x in operands)
+        return sums(*values), values
+
+    def backward(values, cotangent):
+        if isinstance(cotangent, SymbolicZero):
+            return (None,) * len(values)
+        (cell, iface, gray, blend, weight, table, rows, corner, scale, x0,
+         n_used) = values
+        tiles = -(-nw // _WAVE)
+        groups = -(-tiles // _GROUP_TILES)
+        # The kernel's rows: four of the cell, the interfaces, the weight,
+        # then gray and blend where the call has them.
+        row_gray = 5 * ntau + 2
+        row_blend = row_gray + ntau * call.has_gray
+        n_rows = row_blend + ntau * bool(call.pad)
+        lanes = call.n_blocks * _THREADS
+        partial, = _ffi.launch(
+            mod.fn['column_adjoint' + name], (groups, call.n_blocks),
+            (_THREADS,),
+            (table, rows, corner, cell, iface, gray, blend, weight, scale, x0,
+             jnp.asarray(cotangent, jnp.float64), n_used),
+            (jax.ShapeDtypeStruct((groups, n_rows, lanes), jnp.float32),),
+            scalars=call.scalars(_GROUP_TILES), shared_bytes=call.smem,
+            shared_count=call.shared_count(n_used), zero_outputs=True)
+        out, = _ffi.launch(
+            mod.fn['column_adjoint_reduce'],
+            (-(-n_rows * lanes // _REDUCE_THREADS),), (_REDUCE_THREADS,),
+            (partial,),
+            (jax.ShapeDtypeStruct((n_rows, lanes), jnp.float64),),
+            scalars=(groups, n_rows * lanes))
+        out = out[:, :call.ncol]
+        by_cell = jnp.stack(
+            [out[v * ntau:(v + 1) * ntau] for v in range(4)], -1)
+        by_temp = out[4 * ntau:5 * ntau + 1]
+        by_iface = jnp.stack([by_temp, jnp.zeros_like(by_temp)], -1)
+        f32 = jnp.float32
+        return (by_cell.astype(f32), by_iface.astype(f32),
+                (out[row_gray:row_gray + ntau].astype(f32)
+                 if call.has_gray else None),
+                (out[row_blend:row_blend + ntau].astype(f32)
+                 if call.pad else None), out[5 * ntau + 1], *(None,) * 6)
+
+    sums_vjp = jax.custom_vjp(sums)
+    sums_vjp.defvjp(forward, backward, symbolic_zeros=True)
+    return sums_vjp
+
+
 def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
              max_table_rows=None, gray=None, shift=None):
     """The thermal flux of the visible disc at every wavelength of the
@@ -267,6 +396,15 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
     and sizes each launch for it (_ffi.launch, shared_count).
     max_table_rows is only the limit: if the columns use more rows, every
     flux is NaN (nothing else can signal it in jit).
+
+    Reverse mode (jax.grad, jax.vjp) runs adjoint kernels: the gradient
+    with respect to the bracket weights and shift, dl, temperature_solve,
+    weight, solid, gray and the shift's weight costs about as much as a few
+    calls, and nothing is stored per layer. The bracket indices and the
+    shift's pixel are integers. A gradient with respect to the table or its
+    wavelengths raises TypeError, as forward mode does. Each cotangent is
+    accurate to about 1e-5 of the largest term of its column (float32, see
+    kernels/column_emission.cu).
 
     Args:
         bracket: emission._pair_lookup of the cells: T and log P bracket
@@ -324,21 +462,22 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
             'the column kernels need NVRTC and a table on one GPU; the table '
             f'is on {device or "several devices"}')
     mod = _cuda.module(_SOURCE, _NAMES, device.local_hardware_id)
-    kernel = 'column_partial' if shift is None else 'column_partial_shifted'
+    kernels = [name + ('' if shift is None else '_shifted')
+               for name in ('column_partial', 'column_adjoint')]
     smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS, pad)
-    if smem > mod.max_dynamic_shared(kernel):
+    room = min(mod.max_dynamic_shared(kernel) for kernel in kernels)
+    if smem > room:
         raise Unsupported(
             f'{max_rows} table rows need {smem} bytes of shared memory, over '
-            f'the {mod.max_dynamic_shared(kernel)} a block has left after '
-            'its static arrays: allow fewer table rows (max_table_rows; '
-            'Emission3D derives it from temperature_range)')
-    mod.allow_shared(kernel, smem)
+            f'the {room} a block has left after its static arrays: allow '
+            'fewer table rows (max_table_rows; Emission3D derives it from '
+            'temperature_range)')
+    for kernel in kernels:
+        mod.allow_shared(kernel, smem)
     corner, cell, iface, rows, n_used, disc_weight, scale, x0 = _inputs(
         bracket, dl, temperature_solve, tab[2], weight, real, n_p=n_p,
         n_nodes=n_nodes, pad=pad)
-    n_blocks = -(-ncol // _THREADS)
     blend = jnp.zeros(1, jnp.float32)  # not read
-    scalars = (ncol, ntau, nw, nw_table, max_rows, int(gray is not None))
     if shift is not None:
         pixel, blend = (jnp.asarray(x) for x in shift[:2])
         if not (pixel.shape == blend.shape == temperature_solve.shape and
@@ -350,7 +489,6 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
         first = pad + jnp.clip(pixel, -pad, pad - 1).astype(jnp.int32)
         corner = corner + _by_layer(first)[..., None]
         blend = _by_layer(blend.astype(jnp.float32))
-        scalars += (pad,)
     if gray is None:
         gray_cells = jnp.zeros(1, jnp.float32)  # not read
     elif jnp.shape(gray) != temperature_solve.shape:
@@ -360,17 +498,8 @@ def flux_ffi(bracket, dl, temperature_solve, tab, weight, real, solid, *,
     else:
         gray_cells = jnp.moveaxis(
             jnp.asarray(gray, jnp.float32).reshape(-1, ntau), -1, 0)
-    partial, = _ffi.launch(
-        mod.fn[kernel], (-(-nw // _WAVE), n_blocks), (_THREADS,),
-        (tab[3], rows, corner, cell, iface, gray_cells, blend, disc_weight,
-         scale, x0, n_used),
-        (jax.ShapeDtypeStruct((n_blocks, nw), jnp.float64),),
-        scalars=scalars, shared_bytes=smem,
-        shared_count=(n_used, _cuda.tile_row_bytes(_WAVE, pad),
-                      _cuda.tile_bytes(0, _WAVE, _THREADS, pad)))
-    total, = _ffi.launch(
-        mod.fn['column_reduce'], (-(-nw // _REDUCE_THREADS),),
-        (_REDUCE_THREADS,), (partial,),
-        (jax.ShapeDtypeStruct((nw,), jnp.float64),),
-        scalars=(n_blocks, nw))
+    call = _Launch(mod, ncol, ntau, nw, nw_table, max_rows, gray is not None,
+                   pad, smem)
+    total = _disc_sums(call)(cell, iface, gray_cells, blend, disc_weight,
+                             tab[3], rows, corner, scale, x0, n_used)
     return total * jnp.pi / solid
