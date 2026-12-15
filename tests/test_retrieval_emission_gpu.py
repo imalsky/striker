@@ -367,11 +367,18 @@ CLOUD_CASES = {
     'starlight': (dict(starlight=Starlight(ae.ORBIT)), {}, False),
     'slant sampling and a deck': (dict(starlight=Starlight(ae.ORBIT),
                                        slant_sampling=True), {}, True),
-    'other options': (dict(starlight=Starlight(ae.ORBIT),
-                           delta_eddington=False),
+    'other options': (dict(starlight=Starlight(
+        ae.ORBIT, np.linspace(0.2, 1.0, NLAT * NLON).reshape(NLAT, NLON),
+        'phase'), delta_eddington=False),
                       dict(asymmetry_weighting='extinction'), False),
-    'doppler': (dict(doppler=_doppler()), {}, False),
+    'doppler and starlight': (dict(doppler=_doppler(),
+                                   starlight=Starlight(ae.ORBIT)), {}, False),
 }
+# The deck's top as a quantile of the cells' pressures: inside the clouds,
+# where it moves the disc by 4e-3 and the reflected light by 68 %. (At 0.8
+# it sat under the photosphere and moved the disc by 9e-7, under the
+# tolerance.)
+DECK_QUANTILE = 0.65
 
 
 @pytest.mark.parametrize('case', CLOUD_CASES)
@@ -379,8 +386,10 @@ def test_clouds_on_the_kernel_path_equal_the_jax_path(case, ref, mie_dir):
     """With Roman & Rauscher clouds the kernel path's disc (the float32
     scattering kernels), limb and reflected light agree with plain JAX
     (the float64 scattering solve): with and without slant sampling, a gray
-    deck, Doppler shifts, and the other weighting and scaling. A vmap over
-    states equals single calls, and a gradient is the JAX path's."""
+    deck, Doppler shifts, an incident fraction per column with the phase's
+    stellar angle, and the other weighting and scaling. In the first case a
+    vmap over states equals single calls, and the gradient in the
+    temperature and in the clouds' extinction is the JAX path's."""
     arguments, cloud_arguments, deck = CLOUD_CASES[case]
     doppler = 'doppler' in arguments
     atm = doppler_tests._atmosphere(NLAT, NLON, NLEV)
@@ -397,7 +406,7 @@ def test_clouds_on_the_kernel_path_equal_the_jax_path(case, ref, mie_dir):
     call = dict(cloud_state=cloud_state)
     if deck:
         call['cloud_top_pa'] = np.float32(
-            np.quantile(np.asarray(state.pressure_pa), 0.8))
+            np.quantile(np.asarray(state.pressure_pa), DECK_QUANTILE))
     got = jax.jit(lambda s: kernel.model(s, **call))(state)
     want = jax.jit(lambda s: plain.model(s, **call))(state)
     names = OUTPUTS + (('reflected_ppm',) if 'starlight' in arguments else ())

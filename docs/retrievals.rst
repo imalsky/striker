@@ -585,14 +585,16 @@ With clouds, the disc's columns run the float32 scattering kernels
 :doc:`method_emission`) in place of the float64 ``scattering_solve``, with
 a gray deck as one more cloud that only absorbs, and the limb's kernel adds
 the clouds' extinction to each crossing. On the test grid the disc, the
-limb, the reflected light and Fp/Fs are within 4e-7 of the JAX path's. Two
+limb, the reflected light and Fp/Fs are within 7e-7 of the JAX path's. Two
 parts stay on the JAX path:
 
 - The radius of the reflected light (the chords' optical depth of 2/3), with
   ``starlight``. It then sets the time of a call.
 - Every gradient. The kernels have no reverse mode with clouds, so a
   gradient is the JAX path's, recomputed in the backward pass: it costs
-  what it does without the kernels, and the model warns once.
+  what it does without the kernels, and the model warns once. Forward mode
+  (``jax.jvp``, ``jax.jacfwd``) raises ``TypeError``, as on the kernel path
+  without clouds: set ``uses_kernels = False`` for it.
 
 Each kernel stages the table rows a call uses in a block's shared memory,
 and the size of that memory sets the speed. So the launcher reads the count
@@ -669,8 +671,8 @@ Gradients
 
 ``model`` is differentiable with ``jax.grad`` and ``jax.jacrev`` with respect
 to ``temperature``, ``pressure_pa`` and ``altitude`` of the state, and to
-``abundances``. On the plain-JAX path (CPU, float64, with clouds or
-abundances) the only custom derivative is that of the number density
+``abundances``. On the plain-JAX path (CPU, float64, with abundances, or
+with ``uses_kernels = False``) the only custom derivative is that of the number density
 P / (k T) in ``PCAOpacity`` and ``GridOpacity``: d ln n = dP / P - dT / T. It
 is written so that XLA cannot turn it into a division by P k T, which is 0 in
 float32 below about 1e-18 Pa.

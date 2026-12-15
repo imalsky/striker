@@ -266,9 +266,10 @@ def limb_sums(prep, temperature, table, planck, crossings, first, nw,
         crossings' cells): each cell's kappa is read at its own shift, as
         emission_limb.Limb.sums reads it.
       clouds: None, or (extinction (nspecies, nlat, nlon, nlev) [1/m], row
-        (nlat, nlon, nlev) int, ext (nspecies, nrow, >= nw) float32): the
-        clouds' extinction, which blends linearly over a crossing's cells
-        (emission_limb.Limb.sums' linear term). The clouds are not shifted.
+        (nlat, nlon, nlev) int, ext (nspecies, nrow, >= nw), read as
+        float32): the clouds' extinction, which blends linearly over a
+        crossing's cells (emission_limb.Limb.sums' linear term). The clouds
+        are not shifted.
         A call with clouds has no reverse mode.
 
     Returns:
@@ -282,7 +283,7 @@ def limb_sums(prep, temperature, table, planck, crossings, first, nw,
         species = jnp.arange(ext.shape[0], dtype=jnp.int32)
         clouds = (jnp.asarray(extinction, jnp.float32),
                   species[:, None, None, None] * nrow + row,
-                  ext.reshape(-1, ext.shape[2]))
+                  jnp.asarray(ext, jnp.float32).reshape(-1, ext.shape[2]))
 
     def phase_sums(x):
         shift = x[2]

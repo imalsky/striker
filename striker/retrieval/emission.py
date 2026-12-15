@@ -174,9 +174,10 @@ class Emission3D:
             provider's dtype, padded here (build one per model). Each call
             then takes the sample's CloudState. Their extinction adds to the
             gas's, and the mixture's single-scattering albedo and asymmetry
-            go to the full two-stream solve of the disc, in float64 (the
-            forward code's rule with clouds). On the limb only their
-            extinction counts, as in the forward code.
+            go to the full two-stream solve of the disc: in float64 on the
+            JAX path, and by the float32 scattering kernels on the kernel
+            path (the forward code's rule with clouds). On the limb only
+            their extinction counts, as in the forward code.
           chunk: Wavelengths per batch. None picks the most whose
             estimated working memory (_memory_per_wavelength) fits
             CHUNK_MEMORY_FRACTION of WORKING_MEMORY_GB. A value is also
@@ -537,7 +538,7 @@ class Emission3D:
           An EmissionResult: fp_fs_ppm = disc_ppm + limb_ppm +
           reflected_ppm, each (nphase, nw) [ppm]. reflected_ppm is the
           disc's reflected starlight, exactly 0 without starlight or
-          clouds, and on the kernel path. The diagnostics count the states
+          clouds. The diagnostics count the states
           whose top is above the Grid's zmax_ratio (top_above_zmax),
           and with Doppler the line-of-sight speeds above vmax
           (doppler_over_vmax: the disc's real cells and the limb's crossing
