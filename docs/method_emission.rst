@@ -47,8 +47,10 @@ solve without clouds. The thin-layer terms of the solve are written without
 cancellation (``two_stream._thin_layer_terms``), which float32 needs. Written
 out directly, they lose up to 1% of a column's intensity in float32. With the
 series, float32 agrees with float64 to ~1e-6 relative on a GCM grid. With
-clouds the solve is always float64: the scattering solve in float32 loses
-several % on some columns.
+clouds the solve is float64: the scattering solve in float32 loses several %
+on some columns. One case differs on a GPU: clouds that are gray and do not
+scatter leave no scattering solve, and run on the float32 column kernels
+(:doc:`gpu`).
 
 The two-stream solver
 ---------------------

@@ -51,10 +51,11 @@ def _atmosphere():
     return dataclasses.replace(atm, vel_ew=east, vel_ns=north)
 
 
-def _table(temperature_step=100.0):
+def _table(temperature_step=100.0, off_grid=0.0):
     """kappa = sigma(wavelength) P / (k T) on an ln-uniform grid, with lines
     a few pixels wide in sigma, so that winds of a few km/s change the
-    spectrum. The step sets how many table rows the cells use."""
+    spectrum. The step sets how many table rows the cells use; off_grid
+    moves the wavelengths off the ln-uniform grid by up to that [pixels]."""
     pixel = np.arange(NW)
     sigma = 1e-30 * (1 + 30.0 * sum(
         np.exp(-0.5 * ((pixel - c) / 4.0)**2) for c in (40, 90, 150)))
@@ -63,8 +64,8 @@ def _table(temperature_step=100.0):
     log_k = (np.log10(sigma)[None, None, :] +
              np.log10(pressures)[None, :, None] -
              np.log10(ae.K_B * temps)[:, None, None])
-    return table.OpacityTable(temps, pressures, 3e-6 * np.exp(DLNLAM * pixel),
-                              log_k)
+    wavelength = 3e-6 * np.exp(DLNLAM * (pixel + off_grid * np.sin(pixel)))
+    return table.OpacityTable(temps, pressures, wavelength, log_k)
 
 
 def _run(monkeypatch, atm, opac, **kw):
@@ -125,18 +126,23 @@ def test_kernels_match_the_float64_model(monkeypatch, case):
         assert not np.any(np.asarray(got.reflected_flux))
 
 
-def test_the_kernels_decline_what_they_cannot_do(monkeypatch):
+def test_the_kernels_decline_what_they_cannot_do(monkeypatch, caplog):
     """Checks which calls keep the 'point' kernel in the disc: a cloud that
-    scatters or is not gray, the full solve, returned columns. The limb
-    takes its kernels unless a cloud is extinction there or the rays are
-    returned (a deck is a surface on the limb whatever its albedo). A thin
-    gray absorber takes the disc's kernels and not the limb's."""
+    scatters, is not gray or has a kappa float32 cannot hold, the full
+    solve, returned columns, and Doppler shifts on a grid that is ln-uniform
+    only to a file's rounding (with a warning). The limb takes its kernels
+    unless a cloud is extinction there or the rays are returned (a deck is a
+    surface on the limb whatever its albedo). A thin gray absorber takes the
+    disc's kernels and not the limb's."""
     atm, opac = _atmosphere(), _table()
     doppler = dict(doppler=True, rotation_period_days=PERIOD_DAYS)
     declined = {
         'white deck': (dict(clouds=[clouds.gray_deck(0.01, albedo=0.5)],
                             orbital_distance=ae.ORBIT), True),
         'haze': (dict(clouds=[clouds.power_law_haze(1e-30)]), False),
+        'kappa beyond float32': (dict(clouds=[clouds.gray_deck(0.01,
+                                                               kappa=1e39)]),
+                                 True),
         'full solve': (dict(doppler, full_solve=True), True),
         'columns': (dict(doppler, return_columns=True), False),
     }
@@ -144,6 +150,12 @@ def test_the_kernels_decline_what_they_cannot_do(monkeypatch):
         res, _, ran = _run(monkeypatch, atm, opac, **kw)
         assert ran == dict(disc=False, limb=limb_kernels), name
         assert np.all(np.isfinite(np.asarray(res.fp_fs_ppm))), name
+    # The disc's kernels shift by the mean step, so they need a closer grid
+    # than the limb, which is defined on the mean step.
+    assert 'ln-uniform' not in caplog.text
+    _, _, ran = _run(monkeypatch, atm, _table(off_grid=1e-3), **doppler)
+    assert ran == dict(disc=False, limb=True)
+    assert 'ln-uniform' in caplog.text and "'point' kernel" in caplog.text
     # A thin gray absorber is extinction on the limb (the XLA path's linear
     # term), and a gray kappa in the disc's kernels.
     thin = dict(clouds=[clouds.gray_deck(0.05, kappa=3e-7)])

@@ -2155,10 +2155,12 @@ def _start_columns(temperature, temperature_solve, pressure, dl, tab, disc):
         temperature_solve, tab, *disc)
 
 
-# Line-of-sight speed [m/s] the kernel columns' padded table allows for at
-# least. Slower winds then all give one padding, so a change of winds
-# compiles nothing new and pads no new table.
-KERNEL_VMAX = 30e3
+# Largest deviation from an ln-uniform grid [pixels] the kernel columns take
+# with Doppler shifts. They shift by the grid's mean step, and the 'point'
+# kernel by the wavelengths themselves: a grid 8e-3 pixel off moved a test
+# disc's flux by 7e-5, so this keeps the difference near 1e-7, under the
+# float32 rounding. (OpacityTable.to_ln_uniform grids are within 1e-11.)
+KERNEL_LN_UNIFORM = 1e-5
 # The last padded table of _padded_table: (the table, its padding, the
 # padded copy).
 _PADDED_CACHE = {}
@@ -2179,16 +2181,18 @@ def _padded_table(table, pad):
     return padded
 
 
-def _gray_absorbers(clouds):
+def _gray_absorbers(clouds, longest):
     """Sums the clouds' extinction per cell, if they are gray absorbers.
 
     Args:
         clouds: A Setup's CloudArrays.
+        longest: The longest path length of a cell [m].
 
     Returns:
         (nlat, ncol, ntau) float32 kappa [1/m], or None if a cloud scatters
-        or its extinction changes with wavelength: such clouds need the
-        scattering solve.
+        or its extinction changes with wavelength (such clouds need the
+        scattering solve), or float32 cannot hold the kappa times longest
+        (inf x a path length of 0 would be NaN in the kernels).
     """
     ext = np.asarray(clouds.ext)
     scatters = [
@@ -2198,8 +2202,11 @@ def _gray_absorbers(clouds):
     if any(scatters) or np.any(ext != ext[..., :1]):
         return None
     cloud = np.arange(ext.shape[0]).reshape(-1, 1, 1, 1)
-    kappa = np.asarray(clouds.fields) * ext[cloud, np.asarray(clouds.bins), 0]
-    return kappa.sum(0).astype(np.float32)
+    kappa = (np.asarray(clouds.fields) *
+             ext[cloud, np.asarray(clouds.bins), 0]).sum(0)
+    if not kappa.max() * longest < np.finfo(np.float32).max:
+        return None
+    return kappa.astype(np.float32)
 
 
 @functools.partial(jax.jit,
@@ -2255,24 +2262,38 @@ def _kernel_columns(st, dl):
     Returns:
         (nw,) thermal flux, or None if the kernels cannot do these columns
         (then the 'point' kernel does): the full solve was asked for, a
-        cloud scatters or is not gray, the table is not float32 on a GPU or
-        not ln-uniform with Doppler; or, counted in _FALLBACKS and warned
-        about, the table rows do not fit a block's shared memory or the
-        kernels' launcher cannot be built (rt/_ffi).
+        cloud scatters, is not gray or is beyond float32, the table is not
+        float32 on a GPU; or, warned about, the grid is more than
+        KERNEL_LN_UNIFORM from ln-uniform with Doppler; or, counted in
+        _FALLBACKS and warned about, the table rows do not fit a block's
+        shared memory or the kernels' launcher cannot be built (rt/_ffi).
     """
     if st.opts.full_solve or not column_cuda.supported(st.T, st.tab[3]):
         return None
-    gray = None if st.clouds is None else _gray_absorbers(st.clouds)
-    if st.clouds is not None and gray is None:
-        return None
+    gray = None
+    if st.clouds is not None:
+        gray = _gray_absorbers(st.clouds, float(jnp.max(dl)))
+        if gray is None:
+            return None
     tab, pad, dlnlam = st.tab, 0, 0.0
     if st.v_los is not None:
-        if (fast_transit.ln_uniform_deviation(st.wl) >
-                fast_transit.LN_UNIFORM_TOLERANCE):
+        deviation = fast_transit.ln_uniform_deviation(st.wl)
+        if deviation > KERNEL_LN_UNIFORM:
+            log.warn_once(
+                _logger,
+                'the wavelength grid is %.2g pixels from ln-uniform, over '
+                'the %g the Doppler column kernels take: the columns run on '
+                'the slower \'point\' kernel (OpacityTable.to_ln_uniform '
+                'gives an exact grid)',
+                deviation,
+                KERNEL_LN_UNIFORM,
+                key='column_cuda.flux_ffi ln-uniform')
             return None
         dlnlam = float(np.log(st.wl[-1] / st.wl[0]) / (st.wl.size - 1))
-        fastest = max(KERNEL_VMAX, float(jnp.abs(st.v_los).max()))
-        pad = fast_transit.doppler_pad(fastest, dlnlam)
+        # Rounded up to a power of two, so that a change of winds seldom
+        # compiles a new program and pads a new table.
+        pad = fast_transit.doppler_pad(float(jnp.abs(st.v_los).max()), dlnlam)
+        pad = 1 << (pad - 1).bit_length()
         tab = [*st.tab[:3], _padded_table(st.tab[3], pad)]
     try:
         rows = column_cuda.row_limit(tab[3], pad)
@@ -2282,7 +2303,8 @@ def _kernel_columns(st, dl):
         if not np.all(np.isnan(thermal)):
             return thermal
         reason = (f'the columns use more than the {rows} table rows a '
-                  'block\'s shared memory holds (or every flux is NaN)')
+                  f'block\'s shared memory holds with {pad} pixels of Doppler '
+                  'padding (or every flux is NaN)')
     except (column_cuda.Unsupported, _ffi.FFIError) as err:
         reason = str(err)
     _FALLBACKS['column_cuda.flux_ffi'] += 1

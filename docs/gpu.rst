@@ -43,21 +43,40 @@ solve, and ``phase_curve`` adds a third:
    Two of these cases run on the CUDA column kernels instead
    (``column_cuda.flux_ffi``, the kernels ``Emission3D`` uses): Doppler
    shifts, and clouds that are gray and do not scatter (an opaque deck with
-   albedo 0, the default of ``gray_deck``). Such clouds add a gray kappa to
-   each cell, and the solve is ``thermal_pure_absorption``: without
-   scattering it equals ``two_stream`` to rounding (1e-15 in float64), and
-   there is no reflected light. The conditions are those of the ``'block'``
-   path's CUDA kernels (float32 on a GPU, NVRTC, the total flux, every
-   wavelength, no ``full_solve``), and with Doppler a wavelength grid that is
-   ln-uniform to 0.01 pixel. With Doppler the kernels read a copy of the
-   table with a few more pixels on each side (for 30 km/s, or the fastest
-   line-of-sight speed if that is more).
+   albedo 0, the default of ``gray_deck``, or a thin gray absorber). Such
+   clouds add a gray kappa to each cell, and the solve is
+   ``thermal_pure_absorption``: without scattering it equals ``two_stream``
+   to rounding (1e-15 in float64), and there is no reflected light. The
+   conditions are those of the ``'block'`` path's CUDA kernels (float32 on a
+   GPU, NVRTC, the total flux, every wavelength, no ``full_solve``), and
+   three more:
+
+   - ``g++``, for the launcher of the XLA custom calls (below);
+   - the table rows that the cells use fit in a block's shared memory (see
+     "When a kernel cannot run");
+   - with Doppler, a wavelength grid that is ln-uniform to 1e-5 pixel
+     (``emission.KERNEL_LN_UNIFORM``). The kernels shift by the grid's mean
+     step, and the ``'point'`` kernel by the wavelengths themselves: on a
+     test grid 0.008 pixel off, the two differ by 7e-5. A grid from
+     ``OpacityTable.to_ln_uniform`` is exact. A grid with a file's rounding
+     (about 1e-3 pixel) keeps the ``'point'`` kernel, with a warning.
+
+   With Doppler the kernels read a copy of the table with more pixels on
+   each side: the fastest line-of-sight speed in pixels plus 2, rounded up to
+   a power of two (4 pixels for 8 km/s at R = 10,000, 32 for 8 km/s at
+   R = 10⁶). A gray kappa that float32 cannot hold keeps the ``'point'``
+   kernel.
 
    These spectra differ from the ``'point'`` kernel's at float32 rounding:
-   up to 5e-7 of the largest flux against the float64 model on a test grid.
-   With Doppler the float32 ``'point'`` kernel itself is 1.3e-5 from the
-   float64 model there, because it shifts float32 wavelengths; the CUDA
-   kernels compute each cell's shift in float64.
+   up to 5e-7 of the largest flux against the float64 model on a test grid,
+   and 3e-7 on a GCM grid at 31,783 wavelengths. With Doppler the float32
+   ``'point'`` kernel itself is 1.3e-5 from the float64 model on the test
+   grid and 5e-5 on the GCM grid, because it shifts float32 wavelengths; the
+   CUDA kernels compute each cell's shift in float64. So a float32 spectrum
+   with Doppler on a GPU moved by up to that much when these kernels came
+   in, toward the float64 model. ``emission_contribution`` by level with
+   such clouds also runs these float32 kernels, as it does for a clear
+   atmosphere: a level's change below about 1e-6 of the flux is rounding.
 ``'phases'``
    When: ``phase_curve`` with ``slant_sampling=False`` and no clouds,
    Doppler, ``full_solve`` or ``return_columns`` (``slant_sampling`` is on by
@@ -134,8 +153,8 @@ Requirements
   ``Emission3D`` uses the JAX path.
 - ``g++`` on ``PATH``, only for the kernels that run inside ``jax.jit`` and
   ``jax.vmap`` as XLA custom calls. ``Emission3D`` uses them, and forward
-  ``emission()`` with Doppler shifts or a cloud deck. A clear forward call
-  does not.
+  ``emission()`` with Doppler shifts, an opaque deck, or gray clouds that do
+  not scatter. A clear forward call does not.
 
 At first use of those kernels, striker compiles a small launcher
 (``striker/rt/kernels/ffi_launch.cc``) against the FFI headers of the
@@ -166,11 +185,14 @@ Forward emission:
   messages shows once in a process: a second model's first such call is
   silent.
 - With Doppler shifts or a deck, the kernels stage the table rows a call
-  uses in a block's shared memory: at most 1487 rows without Doppler and
-  1011 with a padding of 4 pixels (RTX 6000 Ada). A call that uses more, or
-  a launcher that cannot be built, falls to the ``'point'`` kernel and the
-  XLA limb with the same kind of warning. A table with many temperature
-  nodes inside the atmosphere's range can reach that limit.
+  uses in a block's shared memory. On an RTX 6000 Ada the column kernels
+  hold at most 1488 rows without Doppler (the limb kernels 1487), 1011 with
+  a padding of 4 pixels and 766 with 8. The padding grows with the
+  resolution, so the limit falls: about 310 rows at R = 10⁶ with winds of
+  8 km/s (a padding of 32). A call that uses more, or a launcher that cannot be built, falls
+  to the ``'point'`` kernel and the XLA limb with the same kind of warning,
+  which names the padding. A table with many temperature nodes inside the
+  atmosphere's range can reach that limit.
 
 ``Emission3D``:
 
