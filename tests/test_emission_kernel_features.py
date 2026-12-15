@@ -182,3 +182,60 @@ def test_more_table_rows_than_a_block_holds_fall_back(monkeypatch, caplog):
     assert np.asarray(got.thermal_flux).tobytes() == np.asarray(
         want.thermal_flux).tobytes()
     assert _close(limb, limb_xla, rtol=1e-6)
+
+
+def _hot_cloud(temperature, pressure):
+    """A thin gray absorber where the gas is hotter than 1500 K."""
+    del pressure
+    return np.where(temperature > 1500.0, 3e-7, 0.0)
+
+
+def test_a_model_starts_its_kernel_columns_before_its_setup(monkeypatch):
+    """Checks an EmissionModel with Doppler shifts and a deck launches its
+    columns once per call, from the second call on before setup, and
+    equals emission() bit for bit at each temperature; and that a cloud
+    whose kappa follows the temperature gives emission()'s result too, with
+    no early launch once the kappa has changed."""
+    atm, opac = _atmosphere(), _table()
+    events = []
+    launch, setup = emission._ffi_fluxes, emission.setup
+
+    def launch_spy(*args, **kwargs):
+        events.append('launch')
+        return launch(*args, **kwargs)
+
+    def setup_spy(*args, **kwargs):
+        events.append('setup')
+        return setup(*args, **kwargs)
+
+    def calls(kw, scales):
+        """Each call's events, the model against emission()."""
+        model = spectra.EmissionModel(atm, opac, ae.R_STAR, ae.T_STAR,
+                                      verbose=False, **kw)
+        order = []
+        for scale in scales:
+            temperature = atm.temperature * scale
+            want = spectra.emission(
+                dataclasses.replace(atm, temperature=temperature), opac,
+                ae.R_STAR, ae.T_STAR, verbose=False, **kw)
+            monkeypatch.setattr(emission, '_ffi_fluxes', launch_spy)
+            monkeypatch.setattr(emission, 'setup', setup_spy)
+            events.clear()
+            got = model(temperature)
+            monkeypatch.undo()
+            order.append(list(events))
+            assert np.asarray(got.thermal_flux).tobytes() == np.asarray(
+                want.thermal_flux).tobytes(), (kw, scale)
+            assert np.asarray(got.fp_fs_ppm).tobytes() == np.asarray(
+                want.fp_fs_ppm).tobytes(), (kw, scale)
+        return order
+
+    scales = (1.0, 0.8, 0.9)
+    late, early = ['setup', 'launch'], ['launch', 'setup']
+    assert calls(CASES['doppler and deck'], scales) == [late, early, early]
+    assert calls(CASES['doppler'], scales) == [late, early, early]
+    # The second call starts the first call's kappa, which the new
+    # temperature changes: its columns are launched again, and later calls
+    # start none.
+    hot = dict(clouds=[clouds.Cloud(_hot_cloud, name='hot cloud')])
+    assert calls(hot, scales) == [late, ['launch', 'setup', 'launch'], late]

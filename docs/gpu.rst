@@ -80,10 +80,13 @@ solve, and ``phase_curve`` adds a third:
    the flux is rounding. (With a larger stride it solves a subset of the
    wavelengths, on the ``'point'`` kernel.)
 
-   On the production GCM grid (48 × 96 × 60 cells, 31,783 wavelengths, an
-   RTX 6000 Ada) an ``EmissionModel`` call takes 0.11 s with Doppler shifts
-   and 0.09 s with an opaque deck, against 0.08 s clear. The ``'point'``
-   kernel and the XLA limb took 3.0 s and 8.0 s.
+   An ``EmissionModel`` starts these columns before its setup from the
+   second call on, as it does the clear columns, so they run beside the
+   limb's kernels. On the production GCM grid (48 × 96 × 60 cells, 31,783
+   wavelengths, an RTX 6000 Ada, idle cores) a call takes 0.09 s with
+   Doppler shifts, with or without an opaque deck, and 0.07 s with the deck
+   alone, against 0.07 s clear. The ``'point'`` kernel and the XLA limb took
+   3.0 s and 8.0 s.
 ``'phases'``
    When: ``phase_curve`` with ``slant_sampling=False`` and no clouds,
    Doppler, ``full_solve`` or ``return_columns`` (``slant_sampling`` is on by

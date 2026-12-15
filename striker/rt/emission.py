@@ -2250,6 +2250,59 @@ def _ffi_fluxes(temperature, pressure, dl, tab, disc, gray, v_los, dlnlam, *,
         tab, *disc, max_table_rows=max_table_rows, gray=gray, shift=shift)
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class _KernelLaunch:
+    """_ffi_fluxes' arguments after the temperature: a new temperature
+    leaves them unchanged, so an EmissionModel starts its next call's
+    columns with them (_Early).
+
+    Attributes:
+        pressure, dl, tab, disc, gray, v_los: As _ffi_fluxes takes them
+            (gray on the host, as _gray_absorbers returns it).
+        dlnlam, pad, rows: Its dlnlam, pad and max_table_rows.
+    """
+    pressure: jnp.ndarray
+    dl: jnp.ndarray
+    tab: list
+    disc: tuple
+    gray: np.ndarray
+    v_los: jnp.ndarray
+    dlnlam: float
+    pad: int
+    rows: int
+
+    def start(self, temperature):
+        """Launches the columns at (nlat, ncol, ntau) float32 temperatures
+        [K]: _ffi_fluxes' result, not waited for."""
+        return _ffi_fluxes(temperature, self.pressure, self.dl, self.tab,
+                           self.disc, self.gray, self.v_los, self.dlnlam,
+                           pad=self.pad, max_table_rows=self.rows)
+
+    def same_gas(self, other):
+        """Whether other reads the same table at the same shifts (the
+        cached objects: _padded_table, _line_of_sight)."""
+        return (self.tab[3] is other.tab[3] and self.v_los is other.v_los and
+                (self.dlnlam, self.pad, self.rows) == (other.dlnlam,
+                                                       other.pad, other.rows))
+
+    def same_gray(self, other):
+        """Whether other has the same gray kappa, bit for bit."""
+        if self.gray is None or other.gray is None:
+            return self.gray is other.gray
+        return self.gray.tobytes() == other.gray.tobytes()
+
+
+class _Launched:
+    """A device array not waited for, as a column_cuda.Pending: result()
+    waits for it."""
+
+    def __init__(self, array):
+        self._array = array
+
+    def result(self):
+        return np.asarray(self._array)
+
+
 def _kernel_columns(st, dl):
     """Solves the disc's columns with the CUDA kernels' gray and Doppler
     features: columns with Doppler shifts, or with clouds that are gray
@@ -2300,9 +2353,13 @@ def _kernel_columns(st, dl):
         tab = [*st.tab[:3], _padded_table(st.tab[3], pad)]
     try:
         rows = column_cuda.row_limit(tab[3], pad)
-        thermal = np.asarray(
-            _ffi_fluxes(st.T, st.P, dl, tab, _visible_disc(st), gray,
-                        st.v_los, dlnlam, pad=pad, max_table_rows=rows))
+        launch = _KernelLaunch(st.P, dl, tab, _visible_disc(st), gray,
+                               st.v_los, dlnlam, pad, rows)
+        started = None if st.early is None else st.early.columns(
+            st, dl, launch)
+        if started is None:
+            started = _Launched(launch.start(st.T))
+        thermal = started.result()
         if not np.all(np.isnan(thermal)):
             return thermal
         reason = (f'the columns use more than the {rows} table rows a '
@@ -2348,7 +2405,11 @@ class _Early:
     - the columns: the new T sampled with the last call's ray sampler,
       launched with its T-independent arrays. _solve takes the launch only
       if its Setup has those same arrays (the same objects: the grid cache
-      returns them) and bitwise the same sampled T.
+      returns them) and bitwise the same sampled T. Columns with Doppler
+      shifts or gray clouds (_kernel_columns) start the same way, and are
+      taken only if the winds' speeds are the cached ones and the clouds'
+      kappa is bitwise the last call's. Once a new temperature has changed
+      that kappa, such columns no longer start early.
 
     A temperature that is not finite and positive starts nothing: setup
     then refuses it. Work that is not taken is waited for and dropped (with
@@ -2363,7 +2424,11 @@ class _Early:
         # Its _r_emit arguments after the atmosphere: (positional, keyword).
         self._limb_arguments = None
         self._limb = None  # (atmosphere, arguments, Future)
-        self._columns = None  # (column_cuda.Pending, its T_solve)
+        # (column_cuda.Pending or _Launched, the temperatures on the device
+        # it was started with)
+        self._columns = None
+        # Whether a temperature changed the gray clouds' kappa.
+        self._gray_follows_temperature = False
         # (ray sampler, temperature, its samples, {dtype: samples on the
         # device}) of the last start, for setup (sample(), on_device()).
         self._sampled = None
@@ -2396,17 +2461,26 @@ class _Early:
         last = self._last
         cells = last['ray'](temperature)
         t_solve = jnp.asarray(cells, last['t_solve_dtype'])
-        t_lookup = jnp.asarray(cells, last['dtype'])
+        t_lookup = t_solve
+        if np.dtype(last['dtype']) != np.dtype(last['t_solve_dtype']):
+            t_lookup = jnp.asarray(cells, last['dtype'])
         self._sampled = (last['ray'], temperature, cells, {
             np.dtype(last['t_solve_dtype']): t_solve,
             np.dtype(last['dtype']): t_lookup
         })
+        launch = last['launch']
         try:
-            pending = _start_columns(t_lookup, t_solve, last['P'],
-                                     last['dl'], last['tab'], last['disc'])
-        except column_cuda.Unsupported:
+            if launch is None:
+                started = (_start_columns(t_lookup, t_solve, last['P'],
+                                          last['dl'], last['tab'],
+                                          last['disc']), t_solve)
+            elif launch.gray is None or not self._gray_follows_temperature:
+                started = (_Launched(launch.start(t_lookup)), t_lookup)
+            else:
+                return
+        except (column_cuda.Unsupported, _ffi.FFIError):
             return  # _solve launches again, falls back and counts it
-        self._columns = (pending, t_solve)
+        self._columns = started
 
     def sample(self, ray, temperature):
         """ray(temperature): start()'s samples if it sampled that."""
@@ -2436,9 +2510,20 @@ class _Early:
             concurrent.futures.wait([started[2]])
         return _r_emit(atmosphere, *arguments, **keywords)
 
-    def columns(self, st, dl):
+    def columns(self, st, dl, launch=None):
         """The started columns if they are st's with path lengths dl, else
-        None; keeps st's arrays for the next start."""
+        None; keeps st's arrays for the next start.
+
+        Args:
+            st: The call's Setup.
+            dl: The cells' path lengths [m].
+            launch: None for clear columns (column_cuda.start), or
+                _kernel_columns' _KernelLaunch of st.
+
+        Returns:
+            None, or what was started: a column_cuda.Pending, or with
+            launch a _Launched.
+        """
         started, last = self._columns, self._last
         self._columns = None
         objects = ('P', 'dl', 'tab', 'weight', 'vis', 'ray')
@@ -2447,15 +2532,27 @@ class _Early:
                 all(getattr(st, k) is last[k] for k in objects) and
                 all(getattr(st, k) == last[k] for k in values) and
                 st.T_solve.dtype == last['t_solve_dtype'])
+        if same and launch is None:
+            same = last['launch'] is None
+        elif same:
+            same = (last['launch'] is not None and
+                    launch.same_gas(last['launch']))
+            if same and not launch.same_gray(last['launch']):
+                # (Clouds that follow the temperature would start columns
+                # at every call that no call could take.)
+                same = False
+                self._gray_follows_temperature = True
         if not same:
             self._last = {k: getattr(st, k) for k in objects + values}
             self._last.update(t_solve_dtype=st.T_solve.dtype,
-                              disc=_visible_disc(st))
+                              disc=_visible_disc(st),
+                              launch=launch)
         if started is None:
             return None
+        temperature = st.T_solve if launch is None else st.T
         if (not same or dl is not st.dl or
-            (started[1] is not st.T_solve and
-             not bool(jnp.array_equal(started[1], st.T_solve)))):
+            (started[1] is not temperature and
+             not bool(jnp.array_equal(started[1], temperature)))):
             started[0].result()  # the kernels read its inputs till done
             return None
         return started[0]
