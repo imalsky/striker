@@ -241,6 +241,28 @@ def test_velocity_range_is_per_crossing():
     assert hi == pytest.approx(1500.0, rel=1e-3)
 
 
+def test_the_speed_check_follows_the_winds(line):
+    """Checks a model called again with the same winds keeps its speed
+    check's result, and that other winds are checked again: winds above vmax
+    are refused, between two calls that pass."""
+    atm = _atm([0.0, 90.0, 180.0, 270.0], u=1500.0)
+    model = spectra.TransmissionModel(atm, line, R_STAR, doppler=True,
+                                      rotation=False, vmax=3000.0)
+    ranges = []
+    real = model.model.velocity_range
+    model.model.velocity_range = lambda *a: ranges.append(1) or real(*a)
+    first = np.asarray(model(atm).depth_ppm)
+    again = np.asarray(model(atm).depth_ppm)
+    assert len(ranges) == 1 and first.tobytes() == again.tobytes()
+    with pytest.raises(ValueError, match='above vmax'):
+        model(dataclasses.replace(atm, vel_ew=3.0 * atm.vel_ew))
+    slower = np.asarray(
+        model(dataclasses.replace(atm, vel_ew=0.5 * atm.vel_ew)).depth_ppm)
+    assert len(ranges) == 3 and not np.array_equal(slower, first)
+    assert np.asarray(model(atm).depth_ppm).tobytes() == first.tobytes()
+    assert len(ranges) == 4
+
+
 def _records(fn):
     log.reset_once()
     with log.at_level('WARNING'):

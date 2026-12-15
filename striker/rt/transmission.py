@@ -1025,6 +1025,7 @@ class TransmissionModel:
                 # are dropped, as with raystrike.)
                 vmax = 1.1 * bound + 100.0 if bound > 0 else 0.0
         self.vmax = vmax
+        self._checked_winds = None  # (u, v, largest speed) of _checked_speed
 
         tab = fast_transit.TableOpacity(opacity.log10_kappa,
                                         opacity.temperatures,
@@ -1244,23 +1245,46 @@ class TransmissionModel:
         args = [jnp.asarray(x, dt) for x in (T, np.maximum(P, floor), u, v)]
         info = dict(clouds=names, deck=jnp.asarray(tops, dt) if tops else None)
         if self.doppler:
-            # Check the bound exactly: a shift beyond the padding would
-            # silently be clipped.
-            # (Each crossing cell's wind projected at the crossing's own
-            # longitude: Transit3D.velocity_range.)
-            vlo, vhi = self.model.velocity_range(args[2], args[3])
-            v_los = max(abs(float(vlo)), abs(float(vhi)))
-            _warn_shear(np.asarray(self.model.velocities(args[2], args[3])),
-                        self.model)
-            # (No warning: this atmosphere's winds were bounded at
-            # construction, or exceed vmax below.)
-            doppler_lib.check_line_of_sight_speed(v_los, warn=False)
-            if v_los > self.vmax:
-                raise ValueError(
-                    f'line-of-sight speeds reach {v_los:.0f} m/s, above '
-                    f'vmax={self.vmax:.0f} m/s')
-            info['v_los_max'] = v_los
+            info['v_los_max'] = self._checked_speed(u, v, args[2], args[3])
         return args, cloud_args, info
+
+    def _checked_speed(self, u, v, u_device, v_device):
+        """Checks the winds' line-of-sight speeds; returns the largest.
+
+        The last winds that passed are kept with their result: a model
+        called again with the same winds (a fit of the temperature) skips
+        the check (~30 ms of eager device work on a production grid).
+
+        Args:
+          u, v: (nlat, ncol, ntau) winds [m/s] on the model's columns.
+          u_device, v_device: The same on the device, in the model's dtype.
+
+        Returns:
+          The largest line-of-sight speed [m/s] over the crossing cells.
+
+        Raises:
+          ValueError: If the speeds exceed vmax or 0.01 c, or are not finite.
+        """
+        if self._checked_winds is not None:
+            u_kept, v_kept, v_los = self._checked_winds
+            if np.array_equal(u_kept, u) and np.array_equal(v_kept, v):
+                return v_los
+        # Check the bound exactly: a shift beyond the padding would silently
+        # be clipped. (Each crossing cell's wind projected at the crossing's
+        # own longitude: Transit3D.velocity_range.)
+        vlo, vhi = self.model.velocity_range(u_device, v_device)
+        v_los = max(abs(float(vlo)), abs(float(vhi)))
+        _warn_shear(np.asarray(self.model.velocities(u_device, v_device)),
+                    self.model)
+        # (No warning: this atmosphere's winds were bounded at construction,
+        # or exceed vmax below.)
+        doppler_lib.check_line_of_sight_speed(v_los, warn=False)
+        if v_los > self.vmax:
+            raise ValueError(
+                f'line-of-sight speeds reach {v_los:.0f} m/s, above '
+                f'vmax={self.vmax:.0f} m/s')
+        self._checked_winds = (np.array(u), np.array(v), v_los)
+        return v_los
 
     def contribution(self, atmosphere, by='level', clouds=None):
         """Computes a leave-one-out contribution function.

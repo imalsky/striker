@@ -6,6 +6,7 @@ import pytest
 
 import analytic_emission as ae
 from striker import spectra
+from striker.atmosphere import clouds
 from striker.rt import emission
 
 
@@ -49,6 +50,48 @@ def test_matches_emission_on_its_snapshot():
     after = _fields(model(atm.temperature))
     for name, value in before.items():
         assert value.tobytes() == after[name].tobytes(), name
+
+
+def test_winds_kept_between_calls_follow_the_atmosphere():
+    """Checks emission() with Doppler shifts and an opaque deck equals its
+    result with every cache cleared, bit for bit, when the winds change
+    between calls and change back; and that a model called at two
+    temperatures equals emission()."""
+    lam = np.geomspace(1e-6, 1.02e-6, 60)
+    lines = 1 + 30.0 * np.exp(-0.5 * ((np.arange(60) - 25) / 3.0)**2)
+    opac = ae.opacity_table(8.7e-30, lam)
+    opac.log10_kappa[...] += np.log10(lines)
+    still = ae.atmosphere(6, 12, 16, _day_night, z_top=1.0e7)
+    lat, lon, z = np.meshgrid(np.radians(still.lat), np.radians(still.lon),
+                              still.z, indexing='ij')
+    atm = dataclasses.replace(
+        still, vel_ew=3e3 * np.cos(lat) * (0.5 + z / 1.0e7),
+        vel_ns=1e3 * np.sin(2 * lat) * np.cos(lon))
+    faster = dataclasses.replace(atm, vel_ew=2.0 * atm.vel_ew)
+    kw = dict(phase=150.0, doppler=True, rotation_period_days=3.0,
+              clouds=[clouds.gray_deck(0.01)], verbose=False)
+
+    def spectrum(atmosphere, clear):
+        if clear:
+            emission.clear_model_cache()
+        return _fields(
+            spectra.emission(atmosphere, opac, ae.R_STAR, ae.T_STAR, **kw))
+
+    emission.clear_model_cache()
+    kept = [spectrum(a, clear=False) for a in (atm, faster, atm)]
+    fresh = [spectrum(a, clear=True) for a in (atm, faster, atm)]
+    for got, want in zip(kept, fresh):
+        assert want.keys() == got.keys() and want
+        for name, value in want.items():
+            assert value.tobytes() == got[name].tobytes(), name
+    assert not np.array_equal(fresh[0]['fp_fs_ppm'], fresh[1]['fp_fs_ppm'])
+    model = spectra.EmissionModel(atm, opac, ae.R_STAR, ae.T_STAR, **kw)
+    for scale in (1.0, 0.8, 1.0):
+        T = atm.temperature * scale
+        want = spectrum(dataclasses.replace(atm, temperature=T), clear=True)
+        got = _fields(model(T))
+        for name, value in want.items():
+            assert value.tobytes() == got[name].tobytes(), name
 
 
 def test_refuses_another_grid_and_unknown_keywords():

@@ -448,7 +448,7 @@ def clear_model_cache():
 
     That is the transmission models, the device copies of the opacity
     table (the padded one too), the table fingerprint memo, the last grid's
-    geometry and the last star flux.
+    geometry, the last winds' line-of-sight speeds and the last star flux.
     """
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE.clear()
@@ -458,6 +458,7 @@ def clear_model_cache():
         _GRID_CACHE.clear()
         _STAR_CACHE.clear()
         _PADDED_CACHE.clear()
+        _V_LOS_CACHE.clear()
 
 
 # The column solve's device copy of the opacity table, kept between calls
@@ -1343,6 +1344,66 @@ def _clouds_on_rays(clouds, sampled, T_cells, P_cells):
     return sampled
 
 
+# The last call's line-of-sight speeds (_line_of_sight), kept with copies of
+# the winds they came from: a fit of the temperature does not change the
+# winds, and sampling and projecting them took ~40 ms per call.
+_V_LOS_CACHE = {}
+
+
+def _line_of_sight(ray, u, v, z, r_planet, rotation_period_days, wind,
+                   rotation):
+    """The line-of-sight speed of every cell on the rays (cached for the
+    last winds).
+
+    The ray's own angles at each level (the C code's theta_lat_solid /
+    phi_lon_solid at that level's radius) project the winds and rotation
+    there. (Using the top-of-atmosphere angles at every level made rotation
+    r_planet / R_top too slow.)
+
+    Args:
+        ray: The grid's _RaySampler (_grid_geometry: the same object for
+            the same grid and phase).
+        u, v: (nlat, nlon, ntau) eastward and northward winds [m/s].
+        z: (ntau,) level altitudes [m].
+        r_planet: Radius of z = 0 [m].
+        rotation_period_days: Rotation period [days], or None.
+        wind, rotation: Whether the winds and the rotation count.
+
+    Returns:
+        (nlat, ncol, ntau) speeds [m/s] on the device, positive toward the
+        observer.
+
+    Raises:
+        ValueError: If a speed is 0.01 c or more, or not finite.
+    """
+    key = (float(r_planet), rotation_period_days, bool(wind), bool(rotation))
+    inputs = (u, v, z)
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            hit = _V_LOS_CACHE.get('last')
+        if (hit is not None and hit[0] is ray and hit[1] == key and
+                _same_bytes(inputs, hit[2])):
+            return hit[3]
+        inputs = tuple(np.array(x, copy=True) for x in inputs)
+    sampled_u = ray(u)
+    v_los = jnp.asarray(
+        doppler_lib.line_of_sight_velocity(sampled_u,
+                                           ray(v),
+                                           np.degrees(ray.phi),
+                                           np.degrees(ray.theta),
+                                           np.broadcast_to(
+                                               z, sampled_u.shape),
+                                           r_planet,
+                                           rotation_period_days,
+                                           wind=wind,
+                                           rotation=rotation))
+    doppler_lib.check_line_of_sight_speed(jnp.abs(v_los).max())
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            _V_LOS_CACHE['last'] = (ray, key, inputs, v_los)
+    return v_los
+
+
 # size-limit-ok: argument checks, then the solve's inputs, in order
 def setup(atmosphere,
           opacity,
@@ -1463,27 +1524,12 @@ def setup(atmosphere,
     if tab is None:
         table_key = _table_fingerprint(opacity)
         tab = _device_table(opacity, dtype, table_key)
-    _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
     ray = grid.ray
     T_cells = ray(T) if early is None else early.sample(ray, T)
     v_los = None
     if doppler:
-        # The ray's own angles at each level (the C code's theta_lat_solid /
-        # phi_lon_solid at that level's radius): the projection of the
-        # winds and rotation there. (Using the top-of-atmosphere angles at
-        # every level made rotation r_planet / R_top too slow.)
-        v_los = jnp.asarray(
-            doppler_lib.line_of_sight_velocity(ray(u),
-                                               ray(v),
-                                               np.degrees(ray.phi),
-                                               np.degrees(ray.theta),
-                                               np.broadcast_to(
-                                                   z, T_cells.shape),
-                                               r_planet,
-                                               rotation_period_days,
-                                               wind=wind,
-                                               rotation=rotation))
-        doppler_lib.check_line_of_sight_speed(jnp.abs(v_los).max())
+        v_los = _line_of_sight(ray, u, v, z, r_planet, rotation_period_days,
+                               wind, rotation)
     # An ln-uniform opacity grid lets the Doppler-shifted lookups find their
     # wavelength bracket arithmetically.
     lnw = np.log(np.asarray(opacity.lambdas, float))
@@ -1521,6 +1567,9 @@ def setup(atmosphere,
         # not bitwise P.)
         cloud_cells = _clouds_on_rays(clouds, cloud_cells, T_cells,
                                       grid.P_sampled)
+    # (After the host work above: this reads the table on the device, and
+    # waits there behind an EmissionModel's limb kernels.)
+    _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
     r_emit, limb, limb_rays = (_r_emit if early is None else early.r_emit)(
         atmosphere,
         opacity,
