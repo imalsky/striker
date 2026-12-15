@@ -5,6 +5,7 @@ These are what the spectra functions take as their `clouds=` argument.
 More in docs/inputs.rst.
 """
 import dataclasses
+import hashlib
 from typing import Callable, Optional, Union
 
 import jax
@@ -30,6 +31,20 @@ PLAUSIBLE_CROSS_SECTION = 1e-20
 # tables of the RM GCM hold albedos up to 1 + 6e-13 (rounding in their
 # computation), which are valid input.
 _TABLE_RANGE_SLACK = 1e-9
+# Documented caches, for a model called again and again with the same clouds:
+# a BinnedCloud's tables on a wavelength grid, by the contents of both
+# (_INTERPOLATED, the last ones that fit _INTERPOLATED_BYTES), and the
+# tables prepare() last stacked (_STACKED). Interpolating and stacking a Mie
+# table of 195 bins on 3e4 wavelengths takes 0.2 s. The cached arrays are
+# read-only.
+_INTERPOLATED = {}
+# Room [bytes] for the 13 species of the RM GCM at that size (1.8 GB): a
+# call whose clouds do not all fit interpolates them every time.
+_INTERPOLATED_BYTES = 2 << 30
+_STACKED = {}
+# A table this small [bytes] is compared by its contents; a larger one is the
+# last call's only if it is the same read-only array (a cached one).
+_SMALL_TABLE_BYTES = 1 << 20
 
 
 def _check_nonnegative(name, what, values):
@@ -262,10 +277,25 @@ class BinnedCloud:
                         _logger, '%s: wavelengths beyond its tables\' %g um '
                         '(%s) edge; its optical properties are held at the '
                         'edge values there', self.name, edge, side)
-        return tuple(
-            np.stack([np.interp(w, tw, row)
-                      for row in t]) if len(t) else np.zeros((0, w.size))
-            for t in (self.ext, self.albedo, self.asymmetry))
+        h = hashlib.sha1()
+        for a in (w, tw, self.ext, self.albedo, self.asymmetry):
+            a = np.ascontiguousarray(a, float)
+            h.update(repr(a.shape).encode())
+            h.update(a)
+        key = h.digest()
+        if key not in _INTERPOLATED:
+            tables = tuple(
+                np.stack([np.interp(w, tw, row)
+                          for row in t]) if len(t) else np.zeros((0, w.size))
+                for t in (self.ext, self.albedo, self.asymmetry))
+            for t in tables:
+                t.setflags(write=False)
+            _INTERPOLATED[key] = tables
+            held = sum(t.nbytes for ts in _INTERPOLATED.values() for t in ts)
+            while len(_INTERPOLATED) > 1 and held > _INTERPOLATED_BYTES:
+                oldest = next(iter(_INTERPOLATED))
+                held -= sum(t.nbytes for t in _INTERPOLATED.pop(oldest))
+        return _INTERPOLATED[key]
 
 
 def check_field(name, field, shape):
@@ -518,6 +548,8 @@ class CloudArrays:
         asymmetry_scale: (ncloud, nlat, nlon, ntau) spatial factor on
             asymmetry.
         names: The clouds' names.
+        ext_peak: The largest |ext|, kept with the tables so that a range
+            check does not read them again.
     """
     fields: np.ndarray
     bins: np.ndarray
@@ -527,6 +559,7 @@ class CloudArrays:
     albedo_scale: np.ndarray
     asymmetry_scale: np.ndarray
     names: list
+    ext_peak: float
 
     def columns(self, index):
         """Returns the same clouds on a subset of longitude columns.
@@ -594,19 +627,48 @@ def prepare(clouds, T, P, wavelength_um):
             sa, sg = c.spatial_on('albedo', T,
                                   P), c.spatial_on('asymmetry', T, P)
         parts.append((f, b, tabs, sa, sg))
-    nb = max(p[2][0].shape[0] for p in parts)
-
-    def pad(t):
-        return np.pad(t, ((0, nb - t.shape[0]), (0, 0)))
-
+    ext, albedo, asymmetry, ext_peak = _stacked(
+        [t for p in parts for t in p[2]])
     return CloudArrays(fields=np.stack([p[0] for p in parts]),
                        bins=np.stack([p[1] for p in parts]),
-                       ext=np.stack([pad(p[2][0]) for p in parts]),
-                       albedo=np.stack([pad(p[2][1]) for p in parts]),
-                       asymmetry=np.stack([pad(p[2][2]) for p in parts]),
+                       ext=ext,
+                       albedo=albedo,
+                       asymmetry=asymmetry,
+                       ext_peak=ext_peak,
                        albedo_scale=np.stack([p[3] for p in parts]),
                        asymmetry_scale=np.stack([p[4] for p in parts]),
                        names=[c.name for c in cloud_list])
+
+
+def _stacked(tables):
+    """The clouds' tables as CloudArrays holds them, read-only.
+
+    Args:
+        tables: Each cloud's (ext, albedo, asymmetry) in turn, each (nbin,
+            nw).
+
+    Returns:
+        (ext, albedo, asymmetry, ext_peak): the tables, each (ncloud, nbin,
+        nw) with nbin the largest of the clouds', the others padded with
+        zeros, and the largest |ext|: the same arrays as on the last call
+        if the tables are the same.
+    """
+    last = _STACKED.get('last')
+    if last is not None and len(last[0]) == len(tables) and all(
+            (a is b and not a.flags.writeable) or
+            (a.shape == b.shape and a.nbytes <= _SMALL_TABLE_BYTES and
+             np.array_equal(a, b)) for a, b in zip(tables, last[0])):
+        return last[1]
+    nb = max(t.shape[0] for t in tables)
+    stacked = tuple(
+        np.stack([np.pad(t, ((0, nb - t.shape[0]), (0, 0)))
+                  for t in tables[i::3]]) for i in range(3))
+    for t in stacked:
+        t.setflags(write=False)
+    ext = stacked[0]
+    peak = float(max(ext.max(), -ext.min())) if ext.size else 0.0
+    _STACKED['last'] = (list(tables), (*stacked, peak))
+    return _STACKED['last'][1]
 
 
 _G0_WEIGHTINGS = ('scattering', 'extinction')

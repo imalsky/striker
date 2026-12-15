@@ -1,4 +1,5 @@
 """Tests of the cloud inputs: parametric decks and hazes, RM clouds and their checks."""
+import dataclasses
 import logging
 import pickle
 
@@ -161,3 +162,44 @@ def test_reversed_haze_bounds_raise():
     """Checks p_min_bar >= p_max_bar is an error, not an empty haze."""
     with pytest.raises(ValueError, match='must be below'):
         clouds.power_law_haze(1e-31, p_min_bar=1.0, p_max_bar=1e-4)
+
+
+def test_prepare_reuses_its_tables_and_sees_a_changed_one():
+    """Checks prepare() gives the same read-only tables for the same clouds
+    and wavelengths, and new ones, equal to a fresh computation, once one
+    value of a table or of the wavelengths has changed in place."""
+    shape = (2, 3, 4)
+    T, P = np.full(shape, 1000.0), np.full(shape, 1e5)
+    rng = np.random.default_rng(0)
+    w = np.linspace(1.0, 3.0, 50)
+    binned = clouds.BinnedCloud(field=np.ones(shape),
+                                bin=rng.integers(0, 5, shape),
+                                ext=rng.uniform(0.5, 2.0, (5, 7)),
+                                albedo=rng.uniform(0, 1, (5, 7)),
+                                asymmetry=rng.uniform(-1, 1, (5, 7)),
+                                table_wavelength_um=np.linspace(0.9, 3.1, 7))
+    haze = clouds.power_law_haze(1e-30)
+    first = clouds.prepare([binned, haze], T, P, w)
+    again = clouds.prepare([binned, haze], T, P, w)
+    for name in ('ext', 'albedo', 'asymmetry'):
+        assert getattr(again, name) is getattr(first, name)
+        assert not getattr(first, name).flags.writeable
+    assert first.ext_peak == np.abs(first.ext).max()
+    kept = first.ext.copy()
+    binned.ext[2, 3] *= 3.0
+    changed = clouds.prepare([binned, haze], T, P, w)
+    want = np.stack([np.interp(w, binned.table_wavelength_um, row)
+                     for row in binned.ext])
+    np.testing.assert_array_equal(changed.ext[0], want)
+    assert changed.ext_peak == np.abs(changed.ext).max() > first.ext_peak
+    np.testing.assert_array_equal(first.ext, kept)
+    w[10] += 1e-3
+    moved = clouds.prepare([binned, haze], T, P, w)
+    assert moved.ext[0, 0, 10] == np.interp(w[10], binned.table_wavelength_um,
+                                            binned.ext[0])
+    assert moved.ext[1, 0, 10] != changed.ext[1, 0, 10]
+    # As many clouds as the RM GCM has species are all kept.
+    many = [dataclasses.replace(binned, ext=binned.ext * (i + 1))
+            for i in range(13)]
+    kept = [c.tables_on(w) for c in many]
+    assert all(c.tables_on(w)[0] is t[0] for c, t in zip(many, kept))
