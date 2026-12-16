@@ -45,7 +45,8 @@ _HEAD_ROWS = 3
 _NODE_KEYS = 2**24
 # The kernels that stage table rows in dynamic shared memory.
 _SHARED_KERNELS = ('limb_partial', 'limb_partial_clouds', 'limb_partial_chord',
-                   'limb_partial_clouds_chord', 'limb_adjoint')
+                   'limb_partial_clouds_chord', 'limb_partial_bare',
+                   'limb_partial_clouds_bare', 'limb_adjoint')
 # Wavelength tiles a block of limb_adjoint sums in float32 before the groups
 # are summed in float64. More tiles: less memory (4 bytes per group, crossing
 # and row) and more rounding. Fewer than about 300 blocks leave the GPU idle.
