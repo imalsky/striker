@@ -196,6 +196,12 @@ RADII_CASES = {
     'deck, doppler and clouds': dict(
         clouds=CLOUDS + [clouds.gray_deck(1e-3)], doppler_kw=dict(
             rotation_period_days=PERIOD_DAYS, wind=True, rotation=True)),
+    # The 'cold' cloud above lifts every radius over the deck. With the
+    # 'layer' cloud alone, under the deck's top, the deck bounds the radii
+    # in the kernels with clouds too.
+    'deck, doppler and a cloud under it': dict(
+        clouds=CLOUDS[:1] + [clouds.gray_deck(1e-3)], doppler_kw=dict(
+            rotation_period_days=PERIOD_DAYS, wind=True, rotation=True)),
 }
 
 
