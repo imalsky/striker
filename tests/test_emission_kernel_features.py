@@ -133,8 +133,8 @@ def _run(monkeypatch, atm, opac, **kw):
             ran['disc'] = 'scatter'
         return out
 
-    def limb_spy(self, *args):
-        out = limb_ffi(self, *args)
+    def limb_spy(self, *args, **kwargs):
+        out = limb_ffi(self, *args, **kwargs)
         ran['limb'] = out is not None
         return out
 
@@ -182,6 +182,61 @@ def test_kernels_match_the_float64_model(monkeypatch, case):
         assert lit <= ('orbital_distance' in arguments), (phase, slant)
         assert lit or not ('orbital_distance' in arguments and phase == 180.0)
         assert _close(got.reflected_flux, want.reflected_flux), (phase, slant)
+
+
+RADII_CASES = {
+    'clear': {},
+    'clouds': dict(clouds=CLOUDS),
+    'doppler and clouds': dict(clouds=CLOUDS, doppler_kw=dict(
+        rotation_period_days=PERIOD_DAYS, wind=True, rotation=True)),
+    # A deck high enough to bound the radii between the lines.
+    'deck': dict(clouds=[clouds.gray_deck(1e-3)]),
+}
+
+
+@pytest.mark.parametrize('method', ['limb', 'tau=2/3'])
+@pytest.mark.parametrize('case', RADII_CASES)
+def test_the_limb_walk_gives_the_radii_of_optical_depth_two_thirds(
+        monkeypatch, case, method):
+    """The 'tau=2/3' radii from the limb kernels' walk equal the
+    transmission model's (tau_radius of Transit3D.tau), with clouds and
+    with Doppler shifts, and the limb sums are those of a call without
+    the radii. With an opaque deck, a hard surface the walk counts as
+    optical depth, the transmission model gives them, as it did."""
+    atm, opac = _atmosphere(), _table()
+    kw = dict(RADII_CASES[case])
+    cloud_list = kw.pop('clouds', None)
+    calls = []
+    real = emission._radii_of_model
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    def geometry(**more):
+        return emission._emitting_geometry(atm, opac, ae.R_STAR, ae.R0,
+                                           [0.0, 70.0], cloud_list, method,
+                                           **kw, **more)
+
+    monkeypatch.setattr(emission, '_radii_of_model', spy)
+    radii, limb = geometry()
+    assert bool(calls) == (case == 'deck')
+    if method == 'limb':
+        np.testing.assert_array_equal(limb, geometry(need_radii=False)[1])
+    else:
+        assert limb is None
+    assert not calls or case == 'deck'
+    monkeypatch.setattr(limb_cuda, 'ffi_supported', lambda *args: False)
+    want = geometry()[0]
+    assert calls
+    np.testing.assert_allclose(radii, want, rtol=1e-7)
+    # The test can fail: the radii are inside the grid, the clear ones
+    # follow the lines of the table, and the clouds and the deck lift them.
+    assert want.min() > ae.R0 + 1e4 and want.max() < ae.R0 + atm.z.max() - 1e4
+    clear = emission._emitting_geometry(atm, opac, ae.R_STAR, ae.R0,
+                                        [0.0, 70.0], None, method)[0]
+    assert np.ptp(clear, axis=1).min() > 1e5
+    assert case == 'clear' or (want - clear).max() > 1e5
 
 
 def test_the_kernels_decline_what_they_cannot_do(monkeypatch, caplog):

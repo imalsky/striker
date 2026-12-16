@@ -851,6 +851,15 @@ def _geometry_group(atmosphere,
     # pylint: disable-next=protected-access
     args, cloud_args, info = model._inputs(atmosphere, clouds)
     no_rays = [None] * phases.size
+    m = model.model
+    winds = (args[2], args[3]) if m.doppler else ()
+    if radii_too and method != 'transit' and not return_rays:
+        # The limb kernels' walk gives the 'tau=2/3' radii with the sums.
+        both = m.limb_emission(args[0], args[1], *winds, clouds=cloud_args,
+                               arrs=m.arrs, max_memory_gb=budget,
+                               deck=info.get('deck'), radius=True)
+        if both is not None:
+            return (both[1], both[0] if method == 'limb' else None, no_rays)
     if radii_too:
         radii = _radii_of_model(model, atmosphere, clouds, method, r_planet,
                                 r_star, nw, args, cloud_args, info)
@@ -858,12 +867,11 @@ def _geometry_group(atmosphere,
         radii = np.full((phases.size, nw), np.nan)
     if method != 'limb':
         return radii, None, no_rays
-    m = model.model
     # An opaque deck is a very large extinction below its top on the limb
     # rays (Transit3D._limb_deck_kappa).
     res = m.limb_emission(args[0],
                           args[1],
-                          *((args[2], args[3]) if m.doppler else ()),
+                          *winds,
                           clouds=cloud_args,
                           arrs=m.arrs,
                           return_rays=return_rays,

@@ -285,7 +285,8 @@ def test_the_radii_blend_the_gas_as_the_limb_unless_set(atm, monkeypatch):
 
     radii, _ = geometry('tau=2/3')
     limb_radii, limb = geometry('limb')
-    np.testing.assert_allclose(radii, reference('log'), rtol=1e-12)
+    # (On a GPU the limb kernels' float32 walk gives them: 2e-9 here.)
+    np.testing.assert_allclose(radii, reference('log'), rtol=1e-8)
     np.testing.assert_array_equal(limb_radii, radii)
     monkeypatch.setattr(emission_lib, 'RADII_STATE_BLEND', True)
     kept, _ = geometry('tau=2/3')
@@ -293,7 +294,7 @@ def test_the_radii_blend_the_gas_as_the_limb_unless_set(atm, monkeypatch):
     np.testing.assert_array_equal(geometry('limb')[1], limb)
     # The test can fail: the two blends give different radii here (4e-8
     # on this smooth atmosphere).
-    assert np.abs(kept / radii - 1.0).max() > 1e-8
+    assert np.abs(kept / radii - 1.0).max() > 3e-8
 
 
 @pytest.mark.parametrize('blend', ['log', 'linear', 'state'])
