@@ -113,14 +113,23 @@ def test_a_call_solves_its_columns_while_its_limb_runs(monkeypatch, caplog):
     """Checks that a model solves its columns with the limb's result still
     pending (Setup.pending: from the second call on the limb runs
     meanwhile), and that such a call equals emission() bit for bit and
-    warns of a thick top; that it raises the limb's error; and that the
+    warns of a thick top; that it raises the limb's error; that the
     call after a setup that failed waits for that call's limb, which was
-    still running."""
+    still running; and that a solve that fails waits for its limb, whose
+    error then comes first (as when the setup raised it), but does not
+    replace an interrupt."""
     opac = ae.opacity_table(8.7e-30, np.geomspace(1e-6, 1e-5, 24))
     # A low top: the atmosphere above it is not transparent.
     atm = ae.atmosphere(4, 8, 12, _day_night, z_top=2.0e6)
     scales = {1.0: None, 0.9: None, 0.8: 'the limb fails',
-              0.7: None, 0.6: 'the setup fails', 0.5: None}
+              0.7: None, 0.6: 'the setup fails', 0.5: None,
+              0.45: 'the solve fails', 0.4: 'both fail',
+              0.35: 'an interrupt', 0.3: None}
+    solve_errors = {'the solve fails': RuntimeError, 'both fail': RuntimeError,
+                    'an interrupt': KeyboardInterrupt}
+    raised = {'the limb fails': ValueError, 'the setup fails': ValueError,
+              'the solve fails': RuntimeError, 'both fail': ValueError,
+              'an interrupt': KeyboardInterrupt}
     wants = {
         scale: _fields(
             spectra.emission(
@@ -136,6 +145,8 @@ def test_a_call_solves_its_columns_while_its_limb_runs(monkeypatch, caplog):
 
     def solve_spy(st, *args, **kwargs):
         pending.append(st.pending is not None)
+        if fails[0] in solve_errors:
+            raise solve_errors[fails[0]](fails[0])
         return solve(st, *args, **kwargs)
 
     def limb_spy(*args, **kwargs):
@@ -144,8 +155,10 @@ def test_a_call_solves_its_columns_while_its_limb_runs(monkeypatch, caplog):
         try:
             if fails[0] == 'the limb fails':
                 raise ValueError(fails[0])
-            if fails[0] == 'the setup fails':
-                time.sleep(0.3)  # still running when the setup has failed
+            if fails[0] in ('the setup fails', *solve_errors):
+                time.sleep(0.3)  # still running when the call has failed
+            if fails[0] in ('both fail', 'an interrupt'):
+                raise ValueError(fails[0])
             return r_emit(*args, **kwargs)
         finally:
             limbs['running'] -= 1
@@ -160,8 +173,10 @@ def test_a_call_solves_its_columns_while_its_limb_runs(monkeypatch, caplog):
     monkeypatch.setattr(emission, '_doppler_edge', edge_spy)
     for scale, fails[0] in scales.items():
         if fails[0] is not None:
-            with pytest.raises(ValueError, match=fails[0]):
+            with pytest.raises(raised[fails[0]], match=fails[0]):
                 model(atm.temperature * scale)
+            # A solve that failed has waited for its limb.
+            assert limbs['running'] == (fails[0] == 'the setup fails')
             continue
         log.reset_once()
         caplog.clear()
@@ -171,7 +186,7 @@ def test_a_call_solves_its_columns_while_its_limb_runs(monkeypatch, caplog):
         for name, value in wants[scale].items():
             assert value.tobytes() == got[name].tobytes(), (scale, name)
     # (The setup that failed never reached its solve.)
-    assert pending == [True] * 5
+    assert pending == [True] * 9
     assert limbs == dict(running=0, most=1)
 
 

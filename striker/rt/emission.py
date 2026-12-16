@@ -14,6 +14,7 @@ More in docs/method_emission.rst.
 """
 import collections
 import concurrent.futures
+import contextlib
 import contextvars
 import copy
 import dataclasses
@@ -1373,7 +1374,10 @@ _DEVICE_SCALARS = {}
 
 
 def _device_scalar(name, array, reduce):
-    """float(reduce(array)), kept for the last array of that name."""
+    """float(reduce(array)), kept for the last array of that name. Only a
+    JAX array is kept: a host array can change in place."""
+    if not isinstance(array, jax.Array):
+        return float(reduce(array))
     with _MODEL_CACHE_LOCK:
         hit = _DEVICE_SCALARS.get(name)
     if hit is not None and hit[0] is array:
@@ -3487,10 +3491,17 @@ def _emission(atmosphere,
                                        'emitting_radius', 'stellar_angle',
                                        'orbital_distance')
                          })
-    finally:
-        # A solve that failed leaves the limb pending: wait for it, and
-        # raise the limb's error if it has one, as setup() did.
+    except Exception:
+        # A solve that failed leaves the limb pending: wait for it. The
+        # limb's error, if it has one, comes first, as when setup() raised
+        # it before the solve.
         st.finish()
+        raise
+    except BaseException:
+        # An interrupt is passed on as it is, once the limb has ended.
+        with contextlib.suppress(Exception):
+            st.finish()
+        raise
 
 
 class EmissionModel:
