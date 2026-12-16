@@ -173,10 +173,9 @@ class Limb:
         As emission's emitting_radius='limb': the radius where the limb
         rays' chord optical depth reaches 2/3 (rt.emission.tau_radius), on
         this call's crossings, with the gas blended in ln kappa as the limb
-        kernel does. The forward code blends the radii's gas by
-        fast_transit.DEFAULT_KAPPA_BLEND instead, 'log' only when that is
-        set to it. With Doppler shifts the chords' gas is shifted as the
-        limb's.
+        kernel does, and as the forward code does unless
+        rt.emission.RADII_STATE_BLEND is set. With Doppler shifts the
+        chords' gas is shifted as the limb's.
 
         Args:
           ln_kappa, linear, layouts, shifts: As sums'.

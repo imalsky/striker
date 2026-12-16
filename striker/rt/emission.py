@@ -349,12 +349,15 @@ def _emitting_geometry(atmosphere,
         wavelength; too bright when the grid extends far above where the
         atmosphere turns transparent).
 
-    The optical depths are the fast transmission backend's (gas and clouds;
-    no Doppler shifts; the gas blended as _limb_kappa_blend says), in
-    emission's dtype (float32 by default: the radius
-    moves by ~1e-7 relative). Its cost is about a transmission
-    spectrum per phase: in a phase curve at high vertical resolution it can
-    dominate (emitting_radius='top' or an array of radii avoids it).
+    The optical depths are those of the transmission backend's rays (gas
+    and clouds; Doppler-shifted as the limb's with 'limb', unshifted with
+    the others; the gas blended as _limb_kappa_blend says), in emission's
+    dtype (float32 by default: the radius moves by ~1e-7 relative). For
+    'limb' and 'tau=2/3' the CUDA limb kernels give the radii from the walk
+    that gives the limb sums (Transit3D.limb_emission(radius=True)), where
+    they can. Otherwise the radius costs about a transmission spectrum per
+    phase: in a phase curve at high vertical resolution it can dominate
+    (emitting_radius='top' or an array of radii avoids it).
 
     Args:
         atmosphere: The atmosphere.

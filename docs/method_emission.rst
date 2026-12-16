@@ -25,10 +25,11 @@ visible longitude columns are solved: the others have disc weight 0. With the
 default ``emitting_radius='limb'``, the limb rays above the grid add their
 emission (``Transit3D.limb_emission``). With another ``emitting_radius``, the
 disc flux is scaled to that radius. The ``'tau=2/3'`` radius, which the
-reflected light always uses, is where the limb rays' chord optical depth
-reaches 2/3. Its gas opacity is blended between cells in ln kappa, as on the
-limb rays (``striker.rt.emission.RADII_STATE_BLEND`` keeps the transmission
-backend's ``'state'`` blend).
+reflected light uses with ``'limb'`` and ``'tau=2/3'``, is where the limb
+rays' chord optical depth reaches 2/3. Its gas opacity is blended between
+cells in ln kappa, as on the limb rays
+(``striker.rt.emission.RADII_STATE_BLEND`` keeps the transmission backend's
+``'state'`` blend).
 
 The visible set is padded to a fixed size (``visible_size``). The point kernel
 pads its last chunk of wavelengths to the chunk size. The block kernel moves

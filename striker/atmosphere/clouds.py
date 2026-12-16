@@ -44,8 +44,8 @@ _INTERPOLATED_BYTES = 2 << 30
 _STACKED = {}
 # Sets of stacked tables kept. One emission call prepares two when it has an
 # opaque deck, which is a cloud in the disc's columns and a hard surface, not
-# a cloud, on the limb rays: with one set kept each replaced the other, and
-# every call stacked both again (0.4 s on a production grid).
+# a cloud, on the limb rays. With one set kept, every such call would stack
+# both again (0.4 s on a production grid).
 _STACKED_SETS = 2
 # A table this small [bytes] is compared by its contents, with a copy kept
 # of the last call's; a larger one is the last call's only if it is the same
