@@ -3195,7 +3195,9 @@ def _on(wl, st, values):
     """values, given on st.wl, at wl (a subset of st.wl)."""
     # (At its own nodes np.interp returns the finite values bit for bit, in
     # ~0.3 ms per call at 30000 wavelengths, after the last kernel.)
-    return values if wl is st.wl else np.interp(wl, st.wl, values)
+    if wl is st.wl:
+        return np.asarray(values, float)
+    return np.interp(wl, st.wl, values)
 
 
 def _fp_fs_ppm(thermal, reflected, st, wl, include_limb=True):
