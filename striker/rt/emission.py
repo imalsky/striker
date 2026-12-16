@@ -2227,19 +2227,20 @@ def _scatter_tables(clouds):
     return last[1]
 
 
-def _gray_absorbers(clouds, longest):
+def _gray_absorbers(clouds, dl):
     """Sums the clouds' extinction per cell, if they are gray absorbers.
 
     Args:
         clouds: A Setup's CloudArrays.
-        longest: The longest path length of a cell [m].
+        dl: The cells' path lengths [m] (read from the device only for
+            gray absorbers).
 
     Returns:
         (nlat, ncol, ntau) float32 kappa [1/m], or None if a cloud scatters
         or its extinction changes with wavelength (such clouds need the
         scattering solve), or float32 cannot hold the kappa or the kappa
-        times longest (inf x a path length of 0 would be NaN in the
-        kernels).
+        times the longest path (inf x a path length of 0 would be NaN in
+        the kernels).
     """
     ext = np.asarray(clouds.ext)
     bright, gray = _table_facts(clouds)
@@ -2252,7 +2253,8 @@ def _gray_absorbers(clouds, longest):
     cloud = np.arange(ext.shape[0]).reshape(-1, 1, 1, 1)
     kappa = (np.asarray(clouds.fields) *
              ext[cloud, np.asarray(clouds.bins), 0]).sum(0)
-    if not kappa.max() * max(longest, 1.0) < np.finfo(np.float32).max:
+    longest = max(float(jnp.max(dl)), 1.0)
+    if not kappa.max() * longest < np.finfo(np.float32).max:
         return None
     return kappa.astype(np.float32)
 
@@ -2328,7 +2330,12 @@ class _KernelLaunch:
                 (self.dlnlam, self.pad, self.rows) == (other.dlnlam,
                                                        other.pad, other.rows))
 
-    def same_gray(self, other):
+    @property
+    def has_clouds(self):
+        """Whether the launch has clouds, which a temperature can change."""
+        return self.gray is not None
+
+    def same_clouds(self, other):
         """Whether other has the same gray kappa, bit for bit."""
         if self.gray is None or other.gray is None:
             return self.gray is other.gray
@@ -2336,14 +2343,18 @@ class _KernelLaunch:
 
 
 class _Launched:
-    """A device array not waited for, as a column_cuda.Pending: result()
-    waits for it."""
+    """Device arrays not waited for, as a column_cuda.Pending: result()
+    waits for them and returns them on the host (an array, or a tuple of
+    arrays and Nones)."""
 
-    def __init__(self, array):
-        self._array = array
+    def __init__(self, arrays):
+        self._arrays = arrays
 
     def result(self):
-        return np.asarray(self._array)
+        if isinstance(self._arrays, tuple):
+            return tuple(None if a is None else np.asarray(a)
+                         for a in self._arrays)
+        return np.asarray(self._arrays)
 
 
 def _kernel_table(st):
@@ -2402,7 +2413,7 @@ def _kernel_columns(st, dl):
         return None
     gray = None
     if st.clouds is not None:
-        gray = _gray_absorbers(st.clouds, float(jnp.max(dl)))
+        gray = _gray_absorbers(st.clouds, dl)
         if gray is None:
             return None
     shifted = _kernel_table(st)
@@ -2470,6 +2481,75 @@ def _scatter_fluxes(temperature, pressure, dl, tab, disc, clouds, optics,
         delta_eddington=opts.delta_eddington, g0_weighting=opts.g0_weighting)
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class _ScatterLaunch:
+    """_scatter_fluxes' arguments after the temperature, as _KernelLaunch.
+
+    Attributes:
+        pressure, dl, tab, disc, optics, nbin, starlight, v_los, dlnlam,
+            pad, rows, opts: As _scatter_fluxes takes them (rows is its
+            max_table_rows).
+        cells: The CloudArrays' (fields, bins, albedo_scale,
+            asymmetry_scale), on the host.
+    """
+    pressure: jnp.ndarray
+    dl: jnp.ndarray
+    tab: list
+    disc: tuple
+    cells: tuple
+    optics: jnp.ndarray
+    nbin: int
+    starlight: tuple
+    v_los: jnp.ndarray
+    dlnlam: float
+    pad: int
+    rows: int
+    opts: Options
+    has_clouds = True
+
+    @functools.cached_property
+    def clouds(self):
+        """cells on the device, copied at the first start: a launch that
+        is only compared with the started one copies nothing."""
+        return tuple(jnp.asarray(x) for x in self.cells)
+
+    def start(self, temperature):
+        """Launches the columns at (nlat, ncol, ntau) float32 temperatures
+        [K]: _scatter_fluxes' result, not waited for."""
+        return _scatter_fluxes(temperature,
+                               self.pressure,
+                               self.dl,
+                               self.tab,
+                               self.disc,
+                               self.clouds,
+                               self.optics,
+                               self.starlight,
+                               self.v_los,
+                               self.dlnlam,
+                               pad=self.pad,
+                               max_table_rows=self.rows,
+                               nbin=self.nbin,
+                               opts=self.opts)
+
+    def same_gas(self, other):
+        """Whether other reads the same tables at the same shifts under
+        the same star (the cached objects), with the same options."""
+        if (self.starlight is None) != (other.starlight is None):
+            return False
+        star = self.starlight is None or all(
+            np.array_equal(a, b)
+            for a, b in zip(self.starlight, other.starlight))
+        return (star and self.tab[3] is other.tab[3] and
+                self.v_los is other.v_los and self.optics is other.optics and
+                (self.dlnlam, self.pad, self.rows, self.nbin,
+                 self.opts) == (other.dlnlam, other.pad, other.rows,
+                                other.nbin, other.opts))
+
+    def same_clouds(self, other):
+        """Whether other's clouds on the cells are bitwise the same."""
+        return _same_bytes(self.cells, other.cells)
+
+
 def _scatter_columns(st, dl):
     """Solves the disc's columns with clouds that scatter, or whose
     extinction changes with wavelength, with the float32 CUDA kernels
@@ -2507,13 +2587,17 @@ def _scatter_columns(st, dl):
         starlight = None
         if st.opts.reflected:
             starlight = (jnp.asarray(st.mu_0), jnp.asarray(st.incident_frac))
-        thermal, star = _scatter_fluxes(
-            st.T, st.P, dl, tab, _visible_disc(st),
-            tuple(jnp.asarray(x) for x in (ca.fields, ca.bins, ca.albedo_scale,
-                                           ca.asymmetry_scale)),
-            tables.optics, starlight, st.v_los, dlnlam, pad=pad,
-            max_table_rows=rows, nbin=tables.nbin, opts=st.opts)
-        thermal = np.asarray(thermal)
+        cells = tuple(
+            np.asarray(x)
+            for x in (ca.fields, ca.bins, ca.albedo_scale, ca.asymmetry_scale))
+        launch = _ScatterLaunch(st.P, dl, tab, _visible_disc(st), cells,
+                                tables.optics, tables.nbin, starlight,
+                                st.v_los, dlnlam, pad, rows, st.opts)
+        started = None if st.early is None else st.early.columns(
+            st, dl, launch)
+        if started is None:
+            started = _Launched(launch.start(st.T))
+        thermal, star = started.result()
         if not np.all(np.isnan(thermal)):
             if star is None:
                 return thermal, np.zeros(st.wl.size)
@@ -2522,8 +2606,7 @@ def _scatter_columns(st, dl):
             b_star = np.asarray(
                 two_stream.planck_nu(constants.C / np.asarray(st.wl, float),
                                      jnp.asarray(st.t_star, jnp.float64)))
-            return thermal, np.asarray(star) * b_star * (st.r_star /
-                                                         st.orb_sep)**2
+            return thermal, star * b_star * (st.r_star / st.orb_sep)**2
         reason = (f'the columns use more than the {rows} table rows a '
                   f'block\'s shared memory holds with {pad} pixels of Doppler '
                   'padding (or every flux is NaN)')
@@ -2568,10 +2651,11 @@ class _Early:
       launched with its T-independent arrays. _solve takes the launch only
       if its Setup has those same arrays (the same objects: the grid cache
       returns them) and bitwise the same sampled T. Columns with Doppler
-      shifts or gray clouds (_kernel_columns) start the same way, and are
-      taken only if the winds' speeds are the cached ones and the clouds'
-      kappa is bitwise the last call's. Once a new temperature has changed
-      that kappa, such columns no longer start early.
+      shifts or clouds (_kernel_columns, _scatter_columns) start the same
+      way, and are taken only if the winds' speeds are the cached ones and
+      the clouds' arrays on the cells are bitwise the last call's. Once a
+      new temperature has changed those, such columns no longer start
+      early.
 
     A temperature that is not finite and positive starts nothing: setup
     then refuses it. Work that is not taken is waited for and dropped (with
@@ -2589,8 +2673,8 @@ class _Early:
         # (column_cuda.Pending or _Launched, the temperatures on the device
         # it was started with)
         self._columns = None
-        # Whether a temperature changed the gray clouds' kappa.
-        self._gray_follows_temperature = False
+        # Whether a temperature changed the clouds' arrays.
+        self._clouds_follow_temperature = False
         # (ray sampler, temperature, its samples, {dtype: samples on the
         # device}) of the last start, for setup (sample(), on_device()).
         self._sampled = None
@@ -2636,7 +2720,7 @@ class _Early:
                 started = (_start_columns(t_lookup, t_solve, last['P'],
                                           last['dl'], last['tab'],
                                           last['disc']), t_solve)
-            elif launch.gray is None or not self._gray_follows_temperature:
+            elif not (launch.has_clouds and self._clouds_follow_temperature):
                 started = (_Launched(launch.start(t_lookup)), t_lookup)
             else:
                 return
@@ -2680,7 +2764,8 @@ class _Early:
             st: The call's Setup.
             dl: The cells' path lengths [m].
             launch: None for clear columns (column_cuda.start), or
-                _kernel_columns' _KernelLaunch of st.
+                _kernel_columns' _KernelLaunch or _scatter_columns'
+                _ScatterLaunch of st.
 
         Returns:
             None, or what was started: a column_cuda.Pending, or with
@@ -2697,13 +2782,13 @@ class _Early:
         if same and launch is None:
             same = last['launch'] is None
         elif same:
-            same = (last['launch'] is not None and
+            same = (type(last['launch']) is type(launch) and
                     launch.same_gas(last['launch']))
-            if same and not launch.same_gray(last['launch']):
+            if same and not launch.same_clouds(last['launch']):
                 # (Clouds that follow the temperature would start columns
                 # at every call that no call could take.)
                 same = False
-                self._gray_follows_temperature = True
+                self._clouds_follow_temperature = True
         if not same:
             self._last = {k: getattr(st, k) for k in objects + values}
             self._last.update(t_solve_dtype=st.T_solve.dtype,

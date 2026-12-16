@@ -257,18 +257,24 @@ def _hot_cloud(temperature, pressure):
 
 
 def test_a_model_starts_its_kernel_columns_before_its_setup(monkeypatch):
-    """Checks an EmissionModel with Doppler shifts and a deck launches its
-    columns once per call, from the second call on before setup, and
-    equals emission() bit for bit at each temperature; and that a cloud
-    whose kappa follows the temperature gives emission()'s result too, with
-    no early launch once the kappa has changed."""
+    """Checks an EmissionModel with Doppler shifts, a deck or a cloud that
+    scatters launches its columns once per call, from the second call on
+    before setup, and equals emission() bit for bit at each temperature;
+    and that a cloud that follows the temperature gives emission()'s result
+    too, with no early launch once the cloud has changed."""
     atm, opac = _atmosphere(), _table()
     events = []
-    launch, setup = emission._ffi_fluxes, emission.setup
+    launches = {name: getattr(emission, name)
+                for name in ('_ffi_fluxes', '_scatter_fluxes')}
+    setup = emission.setup
 
-    def launch_spy(*args, **kwargs):
-        events.append('launch')
-        return launch(*args, **kwargs)
+    def launch_spy(name):
+
+        def spy(*args, **kwargs):
+            events.append('launch')
+            return launches[name](*args, **kwargs)
+
+        return spy
 
     def setup_spy(*args, **kwargs):
         events.append('setup')
@@ -284,27 +290,32 @@ def test_a_model_starts_its_kernel_columns_before_its_setup(monkeypatch):
             want = spectra.emission(
                 dataclasses.replace(atm, temperature=temperature), opac,
                 ae.R_STAR, ae.T_STAR, verbose=False, **kw)
-            monkeypatch.setattr(emission, '_ffi_fluxes', launch_spy)
+            for name in launches:
+                monkeypatch.setattr(emission, name, launch_spy(name))
             monkeypatch.setattr(emission, 'setup', setup_spy)
             events.clear()
             got = model(temperature)
             monkeypatch.undo()
             order.append(list(events))
-            assert np.asarray(got.thermal_flux).tobytes() == np.asarray(
-                want.thermal_flux).tobytes(), (kw, scale)
-            assert np.asarray(got.fp_fs_ppm).tobytes() == np.asarray(
-                want.fp_fs_ppm).tobytes(), (kw, scale)
+            for name in ('thermal_flux', 'reflected_flux', 'fp_fs_ppm'):
+                assert np.asarray(getattr(got, name)).tobytes() == np.asarray(
+                    getattr(want, name)).tobytes(), (kw, scale, name)
         return order
 
     scales = (1.0, 0.8, 0.9)
     late, early = ['setup', 'launch'], ['launch', 'setup']
     assert calls(CASES['doppler and deck'][0], scales) == [late, early, early]
     assert calls(CASES['doppler'][0], scales) == [late, early, early]
-    # The second call starts the first call's kappa, which the new
+    thin = CASES['a thin cloud and starlight'][0]
+    assert calls(thin, scales) == [late, early, early]
+    assert calls(dict(DOPPLER, **thin), scales) == [late, early, early]
+    # The second call starts the first call's clouds, which the new
     # temperature changes: its columns are launched again, and later calls
     # start none.
+    again = [late, ['launch', 'setup', 'launch'], late]
     hot = dict(clouds=[clouds.Cloud(_hot_cloud, name='hot cloud')])
-    assert calls(hot, scales) == [late, ['launch', 'setup', 'launch'], late]
+    assert calls(hot, scales) == again
+    assert calls(CASES['clouds and starlight'][0], scales) == again
 
 
 def test_the_scattering_kernel_without_cloud_or_wind_is_the_simpler_one():

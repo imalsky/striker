@@ -97,13 +97,15 @@ solve, and ``phase_curve`` adds a third:
    wavelengths, an RTX 6000 Ada, idle cores) a call takes 0.09 s with
    Doppler shifts, with or without an opaque deck, and 0.07 s with the deck
    alone, against 0.07 s clear. The ``'point'`` kernel and the XLA limb took
-   3.0 s and 8.0 s. The columns with clouds that scatter start after the
-   setup. With Mg2SiO4 clouds a call takes 0.10 s on the day side and
-   0.12 s on the night side, where more columns are cloudy, against 9.5 s
-   on the float64 ``'point'`` kernel (calls in a row, as a retrieval makes
-   them: the card slows after about 0.1 s of work without a pause). The
-   time grows with the cloudy cells: 0.13 to 0.20 s with a haze in every
-   layer, and 0.13 to 0.15 s with those clouds and Doppler shifts. With
+   3.0 s and 8.0 s. The columns with clouds that scatter start the same
+   way, unless the clouds follow the temperature (a cloud given as a
+   function of T): such columns start after the setup. With Mg2SiO4 clouds
+   a call takes 0.09 s on the day side and 0.11 s on the night side, where
+   more columns are cloudy, against 9.5 s on the float64 ``'point'``
+   kernel (calls in a row, as a retrieval makes them: the card slows after
+   about 0.1 s of work without a pause). The time grows with the cloudy
+   cells: 0.14 to 0.20 s with a haze in every layer, and 0.12 to 0.14 s
+   with those clouds and Doppler shifts. With
    reflected light a call takes 0.5 s: the ``'tau=2/3'`` radius it needs
    is an XLA pass.
 ``'phases'``
