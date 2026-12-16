@@ -147,6 +147,10 @@ class Setup:
             their areas [m^2]); else None.
         ray: The _RaySampler that sampled T, P and the clouds.
         early: An EmissionModel's _Early, or None.
+        pending: None, or what setup() left to finish(): with an
+            EmissionModel's early start the limb still runs while the
+            columns are solved, and r_emit, limb and limb_rays are None
+            until then.
     """
     r_planet: float
     rotation_period_days: float
@@ -179,6 +183,14 @@ class Setup:
     limb_rays: tuple = None
     ray: object = None
     early: object = None
+    pending: object = None
+
+    def finish(self):
+        """Fills r_emit, limb and limb_rays if setup() left them pending,
+        and raises what the limb raised."""
+        pending, self.pending = self.pending, None
+        if pending is not None:
+            self.r_emit, self.limb, self.limb_rays = pending()
 
 
 # How Fp/Fs scales the disc-averaged flux (emission's emitting_radius).
@@ -449,8 +461,9 @@ def clear_model_cache():
 
     That is the transmission models, the device copies of the opacity
     table (the padded one too), the table fingerprint memo, the last grid's
-    geometry, the last winds' line-of-sight speeds, the last star flux and
-    the cloud tables (clouds.clear_cache).
+    geometry and its disc weights, the last winds' line-of-sight speeds,
+    the scalars read from those, the last star flux and the cloud tables
+    (clouds.clear_cache).
     """
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE.clear()
@@ -461,6 +474,8 @@ def clear_model_cache():
         _STAR_CACHE.clear()
         _PADDED_CACHE.clear()
         _V_LOS_CACHE.clear()
+        _DEVICE_SCALARS.clear()
+        _DISC_CACHE.clear()
         _CLOUD_TABLES.clear()
         clouds_lib.clear_cache()
 
@@ -1348,6 +1363,26 @@ def _clouds_on_rays(clouds, sampled, T_cells, P_cells):
     return sampled
 
 
+# Scalars read from device arrays that are the same objects from call to call
+# (the grid's path lengths, the cached winds' speeds), by name: (array,
+# value). A read from the device waits for the kernels running there, which
+# an EmissionModel has started by then.
+_DEVICE_SCALARS = {}
+
+
+def _device_scalar(name, array, reduce):
+    """float(reduce(array)), kept for the last array of that name."""
+    with _MODEL_CACHE_LOCK:
+        hit = _DEVICE_SCALARS.get(name)
+    if hit is not None and hit[0] is array:
+        return hit[1]
+    value = float(reduce(array))
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            _DEVICE_SCALARS[name] = (array, value)
+    return value
+
+
 # The last call's line-of-sight speeds (_line_of_sight), kept with copies of
 # the winds they came from: a fit of the temperature does not change the
 # winds, and sampling and projecting them took ~40 ms per call.
@@ -1571,25 +1606,33 @@ def setup(atmosphere,
         # not bitwise P.)
         cloud_cells = _clouds_on_rays(clouds, cloud_cells, T_cells,
                                       grid.P_sampled)
-    # (After the host work above: this reads the table on the device, and
-    # waits there behind an EmissionModel's limb kernels.)
-    _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
-    r_emit, limb, limb_rays = (_r_emit if early is None else early.r_emit)(
-        atmosphere,
-        opacity,
-        r_star,
-        r_planet,
-        phase,
-        clouds,
-        emitting_radius,
-        dict(rotation_period_days=rotation_period_days,
-             wind=wind,
-             rotation=rotation) if doppler else None,
-        dtype,
-        max_memory_gb=max_memory_gb,
-        need_radii=orbital_distance is not None,
-        return_rays=return_columns,
-        table_key=table_key)
+    limb_arguments = (opacity, r_star, r_planet, phase, clouds,
+                      emitting_radius,
+                      dict(rotation_period_days=rotation_period_days,
+                           wind=wind,
+                           rotation=rotation) if doppler else None, dtype)
+    limb_keywords = dict(max_memory_gb=max_memory_gb,
+                         need_radii=orbital_distance is not None,
+                         return_rays=return_columns,
+                         table_key=table_key)
+    if early is None:
+        _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
+        pending = None
+        r_emit, limb, limb_rays = _r_emit(atmosphere, *limb_arguments,
+                                          **limb_keywords)
+    else:
+        # Both wait for the kernels the model has started on the device (a
+        # copy to the device waits for them, as the limb's result does):
+        # left to Setup.finish(), so that the host's part of the columns'
+        # solve runs meanwhile.
+        limb_result = early.r_emit(atmosphere, *limb_arguments,
+                                   **limb_keywords)
+
+        def pending():
+            _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
+            return limb_result()
+
+        r_emit = limb = limb_rays = None
     return Setup(
         r_planet=r_planet,
         rotation_period_days=rotation_period_days,
@@ -1625,6 +1668,7 @@ def setup(atmosphere,
         limb_rays=limb_rays,
         ray=ray,
         early=early,
+        pending=pending,
         opts=Options(batch_size=int(wavelength_batch),
                      ln_uniform=bool(ln_uniform),
                      full_solve=bool(full_solve),
@@ -2253,7 +2297,7 @@ def _gray_absorbers(clouds, dl):
     cloud = np.arange(ext.shape[0]).reshape(-1, 1, 1, 1)
     kappa = (np.asarray(clouds.fields) *
              ext[cloud, np.asarray(clouds.bins), 0]).sum(0)
-    longest = max(float(jnp.max(dl)), 1.0)
+    longest = max(_device_scalar('longest path', dl, jnp.max), 1.0)
     if not kappa.max() * longest < np.finfo(np.float32).max:
         return None
     return kappa.astype(np.float32)
@@ -2381,7 +2425,9 @@ def _kernel_table(st):
             key='column_cuda.flux_ffi ln-uniform')
         return None
     dlnlam = float(np.log(st.wl[-1] / st.wl[0]) / (st.wl.size - 1))
-    pad = fast_transit.doppler_pad(float(jnp.abs(st.v_los).max()), dlnlam)
+    fastest = _device_scalar('fastest wind', st.v_los,
+                             lambda v: jnp.abs(v).max())
+    pad = fast_transit.doppler_pad(fastest, dlnlam)
     pad = -(-pad // _KERNEL_PAD_STEP) * _KERNEL_PAD_STEP
     return [*st.tab[:3], _padded_table(st.tab[3], pad)], pad, dlnlam
 
@@ -2573,7 +2619,7 @@ def _scatter_columns(st, dl):
             not column_cuda.supported(st.T, st.tab[3])):
         return None
     # (inf x a path length of 0 would be NaN in the kernels.)
-    longest = max(float(jnp.max(dl)), 1.0)
+    longest = max(_device_scalar('longest path', dl, jnp.max), 1.0)
     if not (np.max(ca.fields) * ca.ext_peak * longest < np.finfo(
             np.float32).max):
         return None
@@ -2646,7 +2692,9 @@ class _Early:
 
     - the limb: _r_emit with the last call's arguments, on a thread (it
       mostly waits for the GPU). setup takes the result only if it would
-      call _r_emit with the same atmosphere and arguments (_same_arguments).
+      call _r_emit with the same atmosphere and arguments (_same_arguments),
+      and leaves the wait for it to the end of the call (Setup.finish): the
+      host's part of the columns' solve runs while the limb's kernels do.
     - the columns: the new T sampled with the last call's ray sampler,
       launched with its T-independent arrays. _solve takes the launch only
       if its Setup has those same arrays (the same objects: the grid cache
@@ -2744,17 +2792,18 @@ class _Early:
         return jnp.asarray(cells, dtype)
 
     def r_emit(self, atmosphere, *arguments, **keywords):
-        """_r_emit(atmosphere, *arguments, **keywords): the started one if
-        it is that."""
+        """A function that returns _r_emit(atmosphere, *arguments,
+        **keywords): it waits for the started one if it is that."""
         started, self._limb = self._limb, None
         self._limb_arguments = (arguments, keywords)
         if started is not None:
             same = (started[0] is atmosphere and _same_arguments(
                 started[1], self._limb_arguments))
             if same:
-                return started[2].result()
+                return started[2].result
             concurrent.futures.wait([started[2]])
-        return _r_emit(atmosphere, *arguments, **keywords)
+        result = _r_emit(atmosphere, *arguments, **keywords)
+        return lambda: result
 
     def columns(self, st, dl, launch=None):
         """The started columns if they are st's with path lengths dl, else
@@ -2775,9 +2824,13 @@ class _Early:
         self._columns = None
         objects = ('P', 'dl', 'tab', 'weight', 'vis', 'ray')
         values = ('nvis', 'solid', 'dtype')
+        # (The same object first: solid is a device scalar, and comparing
+        # it by value waits for the kernels running on the device.)
         same = (last is not None and
                 all(getattr(st, k) is last[k] for k in objects) and
-                all(getattr(st, k) == last[k] for k in values) and
+                all(
+                    getattr(st, k) is last[k] or getattr(st, k) == last[k]
+                    for k in values) and
                 st.T_solve.dtype == last['t_solve_dtype'])
         if same and launch is None:
             same = last['launch'] is None
@@ -2815,13 +2868,28 @@ class _Early:
             columns[0].result()
 
 
+# The last grid's _visible_disc, with the weights and columns it is of: its
+# copies to the device wait for the kernels running there.
+_DISC_CACHE = {}
+
+
 def _visible_disc(st):
     """The disc-sum arguments of visible_flux for a Setup's columns: each
     visible column's (nlat, ncol) weights, whether it is a real column (not
-    padding), and the sum of the weights."""
+    padding), and the sum of the weights (cached for the last grid's)."""
+    with _MODEL_CACHE_LOCK:
+        hit = _DISC_CACHE.get('last')
+    if (hit is not None and hit[0] is st.weight and hit[1] is st.vis and
+            hit[2] == (st.nvis, st.solid)):
+        return hit[3]
     real = np.arange(len(st.vis)) < st.nvis
-    return (jnp.asarray(np.asarray(st.weight)[:, st.vis]), jnp.asarray(real),
+    disc = (jnp.asarray(np.asarray(st.weight)[:, st.vis]), jnp.asarray(real),
             st.solid)
+    if MODEL_CACHE_SIZE > 0:
+        with _MODEL_CACHE_LOCK:
+            _DISC_CACHE['last'] = (st.weight, st.vis, (st.nvis, st.solid),
+                                   disc)
+    return disc
 
 
 @jax.jit
@@ -3115,6 +3183,13 @@ def solve(st, idx, dl=None, batch=500, progress=None):
     return _solve(st, idx, dl, batch, progress)[:2]
 
 
+def _on(wl, st, values):
+    """values, given on st.wl, at wl (a subset of st.wl)."""
+    # (At its own nodes np.interp returns the finite values bit for bit, in
+    # ~0.3 ms per call at 30000 wavelengths, after the last kernel.)
+    return values if wl is st.wl else np.interp(wl, st.wl, values)
+
+
 def _fp_fs_ppm(thermal, reflected, st, wl, include_limb=True):
     """Planet / star flux ratio [ppm].
 
@@ -3122,7 +3197,7 @@ def _fp_fs_ppm(thermal, reflected, st, wl, include_limb=True):
     of st.wl).
     """
     f_star = star_flux(wl, st.t_star)
-    r_emit = np.interp(wl, st.wl, st.r_emit)
+    r_emit = _on(wl, st, st.r_emit)
     if st.limb is None:
         return 1e6 * (thermal + reflected) / f_star * (r_emit / st.r_star)**2
     if not include_limb:
@@ -3131,7 +3206,7 @@ def _fp_fs_ppm(thermal, reflected, st, wl, include_limb=True):
                       (r_emit / st.r_star)**2) / f_star
     # The disc's columns (below r_planet) plus the limb rays' own emission;
     # reflected light spread over r_emit.
-    limb = np.interp(wl, st.wl, st.limb)
+    limb = _on(wl, st, st.limb)
     return 1e6 * (thermal * (st.r_planet / st.r_star)**2 + limb + reflected *
                   (r_emit / st.r_star)**2) / f_star
 
@@ -3385,20 +3460,27 @@ def _emission(atmosphere,
                table_key=table_key,
                early=early,
                **{k: v for k, v in kw.items() if k != 'batch'})
-    columns = None
-    if kw['return_columns']:
-        columns = st.limb_rays if st.limb_rays is not None else False
-    return _spectrum(st,
-                     opacity,
-                     kw['batch'],
-                     kw['verbose'],
-                     t0,
-                     columns=columns,
-                     **{
-                         k: kw[k] for k in ('doppler', 'wind', 'rotation',
-                                            'emitting_radius', 'stellar_angle',
-                                            'orbital_distance')
-                     })
+    try:
+        columns = None
+        if kw['return_columns']:
+            st.finish()
+            columns = st.limb_rays if st.limb_rays is not None else False
+        return _spectrum(st,
+                         opacity,
+                         kw['batch'],
+                         kw['verbose'],
+                         t0,
+                         columns=columns,
+                         **{
+                             k: kw[k]
+                             for k in ('doppler', 'wind', 'rotation',
+                                       'emitting_radius', 'stellar_angle',
+                                       'orbital_distance')
+                         })
+    finally:
+        # A solve that failed leaves the limb pending: wait for it, and
+        # raise the limb's error if it has one, as setup() did.
+        st.finish()
 
 
 class EmissionModel:
@@ -3493,10 +3575,10 @@ def _equivalent_radius(thermal, st, wl):
     st.r_emit without limb sums; with them, sqrt(r_planet^2 + limb r_star^2
     / thermal): the disc plus the limb's own emission.
     """
-    r_emit = np.interp(wl, st.wl, st.r_emit)
+    r_emit = _on(wl, st, st.r_emit)
     if st.limb is None:
         return r_emit
-    limb = np.interp(wl, st.wl, st.limb)
+    limb = _on(wl, st, st.limb)
     t = np.where(thermal > 0, thermal, np.inf)
     return np.sqrt(st.r_planet**2 + limb * st.r_star**2 / t)
 
@@ -3527,8 +3609,6 @@ def _spectrum(st, opacity, batch, verbose, t0, columns=None, **meta_kw):
                                             batch,
                                             bar,
                                             by='column')
-    fp_fs = _fp_fs_ppm(f_th, f_rf, st, wl)
-    _check_output('emission', fp_fs, f_th, f_rf)
     radius = meta_kw.pop('emitting_radius')
     # Doppler: drop the end pixels whose shifted lookups could leave the
     # table (they would be extrapolated, silently).
@@ -3565,6 +3645,11 @@ def _spectrum(st, opacity, batch, verbose, t0, columns=None, **meta_kw):
                 **_blend_meta(radius,
                               meta_kw.get('orbital_distance') is not None),
                 **meta_kw)
+    # (Last: with an EmissionModel's early start this waits for the limb,
+    # and the host work above ran meanwhile.)
+    st.finish()
+    fp_fs = _fp_fs_ppm(f_th, f_rf, st, wl)
+    _check_output('emission', fp_fs, f_th, f_rf)
     meta['seconds'] = time.time() - t0
     extra = {}
     if columns is not None:

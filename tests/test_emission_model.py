@@ -1,5 +1,6 @@
 """EmissionModel: emission() on a snapshot of its inputs, called per temperature."""
 import dataclasses
+import logging
 
 import numpy as np
 import pytest
@@ -8,6 +9,7 @@ import analytic_emission as ae
 from striker import spectra
 from striker.atmosphere import clouds
 from striker.rt import emission
+from striker.utils import log
 
 
 def _day_night(lat, lon, z):
@@ -104,6 +106,52 @@ def test_refuses_another_grid_and_unknown_keywords():
                                   verbose=False)
     with pytest.raises(ValueError, match='grid'):
         model(atm.temperature[:, :, 1:])
+
+
+def test_a_call_solves_its_columns_while_its_limb_runs(monkeypatch, caplog):
+    """Checks that a model solves its columns with the limb's result still
+    pending (Setup.pending: from the second call on the limb runs
+    meanwhile), and that such a call equals emission() bit for bit, warns of
+    a thick top and raises the limb's error; the call after an error is
+    exact again."""
+    opac = ae.opacity_table(8.7e-30, np.geomspace(1e-6, 1e-5, 24))
+    # A low top: the atmosphere above it is not transparent.
+    atm = ae.atmosphere(4, 8, 12, _day_night, z_top=2.0e6)
+    scales = (1.0, 0.9, 0.8, 0.7)
+    wants = [
+        _fields(
+            spectra.emission(
+                dataclasses.replace(atm, temperature=atm.temperature * scale),
+                opac, ae.R_STAR, ae.T_STAR, verbose=False))
+        for scale in scales
+    ]
+    model = spectra.EmissionModel(atm, opac, ae.R_STAR, ae.T_STAR,
+                                  verbose=False)
+    solve, r_emit, pending = emission._solve, emission._r_emit, []
+
+    def solve_spy(st, *args, **kwargs):
+        pending.append(st.pending is not None)
+        return solve(st, *args, **kwargs)
+
+    def broken_limb(*args, **kwargs):
+        raise ValueError('the limb failed')
+
+    monkeypatch.setattr(emission, '_solve', solve_spy)
+    for scale, want in zip(scales, wants):
+        if scale == 0.8:
+            monkeypatch.setattr(emission, '_r_emit', broken_limb)
+            with pytest.raises(ValueError, match='the limb failed'):
+                model(atm.temperature * scale)
+            monkeypatch.setattr(emission, '_r_emit', r_emit)
+            continue
+        log.reset_once()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger='striker'):
+            got = _fields(model(atm.temperature * scale))
+        assert 'above the grid' in caplog.text, scale
+        for name, value in want.items():
+            assert value.tobytes() == got[name].tobytes(), (scale, name)
+    assert pending == [True, True, True, True]
 
 
 def test_a_refused_temperature_leaves_later_calls_exact():
