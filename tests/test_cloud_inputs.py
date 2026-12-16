@@ -164,6 +164,34 @@ def test_reversed_haze_bounds_raise():
         clouds.power_law_haze(1e-31, p_min_bar=1.0, p_max_bar=1e-4)
 
 
+def test_prepare_keeps_the_tables_of_two_sets_of_clouds():
+    """Checks two sets of clouds prepared in turn each keep their tables.
+
+    An emission call with an opaque deck prepares two: the deck is a cloud
+    in the disc's columns and a hard surface, not a cloud, on the limb rays.
+    """
+    shape = (2, 3, 4)
+    T, P = np.full(shape, 1000.0), np.full(shape, 1e5)
+    rng = np.random.default_rng(1)
+    w = np.linspace(1.0, 3.0, 50)
+    binned = clouds.BinnedCloud(field=np.ones(shape),
+                                bin=rng.integers(0, 5, shape),
+                                ext=rng.uniform(0.5, 2.0, (5, 7)),
+                                albedo=rng.uniform(0, 1, (5, 7)),
+                                asymmetry=rng.uniform(-1, 1, (5, 7)),
+                                table_wavelength_um=np.linspace(0.9, 3.1, 7))
+    deck = clouds.gray_deck(1e-2)
+    clouds.clear_cache()
+    disc = clouds.prepare([binned, deck], T, P, w)
+    limb = clouds.prepare([binned], T, P, w)
+    for _ in range(2):
+        for first, cloud_list in ((disc, [binned, deck]), (limb, [binned])):
+            again = clouds.prepare(cloud_list, T, P, w)
+            for name in ('ext', 'albedo', 'asymmetry'):
+                assert getattr(again, name) is getattr(first, name)
+    assert disc.ext.shape[0] == 2 and limb.ext.shape[0] == 1
+
+
 def test_prepare_reuses_its_tables_and_sees_a_changed_one():
     """Checks prepare() gives the same read-only tables for the same clouds
     and wavelengths, and new ones, equal to a fresh computation, once one

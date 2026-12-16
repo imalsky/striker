@@ -34,14 +34,19 @@ _TABLE_RANGE_SLACK = 1e-9
 # Documented caches, for a model called again and again with the same clouds:
 # a BinnedCloud's tables on a wavelength grid, by the contents of both
 # (_INTERPOLATED, the last ones that fit _INTERPOLATED_BYTES), and the
-# tables prepare() last stacked (_STACKED). Interpolating and stacking a Mie
-# table of 195 bins on 3e4 wavelengths takes 0.2 s. The cached arrays are
-# read-only.
+# last sets of tables prepare() stacked (_STACKED). Interpolating and
+# stacking a Mie table of 195 bins on 3e4 wavelengths takes 0.2 s. The cached
+# arrays are read-only.
 _INTERPOLATED = {}
 # Room [bytes] for the 13 species of the RM GCM at that size (1.8 GB): a
 # call whose clouds do not all fit interpolates them every time.
 _INTERPOLATED_BYTES = 2 << 30
 _STACKED = {}
+# Sets of stacked tables kept. One emission call prepares two when it has an
+# opaque deck, which is a cloud in the disc's columns and a hard surface, not
+# a cloud, on the limb rays: with one set kept each replaced the other, and
+# every call stacked both again (0.4 s on a production grid).
+_STACKED_SETS = 2
 # A table this small [bytes] is compared by its contents, with a copy kept
 # of the last call's; a larger one is the last call's only if it is the same
 # frozen array (a cached one).
@@ -666,15 +671,16 @@ def _stacked(tables):
     Returns:
         (ext, albedo, asymmetry, ext_peak): the tables, each (ncloud, nbin,
         nw) with nbin the largest of the clouds', the others padded with
-        zeros, and the largest abs(ext): the same arrays as on the last call
-        if the tables are the same.
+        zeros, and the largest abs(ext): the same arrays as on an earlier
+        call with the same tables, among the last _STACKED_SETS sets.
     """
-    last = _STACKED.get('last')
-    if last is not None and len(last[0]) == len(tables) and all(
-            (a is b and frozen(a)) or
-            (a.shape == b.shape and a.nbytes <= _SMALL_TABLE_BYTES and
-             np.array_equal(a, b)) for a, b in zip(tables, last[0])):
-        return last[1]
+    sets = _STACKED.get('sets', ())
+    for last in sets:
+        if len(last[0]) == len(tables) and all(
+                (a is b and frozen(a)) or
+                (a.shape == b.shape and a.nbytes <= _SMALL_TABLE_BYTES and
+                 np.array_equal(a, b)) for a, b in zip(tables, last[0])):
+            return last[1]
     nb = max(t.shape[0] for t in tables)
     stacked = tuple(
         np.stack([np.pad(t, ((0, nb - t.shape[0]), (0, 0)))
@@ -687,8 +693,10 @@ def _stacked(tables):
     # above must not be with the caller's own array.)
     kept = [t if frozen(t) or t.nbytes > _SMALL_TABLE_BYTES else t.copy()
             for t in tables]
-    _STACKED['last'] = (kept, (*stacked, peak))
-    return _STACKED['last'][1]
+    # (One assignment: the limb's thread stacks its set at the same time.)
+    new = (kept, (*stacked, peak))
+    _STACKED['sets'] = (new, *sets[:_STACKED_SETS - 1])
+    return new[1]
 
 
 _G0_WEIGHTINGS = ('scattering', 'extinction')
