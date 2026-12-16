@@ -63,10 +63,10 @@ ROW_COUNTS = {'least': 4, 'window': 722, 'all': NT_NODES * NP_NODES}
 ROW_CELLS = (NT_NODES - 1) * (NP_NODES - 1)  # cells of the limb case below: one per bracket of the table
 
 
-def _limb_sample(rng, tab=None):
+def _limb_sample(rng, tab=None, nt=LIMB_NT):
     """A small limb layout: random crossings of 4 cells, some empty, in the (latitude, limb, row, side, crossing)
     order of Transit3D, with a table (unless given) and the call's own brackets, temperatures and weights."""
-    nl, nt = LIMB_NL, LIMB_NT
+    nl = LIMB_NL
     nf, p = -(-nt // 2), nt + 1
     n_rows = nl * 2 * nf * 2 * p
     wts = rng.uniform(0.5, 1.5, (n_rows, 4)).astype(np.float32)
@@ -297,6 +297,78 @@ def test_a_doppler_shift_reads_the_table_at_its_pixels(limb_case, column_case):
     with pytest.raises(ValueError, match='shift'):
         _column_ffi({**cc, 'tab': (*cc['tab'][:3], column_tab)}, cc['dl'], cc['ts'],
                     shift=(shift[0][..., :-1], shift[1][..., :-1], pad))
+
+
+def _chord_radius(c, r_level, band, r_core, r_floor, gray=None):
+    """rt.emission.tau_radius of the rays' optical depths, formed in float64 numpy from the case's crossings: a
+    crossing's gas depth is its path length times the weighted geometric mean of its cells' kappa (the table's
+    bilinear log10 kappa and the cells' ln shifts), and a gray kappa adds its sum over the cells' paths."""
+    m, w_temp, q, w_pres, shift = (np.asarray(x) for x in c['prep'])
+    tab = np.asarray(c['tab'], float)[..., :NW]
+    wt, wp = w_temp.astype(float)[:, None], w_pres.astype(float)[:, None]
+    log_kappa = ((1 - wt) * (1 - wp) * tab[m, q] + wt * (1 - wp) * tab[m + 1, q] + (1 - wt) * wp * tab[m, q + 1] +
+                 wt * wp * tab[m + 1, q + 1])
+    ln_kappa = np.log(10.0) * log_kappa + shift.astype(float)[:, None]
+    idx, wts = np.asarray(c['idx']), np.asarray(c['wts'], float)
+    path = wts.sum(1)
+    mean = np.einsum('rc,rcn->rn', wts / np.where(path > 0, path, 1.0)[:, None], ln_kappa[idx])
+    dtau = np.where(path[:, None] > 0, np.exp(mean) * path[:, None], 0.0)
+    if gray is not None:
+        dtau = dtau + np.einsum('rc,rc->r', wts, np.asarray(gray, float)[idx])[:, None]
+    nt = c['first'].shape[1] - 1
+    tau = fast_transit.ray_sums(jnp.asarray(dtau), c['first'], LIMB_NL).reshape(1, LIMB_NL, 2, nt, NW)
+    r_floor = jnp.broadcast_to(jnp.asarray(r_floor, jnp.float64), (LIMB_NL, 2))[None, :, :, None]
+    return np.asarray(emission.tau_radius(tau, jnp.asarray(r_level), r_core, jnp.asarray(band), r_floor))[0]
+
+
+@pytest.mark.parametrize('nt', [LIMB_NT, 7])
+def test_the_limb_walk_gives_the_radius_of_optical_depth_two_thirds(nt):
+    """With radius, sums_ffi also returns rt.emission.tau_radius of its rays' whole optical depths, against a
+    float64 numpy reference: with an even and an odd count of levels (the middle pair's second ray is then empty),
+    a floor per latitude and limb, a gray kappa, opaque lower levels (the paths of each pair's second ray 1e3
+    times longer: its emission is complete at its first crossings, its whole depth is still summed, and it is the
+    ray under the 2/3 level), a thin table (no ray reaches 2/3:
+    the core, or the floor above it) and a table over the row budget (NaN). The sums keep the bits of a call
+    without the radius, whose walk stops where a ray is opaque; such a call has no reverse mode."""
+    rng = np.random.default_rng(3)
+    c = _limb_sample(rng, nt=nt)
+    c['tab'] = c['tab'] - 1.3  # a crossing's depth is then 0.01 to 1: the rays reach 2/3 some levels down
+    r_level = np.linspace(1.10e8, 1.00e8, nt)
+    band = rng.uniform(0.5, 1.5, LIMB_NL)
+    band *= np.pi / band.sum()  # the two limbs' arcs make the whole circle
+    r_core, rtol = 0.99e8, 1e-7  # float32 optical depths: the radius moves by a rounding of them times a level
+    arguments = (r_level, band, r_core)
+    plain = _limb_ffi(c, c['tav'], c['wts'])
+    sums, got = _limb_ffi(c, c['tav'], c['wts'], radius=(*arguments, r_core))
+    assert _same(sums, plain)
+    want = _chord_radius(c, *arguments, r_core)
+    np.testing.assert_allclose(got, want, rtol=rtol)
+    # The test can fail: the radius varies with the wavelength by far more than the tolerance, below the top level.
+    assert np.ptp(want) / want.mean() > 1e4 * rtol and want.max() < r_level[0]
+    floor = rng.uniform(1.02e8, 1.08e8, (LIMB_NL, 2))
+    gray = jnp.asarray(rng.uniform(0.0, 0.03, LIMB_CELLS), jnp.float32)
+    sums, got = _limb_ffi(c, c['tav'], c['wts'], radius=(*arguments, floor), gray=gray)
+    assert _same(sums, _limb_ffi(c, c['tav'], c['wts'], gray=gray))
+    with_floor = _chord_radius(c, *arguments, floor, gray)
+    np.testing.assert_allclose(got, with_floor, rtol=rtol)
+    assert np.abs(with_floor / _chord_radius(c, *arguments, r_core, gray) - 1).max() > 1e4 * rtol
+    assert np.abs(with_floor / _chord_radius(c, *arguments, floor) - 1).max() > 1e4 * rtol
+    longer = np.broadcast_to(np.where(c['first'], 1.0, 1e3)[:, None, :], (LIMB_NL, 2, c['first'].shape[0], 2, nt + 1))
+    deep = {**c, 'wts': c['wts'] * jnp.asarray(longer.reshape(-1, 1), jnp.float32)}
+    sums, got = _limb_ffi(deep, c['tav'], deep['wts'], radius=(*arguments, r_core))
+    assert _same(sums, _limb_ffi(deep, c['tav'], deep['wts']))
+    np.testing.assert_allclose(got, _chord_radius(deep, *arguments, r_core), rtol=rtol)
+    thin = {**c, 'tab': c['tab'] - 9.0}
+    _, got = _limb_ffi(thin, c['tav'], c['wts'], radius=(*arguments, 0.0))
+    np.testing.assert_allclose(got, r_core, rtol=1e-15)
+    _, got = _limb_ffi(thin, c['tav'], c['wts'], radius=(*arguments, floor))
+    np.testing.assert_allclose(got, _chord_radius(thin, *arguments, floor), rtol=1e-15)
+    sums, got = _limb_ffi(c, c['tav'], c['wts'], radius=(*arguments, r_core), max_table_rows=3)
+    assert np.all(np.isnan(sums)) and np.all(np.isnan(got))
+    with pytest.raises(TypeError, match='emitting radius'):
+        jax.grad(lambda tav: _limb_ffi(c, tav, c['wts'], radius=(*arguments, r_core))[0].sum())(c['tav'])
+    with pytest.raises(ValueError, match='radius'):
+        _limb_ffi(c, c['tav'], c['wts'], radius=(r_level[1:], band, r_core, r_core))
 
 
 def test_limb_ffi_with_every_input_batched(limb_case):

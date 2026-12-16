@@ -19,7 +19,7 @@ import analytic_emission as ae
 import test_retrieval_emission_clouds as cloud_tests
 import test_retrieval_emission_doppler as doppler_tests
 from striker.opacity import table
-from striker.retrieval import emission_kernels
+from striker.retrieval import emission_kernels, emission_limb
 from striker.retrieval import state as state_lib
 from striker.retrieval.emission import Emission3D
 from striker.retrieval.grid import Grid
@@ -382,12 +382,15 @@ DECK_QUANTILE = 0.65
 
 
 @pytest.mark.parametrize('case', CLOUD_CASES)
-def test_clouds_on_the_kernel_path_equal_the_jax_path(case, ref, mie_dir):
+def test_clouds_on_the_kernel_path_equal_the_jax_path(case, ref, mie_dir,
+                                                      monkeypatch):
     """With Roman & Rauscher clouds the kernel path's disc (the float32
     scattering kernels), limb and reflected light agree with plain JAX
     (the float64 scattering solve): with and without slant sampling, a gray
     deck, Doppler shifts, an incident fraction per column with the phase's
-    stellar angle, and the other weighting and scaling. In the first case a
+    stellar angle, and the other weighting and scaling. The reflected
+    light's radius is the limb kernels' (the JAX radius is not traced on
+    the kernel path). In the first case a
     vmap over states equals single calls, and the gradient in the
     temperature and in the clouds' extinction, and a forward-mode tangent
     in the temperature, are the JAX path's."""
@@ -408,7 +411,13 @@ def test_clouds_on_the_kernel_path_equal_the_jax_path(case, ref, mie_dir):
     if deck:
         call['cloud_top_pa'] = np.float32(
             np.quantile(np.asarray(state.pressure_pa), DECK_QUANTILE))
-    got = jax.jit(lambda s: kernel.model(s, **call))(state)
+    with monkeypatch.context() as patch:
+
+        def not_traced(*args, **kwargs):
+            raise AssertionError('the kernel path traced the JAX radius')
+
+        patch.setattr(emission_limb.Limb, 'emitting_radius', not_traced)
+        got = jax.jit(lambda s: kernel.model(s, **call))(state)
     want = jax.jit(lambda s: plain.model(s, **call))(state)
     names = OUTPUTS + (('reflected_ppm',) if 'starlight' in arguments else ())
     for name in names:

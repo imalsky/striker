@@ -244,7 +244,8 @@ def cloudy_disc_flux(prep, temperature, tab, per_phase, nw, max_table_rows,
 
 
 def limb_sums(prep, temperature, table, planck, crossings, first, nw,
-              max_table_rows, deck=None, shifts=None, clouds=None):
+              max_table_rows, deck=None, shifts=None, clouds=None,
+              radius=None):
     """Sums the limb rays' emission at each phase.
 
     Args:
@@ -271,9 +272,15 @@ def limb_sums(prep, temperature, table, planck, crossings, first, nw,
         crossing's cells (emission_limb.Limb.sums' linear term). The clouds
         are not shifted.
         A call with clouds has no reverse mode.
+      radius: None, or (r_level (nlev,) [m], band (nlat,) [rad], r_planet
+        [m]), to also return the radius where the rays' chord optical depth
+        reaches 2/3 (emission_limb.Limb.emitting_radius, from the same
+        walk). The kernels then keep every ray's optical depth, 4 bytes per
+        ray and wavelength of a phase. Such a call has no reverse mode.
 
     Returns:
-      (nphase, nw) float64 sums of I * area / r_star^2 [W m^-2 Hz^-1 sr^-1].
+      (nphase, nw) float64 sums of I * area / r_star^2 [W m^-2 Hz^-1 sr^-1];
+      with radius, (sums, (nphase, nw) float64 radius [m]).
     """
     idx, wts, area2 = crossings
     pad, pixels = (None, None) if shifts is None else shifts
@@ -285,14 +292,20 @@ def limb_sums(prep, temperature, table, planck, crossings, first, nw,
                   species[:, None, None, None] * nrow + row,
                   jnp.asarray(ext, jnp.float32).reshape(-1, ext.shape[2]))
 
+    if radius is not None:
+        # Without an opaque deck the core bounds the radius from below.
+        radius = (*radius, radius[2])
+
     def phase_sums(x):
         shift = x[2]
         if shift is not None:
             shift = (*emission_doppler.split_shift(shift), pad)
-        return limb_cuda.sums_ffi(table, prep, temperature, *planck, x[0],
-                                  x[1], area2, first,
-                                  max_table_rows=max_table_rows,
-                                  gray=deck, shift=shift,
-                                  clouds=clouds)[:nw]
+        out = limb_cuda.sums_ffi(table, prep, temperature, *planck, x[0],
+                                 x[1], area2, first,
+                                 max_table_rows=max_table_rows, gray=deck,
+                                 shift=shift, clouds=clouds, radius=radius)
+        if radius is None:
+            return out[:nw]
+        return out[0][:nw], out[1][:nw]
 
     return lax.map(phase_sums, (idx, wts, pixels))

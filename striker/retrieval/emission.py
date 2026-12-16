@@ -87,8 +87,9 @@ class Emission3D:
     staged table row by twice their padding, so fewer rows fit a block's
     shared memory. With clouds the disc is solved in float32 (the
     scattering kernels, rt.scatter_cuda), not in solve_dtype, and the
-    radius of the reflected light stays on the JAX path. A call with
-    abundances takes the JAX path. If a
+    radius of the reflected light comes from the limb kernels' walk, which
+    then keeps every ray's optical depth (4 bytes per ray and wavelength
+    of a phase). A call with abundances takes the JAX path. If a
     float32 TableOpacity on a GPU cannot use the kernels (no NVRTC, no C++
     compiler for the launcher, or a table-row budget that does not fit a
     block's shared memory), the model logs why once and runs the JAX path.
@@ -628,8 +629,9 @@ class Emission3D:
         """Computes the disc and limb fluxes with the CUDA kernels.
 
         With clouds the disc is the float32 scattering kernels' and has no
-        reverse mode; the radius of the reflected light is the plain-JAX
-        path's.
+        reverse mode; the radius of the reflected light comes from the limb
+        kernels' walk (Limb.emitting_radius' radius, to float32 rounding of
+        the rays' optical depths).
 
         Args:
           temperature, pressure_pa, altitude, r_planet: The state's fields.
@@ -677,7 +679,7 @@ class Emission3D:
                 winds, altitude, r_planet, layouts, self.dtype, samples)
             disc_shift = (self._shifts, disc_shift)
             limb_shift = (self.pad, jnp.stack(limb_pixels))
-        reflected = radius = limb_clouds = None
+        reflected = radius = limb_clouds = radius_of = None
         if cloud_state is None:
             thermal = emission_kernels.disc_flux(
                 prep, temperature, tab, per_phase, self.nw,
@@ -702,24 +704,17 @@ class Emission3D:
             reflected = reflected * forward.two_stream.planck_nu(
                 constants.C / self._disc.wavelength_m,
                 jnp.asarray(t_star, jnp.float64)) * (r_star / distance)**2
-
-            def ln_kappa(start, n):
-                return self.opacity(temperature, pressure, start, n,
-                                    arrs=arrs)
-
-            def cloud_sums(sub_state, start, n):
-                return self.clouds.cell_sums(sub_state, start, n, cloud_arrs)
-
-            radius = self._limb.emitting_radius(
-                ln_kappa, self._linear_kappa(cloud_sums, cloud_state, deck),
-                layouts, altitude, r_planet, limb_pixels)
+            radius_of = (r_planet + altitude,
+                         jnp.asarray(self._limb.band_width), r_planet)
         crossings = (jnp.stack([c.idx for c in layouts]),
                      jnp.stack([c.wts for c in layouts]), layouts[0].area2)
         limb = emission_kernels.limb_sums(prep, temperature, arrs['tab'],
                                           self._planck, crossings,
                                           self._limb.first, self.nw,
                                           self.max_table_rows, deck,
-                                          limb_shift, limb_clouds)
+                                          limb_shift, limb_clouds, radius_of)
+        if radius_of is not None:
+            limb, radius = limb
         return thermal, reflected, limb, radius, over_vmax
 
     def _jax_terms(self, inputs, row):

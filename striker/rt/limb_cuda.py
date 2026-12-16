@@ -27,8 +27,9 @@ __all__ = ['supported', 'ffi_supported', 'LimbKernel', 'sums_ffi', 'row_limit',
 
 _SOURCE = _cuda.KERNELS / 'limb_emission.cu'
 _NAMES = ('limb_stencils', 'limb_compact', 'limb_pack', 'limb_partial',
-          'limb_partial_clouds', 'limb_reduce', 'limb_adjoint',
-          'limb_adjoint_cells')
+          'limb_partial_clouds', 'limb_partial_chord',
+          'limb_partial_clouds_chord', 'limb_chord_radius', 'limb_reduce',
+          'limb_adjoint', 'limb_adjoint_cells')
 # The kernel file's kWidth, kSlots, kMaxSlots (the slots with Doppler shifts)
 # and kWave.
 _WIDTH = 4
@@ -42,7 +43,8 @@ _HEAD_ROWS = 3
 # int with its reference slot (reverse mode), so nodes x pixels stay under it.
 _NODE_KEYS = 2**24
 # The kernels that stage table rows in dynamic shared memory.
-_SHARED_KERNELS = ('limb_partial', 'limb_partial_clouds', 'limb_adjoint')
+_SHARED_KERNELS = ('limb_partial', 'limb_partial_clouds', 'limb_partial_chord',
+                   'limb_partial_clouds_chord', 'limb_adjoint')
 # Wavelength tiles a block of limb_adjoint sums in float32 before the groups
 # are summed in float64. More tiles: less memory (4 bytes per group, crossing
 # and row) and more rounding. Fewer than about 300 blocks leave the GPU idle.
@@ -460,6 +462,7 @@ class _Launch:
     smem: int  # the most dynamic shared memory of a block, bytes
     has_surface: bool = False  # crossings that emit at a given temperature
     n_cloud_slots: int = 0  # cloud slots a crossing has room for
+    radius: bool = False  # the call also returns the emitting radius
 
     @property
     def n_slots(self):
@@ -524,7 +527,8 @@ def _packed(call, layout, cells, shifts, gray_depth, keep, surface_inv=None):
 _FIXED = ('the crossings\' cells', 'the T brackets', 'the P brackets',
           'the Doppler pixels', 'the opacity table', 'the wavelengths',
           'the wavelengths', 'the bound of B', 'the surface temperatures',
-          'the clouds', 'the clouds', 'the clouds\' table', 'the clouds')
+          'the clouds', 'the clouds', 'the clouds\' table', 'the clouds',
+          'the levels\' radii', 'the limb arcs', 'the radius floors')
 
 
 def _limb_sums(call):
@@ -537,16 +541,20 @@ def _limb_sums(call):
     Returns:
         f(what, wsum, w_temp, w_pres, shift, temp, fraction, gray_depth,
         area, cell, m, q, pixel, tab, pref, x0, b_max, surface_inv,
-        cloud_count, cloud_slot, cloud_table, cloud_weight) -> (nw,) float64
-        limb sums. The arrays are _ordered_layout's, _cell_arrays' and the
-        shifts, gray depths and surface temperatures (_packed) in the
-        kernels' order, then the clouds' (_cloud_slots; the kernels read
-        the weights' bits from cloud_slot, and cloud_weight is an operand so
-        that a gradient in the cloud fields raises and is not a silent 0).
+        cloud_count, cloud_slot, cloud_table, cloud_weight, r_level, band,
+        floor) -> (nw,) float64 limb sums; with call.radius, (sums, (nw,)
+        float64 emitting radius [m]). The arrays are _ordered_layout's,
+        _cell_arrays' and the shifts, gray depths and surface temperatures
+        (_packed) in the kernels' order, then the clouds' (_cloud_slots; the
+        kernels read the weights' bits from cloud_slot, and cloud_weight is
+        an operand so that a gradient in the cloud fields raises and is not
+        a silent 0), then limb_chord_radius' float64 arrays (read only with
+        call.radius).
         Reverse mode gives the cotangents
         of the first nine (fraction's and gray_depth's only where the call
         has them); a gradient with respect to one of the others, or of a
-        call with a surface or with clouds, raises TypeError.
+        call with a surface, with clouds or with the radius, raises
+        TypeError.
     """
     mod, plan, nw, pad = call.mod, call.plan, call.nw, call.pad
     n_steps, n_rays, n_x = plan.n_steps, plan.n_rays, plan.n_x
@@ -554,7 +562,8 @@ def _limb_sums(call):
 
     def sums(what, wsum, w_temp, w_pres, shift, temp, fraction, gray_depth,
              area, cell, m, q, pixel, tab, pref, x0, b_max, surface_inv,
-             cloud_count, cloud_slot, cloud_table, cloud_weight):
+             cloud_count, cloud_slot, cloud_table, cloud_weight, r_level,
+             band, floor):
         del cloud_weight
         heads, slots, rows, n_used = _packed(
             call, (cell, what, wsum), (m, q, w_temp, w_pres, shift, temp),
@@ -567,15 +576,28 @@ def _limb_sums(call):
             name = 'limb_partial_clouds'
             operands += (cloud_count, cloud_slot, cloud_table)
             scalars += (call.n_cloud_slots, cloud_table.shape[1])
-        partial, = _ffi.launch(
+        results = (_f64(call.blocks, nw),)
+        nt, n_l2 = r_level.shape[0], 2 * band.shape[0]
+        if call.radius:
+            # Each ray's optical depth: 4 bytes a ray and wavelength.
+            name += '_chord'
+            results += (_f32(n_l2 * nt, nw),)
+            scalars += (nt, n_l2)
+        partial, *chord = _ffi.launch(
             mod.fn[name], (tiles, call.blocks), (_THREADS,), operands,
-            (_f64(call.blocks, nw),), scalars=scalars,
-            shared_bytes=call.smem, shared_count=call.shared_count(n_used))
+            results, scalars=scalars, shared_bytes=call.smem,
+            shared_count=call.shared_count(n_used))
         total, = _ffi.launch(
             mod.fn['limb_reduce'], (-(-nw // _REDUCE_THREADS),),
             (_REDUCE_THREADS,), (partial,), (_f64(nw),),
             scalars=(call.blocks, nw))
-        return total
+        if not call.radius:
+            return total
+        radius, = _ffi.launch(
+            mod.fn['limb_chord_radius'], (-(-nw // _REDUCE_THREADS),),
+            (_REDUCE_THREADS,), (*chord, r_level, band, floor, n_used),
+            (_f64(nw),), scalars=(nw, nt, n_l2, call.max_rows))
+        return total, radius
 
     def forward(*operands):
         if call.has_surface:
@@ -589,6 +611,10 @@ def _limb_sums(call):
             raise TypeError(
                 'the limb kernels have no gradient for a call with clouds: '
                 'take that gradient on the XLA path')
+        if call.radius:
+            raise TypeError(
+                'the limb kernels have no gradient for a call that returns '
+                'the emitting radius: take that gradient on the XLA path')
         for name, x in zip(_FIXED, operands[9:]):
             if x.perturbed:
                 raise TypeError(
@@ -601,7 +627,7 @@ def _limb_sums(call):
         if isinstance(cotangent, SymbolicZero):
             return (None,) * len(values)
         (what, wsum, w_temp, w_pres, shift, temp, fraction, gray_depth, area,
-         cell, m, q, pixel, tab, pref, x0, b_max, *_) = values
+         cell, m, q, pixel, tab, pref, x0, b_max, *fixed) = values
         layout, cells = (cell, what, wsum), (m, q, w_temp, w_pres, shift, temp)
         heads, slots, rows, n_used = _packed(
             call, layout, cells, (pixel, fraction), gray_depth, keep=True)
@@ -637,7 +663,7 @@ def _limb_sums(call):
                   for x in (by_w_temp, by_w_pres, by_shift, by_temp)),
                 by_fraction.astype(f32) if pad else None,
                 by_gray.astype(f32) if call.has_gray else None,
-                by_ray.sum(0), *(None,) * 13)
+                by_ray.sum(0), *(None,) * (8 + len(fixed)))
 
     sums_vjp = jax.custom_vjp(sums)
     sums_vjp.defvjp(forward, backward, symbolic_zeros=True)
@@ -734,7 +760,7 @@ def _cloud_slots(clouds, idx, wts, plan, nw):
 
 def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
              max_table_rows=None, gray=None, shift=None, surface=None,
-             clouds=None):
+             clouds=None, radius=None):
     """The limb sums at every wavelength, as XLA custom calls: usable inside
     jax.jit, jax.vmap and jax.lax.map, with every input an operand.
 
@@ -822,10 +848,22 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             table[row, wavelength], weighted by their path lengths, to its
             optical depth (_limb_kernel's klin term). A call with clouds has
             no reverse mode (TypeError).
+        radius: None, or (r_level, band, r_core, r_floor), to also return
+            the radius where the rays' optical depth reaches 2/3, as
+            rt.emission.tau_radius forms it from the same crossings: r_level
+            (nt,) the levels' radii [m], top first; band (nlat,) the limb arc
+            of each latitude [rad]; r_core the radius taken where no ray
+            reaches 2/3 [m]; r_floor a scalar or (nlat, 2), the radius that
+            bounds each latitude and limb from below [m] (tau_radius' r_deck).
+            The walk then follows every ray to its end and keeps its optical
+            depth: 4 bytes per ray and wavelength (nlat x 2 x nt x nw) for
+            the call. The sums' bits do not change. Such a call has no
+            reverse mode (TypeError).
 
     Returns:
         (nw,) float64 sum over the limb rays of I * (projected area) /
-        r_star^2 [W m^-2 Hz^-1 sr^-1].
+        r_star^2 [W m^-2 Hz^-1 sr^-1]; with radius, (sums, (nw,) float64
+        radius [m]). Over max_table_rows the radius is NaN, as the sums.
 
     Raises:
         Unsupported: If the table is not on a GPU, NVRTC is missing, the
@@ -935,14 +973,30 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     b_max = jax.lax.stop_gradient(
         _b_bound(hottest, pref, x0, (*cells[2:5], wts, gray_depth, fraction,
                                      cloud_weight)))
+    # (Not read without radius.)
+    r_level = band = floor = jnp.zeros(1, jnp.float64)
+    if radius is not None:
+        nt = first.shape[1] - 1
+        r_level, band, r_core, r_floor = (jnp.asarray(x, jnp.float64)
+                                          for x in radius)
+        if (r_level.shape != (nt,) or band.shape != (nl,) or r_core.ndim or
+                r_floor.shape not in ((), (nl, 2)) or nt < 2):
+            raise ValueError(
+                f'radius is (r_level {r_level.shape}, band {band.shape}, '
+                f'r_core {r_core.shape}, r_floor {r_floor.shape}); it must '
+                f'be (({nt},), ({nl},), a scalar, a scalar or ({nl}, 2)) '
+                'with at least 2 levels')
+        floor = jnp.concatenate([
+            jnp.broadcast_to(r_floor, (nl, 2)).reshape(-1), r_core[None]])
     call = _Launch(mod, plan, n_p, n_nodes, nw, nw_pad, max_rows,
                    gray is not None or surface is not None, pad, smem,
-                   surface is not None, n_cloud_slots)
+                   surface is not None, n_cloud_slots, radius is not None)
     m, q, w_temp, w_pres, low_shift, temp = cells
     return _limb_sums(call)(what, wsum, w_temp, w_pres, low_shift, temp,
                             fraction, gray_depth, area, cell, m, q, pixel, tab,
                             pref, x0, b_max, surface_inv, cloud_count,
-                            cloud_slot, cloud_table, cloud_weight)
+                            cloud_slot, cloud_table, cloud_weight, r_level,
+                            band, floor)
 
 
 def release(kernels):

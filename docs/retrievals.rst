@@ -586,15 +586,21 @@ With clouds, the disc's columns run the float32 scattering kernels
 :doc:`method_emission`) in place of the float64 ``scattering_solve``, with
 a gray deck as one more cloud that only absorbs, and the limb's kernel adds
 the clouds' extinction to each crossing. On the test grid the disc, the
-limb, the reflected light and Fp/Fs are within 7e-7 of the JAX path's. Two
-parts stay on the JAX path:
+limb, the reflected light and Fp/Fs are within 7e-7 of the JAX path's.
 
-- The radius of the reflected light (the chords' optical depth of 2/3), with
-  ``starlight``. It then sets the time of a call.
-- Every derivative. The kernels have none with clouds, so a gradient is
-  the JAX path's, recomputed then: it costs what it does without the
-  kernels, and the model warns once. Forward mode (``jax.jvp``,
-  ``jax.jacfwd``) works the same way.
+With ``starlight`` the radius of the reflected light (the chords' optical
+depth of 2/3) comes from the limb kernel's own walk. Each ray is then
+followed to its end, past the point where its emission is complete, and its
+optical depth is kept: 4 bytes per ray and wavelength of a phase (0.73 GB on
+a 48 x 96 x 60 grid with 31783 wavelengths), freed after each phase. A
+second kernel reduces them to the radius as ``rt.emission.tau_radius`` does.
+The limb's sums keep their bits. On the production grid the radius is within
+5e-9 of the JAX path's, with and without Doppler shifts.
+
+Every derivative stays on the JAX path. The kernels have none with clouds,
+so a gradient is the JAX path's, recomputed then: it costs what it does
+without the kernels, and the model warns once. Forward mode (``jax.jvp``,
+``jax.jacfwd``) works the same way.
 
 Each kernel stages the table rows a call uses in a block's shared memory,
 and the size of that memory sets the speed. So the launcher reads the count
@@ -625,8 +631,9 @@ one after another. A vmap or a ``lax.map`` over four states takes the same
 on the columns' own cells. With a gray deck at 0.1 bar a call takes 61 ms,
 and with Doppler shifts (winds and rotation, a ``pad`` of 4) 79 ms; the JAX
 path took 1402 ms and 2040 ms (medians of 5 calls). With Mg2SiO4 clouds a
-call takes 83 ms (106 ms with Doppler shifts as well), and 1.6 s with
-``starlight`` (the radius on the JAX path); the JAX path took 9 s and 22 s.
+call takes 83 ms (106 ms with Doppler shifts as well), and 97 ms with
+``starlight`` (1.6 s with the radius on the JAX path); the JAX path took 9 s
+and 22 s.
 
 Agreement with the forward code
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
