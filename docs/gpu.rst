@@ -110,11 +110,11 @@ solve, and ``phase_curve`` adds a third:
    the scattering kernel and the limb's run one after the other, and 2 ms
    of host work follow them. The time grows with the cloudy cells: 0.12 to
    0.19 s with a haze in every layer, and 0.11 to 0.13 s with those clouds
-   and Doppler shifts. With reflected light a call takes 0.10 s (0.14 s
-   with Doppler shifts), and 0.10 s with those clouds and an opaque deck.
-   The ``'tau=2/3'`` radius the reflected light needs comes from the limb
-   kernels' own walk (below); as an XLA pass it took 0.4 s, and 2.2 s with
-   Doppler shifts.
+   and Doppler shifts. Those clouds with an opaque deck, without
+   starlight, take 0.10 s. With reflected light a call takes 0.10 s
+   (0.14 s with Doppler shifts): the ``'tau=2/3'`` radius the reflected
+   light needs comes from the limb kernels' own walk (below). With an
+   opaque deck that radius stays an XLA pass.
 ``'phases'``
    When: ``phase_curve`` with ``slant_sampling=False`` and no clouds,
    Doppler, ``full_solve`` or ``return_columns`` (``slant_sampling`` is on by
@@ -165,11 +165,14 @@ emission is complete, and a second kernel reduces the rays' depths to the
 radius, as ``rt.emission.tau_radius`` does. On the HAT-P-32b case the radii
 are within 6e-9 of the transmission model's and Fp/Fs within 1e-8.
 ``emitting_radius='tau=2/3'`` then takes 0.08 s clear and 0.10 s with
-Mg2SiO4 clouds (0.38 s and 1.3 s as an XLA pass). The transmission model
-still gives the radii in three cases: with an opaque deck (a hard surface
-bounds the radius, and the walk counts it as optical depth), with
-``RADII_STATE_BLEND`` (the walk blends ln kappa), and wherever the kernels do
-not run.
+Mg2SiO4 clouds (0.38 s and 1.3 s as an XLA pass). The walk keeps one
+phase's ray depths on the device, 4 bytes per ray and wavelength (0.73 GB
+here), whatever the count of phases. The transmission model still gives the
+radii in four cases: with an opaque deck (a hard surface bounds the radius,
+and the walk counts it as optical depth), with ``RADII_STATE_BLEND`` (the
+walk blends ln kappa), where those depths do not fit ``max_memory_gb`` beside
+the layout and the table (with a warning), and wherever the kernels do not
+run.
 
 Otherwise the XLA path runs. The kernels can also raise
 ``limb_cuda.Unsupported``: for example, the limb crossings exceed the kernels'

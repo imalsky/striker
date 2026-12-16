@@ -117,7 +117,11 @@ Memory budgets and caches
    it covers the ray crossings' layout and one wavelength batch. In
    ``emission()`` it is the budget of each group of phases' transmission
    model and of the limb kernel (default ``LIMB_MEMORY_GB``, 2 GB). On a GPU it
-   also sizes ``wavelength_batch``, using 8 GB when it is not given.
+   also sizes ``wavelength_batch``, using 8 GB when it is not given. The
+   ``'tau=2/3'`` radii from the limb kernels' walk keep one phase's optical
+   depths, 4 bytes per limb ray and wavelength (0.73 GB for 48 latitudes, 60
+   levels and 31,783 wavelengths): where that does not fit the budget beside
+   the layout and the table, the XLA pass gives the radii, with a warning.
 ``striker.rt.emission.MODEL_CACHE_SIZE``
    ``emission()`` keeps its internal transmission models between calls with
    the same grid, opacity, phases and options: their construction, crossing

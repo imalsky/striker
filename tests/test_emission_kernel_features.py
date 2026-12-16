@@ -202,7 +202,7 @@ def test_the_limb_walk_gives_the_radii_of_optical_depth_two_thirds(
     transmission model's (tau_radius of Transit3D.tau), with clouds and
     with Doppler shifts, and the limb sums are those of a call without
     the radii. With an opaque deck, a hard surface the walk counts as
-    optical depth, the transmission model gives them, as it did."""
+    optical depth, the transmission model gives them."""
     atm, opac = _atmosphere(), _table()
     kw = dict(RADII_CASES[case])
     cloud_list = kw.pop('clouds', None)
@@ -229,6 +229,7 @@ def test_the_limb_walk_gives_the_radii_of_optical_depth_two_thirds(
     monkeypatch.setattr(limb_cuda, 'ffi_supported', lambda *args: False)
     want = geometry()[0]
     assert calls
+    # (Measured: 2e-9 here, 6e-9 on a production grid.)
     np.testing.assert_allclose(radii, want, rtol=1e-7)
     # The test can fail: the radii are inside the grid, the clear ones
     # follow the lines of the table, and the clouds and the deck lift them.
@@ -237,6 +238,53 @@ def test_the_limb_walk_gives_the_radii_of_optical_depth_two_thirds(
                                         [0.0, 70.0], None, method)[0]
     assert np.ptp(clear, axis=1).min() > 1e5
     assert case == 'clear' or (want - clear).max() > 1e5
+
+
+def test_a_walk_that_fails_is_counted_as_the_radii_not_the_limb(
+        monkeypatch, caplog):
+    """A radius walk the kernels cannot launch, or whose kept depths do not
+    fit the budget, is counted and warned about as the radii's, the XLA
+    pass gives the radii, and the limb's own count of XLA calls stays 0:
+    with 'tau=2/3' no limb runs."""
+    atm, opac = _atmosphere(), _table()
+    models = []
+    real = fast_transit.Transit3D.limb_emission
+
+    def keep(self, *args, **kwargs):
+        models.append((self, args, kwargs))
+        return real(self, *args, **kwargs)
+
+    def geometry():
+        emission.clear_model_cache()
+        return emission._emitting_geometry(atm, opac, ae.R_STAR, ae.R0,
+                                           [0.0, 70.0], None, 'tau=2/3')[0]
+
+    want = geometry()
+
+    def no_rows(*args):
+        raise limb_cuda.Unsupported('no table rows fit')
+
+    monkeypatch.setattr(fast_transit.Transit3D, 'limb_emission', keep)
+    monkeypatch.setattr(limb_cuda, 'row_limit', no_rows)
+    log.reset_once()
+    caplog.clear()
+    got = geometry()
+    np.testing.assert_allclose(got, want, rtol=1e-7)
+    model, args, kwargs = models[-1]
+    assert (model._radius_xla_calls, model._limb_xla_calls) == (1, 0)
+    assert 'no table rows fit; the radii of optical depth 2/3' in caplog.text
+    assert 'the limb ran' not in caplog.text
+    # The budget: the kept depths fit the model's own, not one that leaves
+    # half their size beside the layout and the table.
+    monkeypatch.undo()
+    kept = 4 * 2 * model.nlat * model.ntau * model.nw / 1e9
+    used = fast_transit._FIXED_GB + model.xing_gb + model.table_gb
+    assert isinstance(real(model, *args, **kwargs), tuple)
+    caplog.clear()
+    tight = dict(kwargs, max_memory_gb=used + 0.5 * kept)
+    assert real(model, *args, **tight) is None
+    assert (model._radius_xla_calls, model._limb_xla_calls) == (2, 0)
+    assert 'max_memory_gb leaves' in caplog.text
 
 
 def test_the_kernels_decline_what_they_cannot_do(monkeypatch, caplog):

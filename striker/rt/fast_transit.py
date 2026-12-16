@@ -1312,6 +1312,8 @@ class Transit3D:
         self._limb_moving_jit = None
         self._limb_deck_jit = None
         self._limb_xla_calls = 0  # calls limb_cuda could not do
+        # limb_emission(radius=True) calls limb_cuda could not do
+        self._radius_xla_calls = 0
 
     def _crossing_layout(self, dtype):
         """Builds every phase's crossings (_crossing_rows) on the device.
@@ -2249,10 +2251,11 @@ class Transit3D:
             reaches 2/3 (rt.emission.tau_radius of these crossings), from
             the CUDA kernels' own walk. The result is then (sums, (nphase,
             nw) float64 radius [m]), or None if the kernels cannot give it:
-            they need kappa_blend 'log' (the blend of their walk) and no
-            deck (a hard surface bounds the radius, and the kernels count
-            it as optical depth), besides what limb_cuda.ffi_supported
-            lists. The caller then takes the sums without it.
+            they need kappa_blend 'log' (the blend of their walk), no deck
+            (a hard surface bounds the radius, and the kernels count it as
+            optical depth) and room in the budget for the rays' depths
+            (_chord_fits), besides what limb_cuda.ffi_supported lists. The
+            caller then takes the sums without it.
 
         Returns:
           (nphase, nw) sum over the limb rays of I * (projected area) /
@@ -2269,15 +2272,6 @@ class Transit3D:
             raise ValueError("limb_emission needs shell='linear', not "
                              f'{self.shell!r}; build the model with it')
         arrs = self.arrs if arrs is None else arrs
-        geo = self._limb_geometry()
-        xing = arrs['xing']
-        nq = len(xing['idx'])
-        n_rows, width = xing['idx'][0].shape
-        n = self.chunk
-        nb, sub = limb_batches(
-            n, n_rows, width, clouds is not None, bool(self.doppler),
-            self.max_memory_gb if max_memory_gb is None else max_memory_gb)
-        cp = None if clouds is None else self.cloud_pairs(clouds)
         # limb_cuda.sums_ffi does the calls with Doppler shifts, a deck or
         # clouds: the same kernels as LimbKernel, through XLA custom calls.
         # (Not under a tracer: the kernels' cloud weights carry no
@@ -2292,6 +2286,17 @@ class Transit3D:
         if radius and not (ffi and deck is None and
                            self.kappa_blend == 'log'):
             return None
+        budget = self.max_memory_gb if max_memory_gb is None else max_memory_gb
+        if radius and not self._chord_fits(budget):
+            return None
+        geo = self._limb_geometry()
+        xing = arrs['xing']
+        nq = len(xing['idx'])
+        n_rows, width = xing['idx'][0].shape
+        n = self.chunk
+        nb, sub = limb_batches(n, n_rows, width, clouds is not None,
+                               bool(self.doppler), budget)
+        cp = None if clouds is None else self.cloud_pairs(clouds)
         shifts = [None] * nq
         if self.doppler and ffi:
             # One compiled program, as without Doppler below.
@@ -2414,8 +2419,8 @@ class Transit3D:
           (nphase, nw) float64 limb sums (with radius, a tuple of them and
           the radius), or None if the kernels cannot do this call: the
           table rows it uses do not fit a block's shared memory, or the
-          kernels' launcher cannot be built (warned about; the XLA path
-          then runs).
+          kernels' launcher cannot be built (counted and warned about; the
+          XLA path then runs: the limb's, or with radius the radii's).
         """
         tab = arrs['opac']['tab']
         chord = None
@@ -2442,6 +2447,16 @@ class Transit3D:
                       'block\'s shared memory holds (or every sum is NaN)')
         except (limb_cuda.Unsupported, _ffi.FFIError) as err:
             reason = str(err)
+        if radius:
+            # The caller asks for the sums again, without the radii.
+            self._radius_xla_calls += 1
+            log_lib.warn_once(
+                _logger, '%s; the radii of optical depth 2/3 came from the '
+                'XLA path instead (slower, same results to float32 '
+                'rounding), %d calls so far', reason, self._radius_xla_calls,
+                key=('limb_cuda.sums_ffi radius',
+                     log_lib.magnitude(self._radius_xla_calls, 10.0)))
+            return None
         self._limb_xla_calls += 1
         log_lib.warn_once(
             _logger, '%s; the limb ran on the XLA path instead (slower, '
@@ -2450,6 +2465,32 @@ class Transit3D:
             key=('limb_cuda.sums_ffi',
                  log_lib.magnitude(self._limb_xla_calls, 10.0)))
         return None
+
+    def _chord_fits(self, budget):
+        """Whether the radius walk's kept optical depths fit the budget.
+
+        The chord kernels keep every ray's depth at every wavelength,
+        float32, for one phase at a time (measured: a group of 12 phases
+        peaks as one does). That takes the room the XLA pass would give
+        its wavelength batch: the budget [GB] less the crossings' layout
+        and the table. A walk that does not fit is counted and warned
+        about, and the XLA pass gives the radii.
+        """
+        kept = 4 * 2 * self.nlat * self.ntau * self.nw / 1e9
+        room = budget - (_FIXED_GB + self.xing_gb + self.table_gb)
+        if kept <= room:
+            return True
+        self._radius_xla_calls += 1
+        log_lib.warn_once(
+            _logger, 'the radii of optical depth 2/3 came from the XLA path '
+            '(slower, same results to float32 rounding): the limb kernels '
+            'would keep %.2f GB of optical depths and max_memory_gb leaves '
+            '%.2f GB, %d calls so far', kept, max(room, 0.0),
+            self._radius_xla_calls,
+            key=('limb radius over budget',
+                 log_lib.magnitude(self._radius_xla_calls, 10.0)),
+            tag='budget')
+        return False
 
     def _limb_kernels(self, arrs, area2):
         """limb_cuda.LimbKernel per phase, for these crossing arrays: built
