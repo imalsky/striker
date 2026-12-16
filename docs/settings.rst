@@ -127,8 +127,9 @@ Memory budgets and caches
    The cached models are kept within this (default 1 GB) and the call's
    ``max_memory_gb``, as estimated. A call's first model is always kept.
    ``clear_model_cache()`` drops the models, the device copies of the
-   opacity table, the table fingerprint memo, the last grid's geometry and
-   the last star flux.
+   opacity table, the table fingerprint memo, the last grid's geometry,
+   the last star flux, and the memos of the visible disc and of the
+   scalars read from device arrays (the longest path, the fastest wind).
 ``striker.retrieval.emission.WORKING_MEMORY_GB``
    The working-memory budget of an ``Emission3D`` call (default 2 GB). By
    default one wavelength chunk may use a quarter of it
