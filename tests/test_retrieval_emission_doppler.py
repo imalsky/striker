@@ -27,9 +27,8 @@ from striker.rt import fast_transit, two_stream
 from striker.rt import emission as forward_emission
 from striker.utils import constants
 
-# The Mie tables and the forward radii's blend of the clouds test (fixtures).
-from test_retrieval_emission_clouds import (  # noqa: F401
-    forward_log_blend, mie_dir, ref)
+# The Mie tables of the clouds test (fixtures).
+from test_retrieval_emission_clouds import mie_dir, ref  # noqa: F401
 
 NLAT, NLON, NLEV, Z_TOP = 8, 16, 20, 1.2e7
 NW, DLNLAM = 200, 3e-5  # ln-uniform step: 1 pixel is c * DLNLAM = 9 km/s
@@ -385,7 +384,7 @@ def test_construction_refuses_what_it_cannot_shift(atm, opac):
 
 
 def test_doppler_with_clouds_and_reflected_light_matches_forward(
-        atm, ref, mie_dir, forward_log_blend):
+        atm, ref, mie_dir):
     """With RM clouds and starlight, the disc's thermal flux, its
     reflected light and the limb equal spectra.emission with Doppler shifts.
 

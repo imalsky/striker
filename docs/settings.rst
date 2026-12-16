@@ -130,6 +130,17 @@ Memory budgets and caches
    opacity table, the table fingerprint memo, the last grid's geometry,
    the last star flux, and the memos of the visible disc and of the
    scalars read from device arrays (the longest path, the fastest wind).
+``striker.rt.emission.RADII_STATE_BLEND``
+   The gas blend of emission's ``'tau=2/3'`` radii
+   (``emitting_radius='tau=2/3'``, and the radius the reflected light is
+   spread over with ``'limb'``). False (default): under the transmission
+   default ``kappa_blend='state'`` the radii blend ln kappa between cells
+   (``'log'``), as the limb sums and ``retrieval.Emission3D`` do, so the
+   radius is where the limb rays' own optical depth reaches 2/3. True: the
+   radii keep ``'state'``. On the HAT-P-32b case the two radii differ by up
+   to 1e-4 (17 km) and Fp/Fs with starlight by up to 2e-6. It is read at
+   each call; ``meta`` names the blend used (``kappa_blend``,
+   ``radii_kappa_blend``).
 ``striker.retrieval.emission.WORKING_MEMORY_GB``
    The working-memory budget of an ``Emission3D`` call (default 2 GB). By
    default one wavelength chunk may use a quarter of it

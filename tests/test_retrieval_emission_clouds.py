@@ -154,13 +154,6 @@ def _forward(atm, opac, phase, forward_clouds, dtype=np.float64,
                             **kw)
 
 
-@pytest.fixture
-def forward_log_blend(monkeypatch):
-    """The forward radii's gas blend set to the limb kernel's (ln kappa):
-    Emission3D uses the limb's blend for the reflected light's radius."""
-    monkeypatch.setattr(fast_transit, 'DEFAULT_KAPPA_BLEND', 'log')
-
-
 # name -> the clouds' weighting, Emission3D's keywords, the Starlight's
 # options, spectra.emission's keywords, the model's dtype and the tolerance of
 # the disc's flux (the lookup's rounding in float32).
@@ -182,7 +175,7 @@ CASES = {
 
 @pytest.mark.parametrize('case', CASES)
 def test_disc_and_limb_match_forward_with_clouds_and_reflected_light(
-        atm, opac, ref, mie_dir, forward_log_blend, case):
+        atm, opac, ref, mie_dir, case):
     """With RM clouds and starlight, the disc's thermal flux, its
     reflected light and the limb equal spectra.emission, at three phases.
 
@@ -191,8 +184,10 @@ def test_disc_and_limb_match_forward_with_clouds_and_reflected_light(
     reflected light is the same solve spread over the tau = 2/3 radius of
     the limb's chords: it is the difference between the models with and
     without starlight, against the forward reflected flux times
-    the forward tau = 2/3 radii (with the limb kernel's gas blend: the
-    default 'state' blend moves the reflected light by 5e-7 to 2e-6). The limb to
+    the forward tau = 2/3 radii (they blend the gas as the limb kernel
+    does; the transmission backend's 'state' blend, kept by the forward
+    code's RADII_STATE_BLEND, moves the reflected light by 5e-7 to 2e-6).
+    The limb to
     1e-7 of the peak (float32 kernel). The cases use both weightings of the
     asymmetry, and the other options of the starlight.
     """

@@ -665,13 +665,13 @@ columns' own cells (``slant_sampling=False``) unless stated.
   agrees with the default ``spectra.EmissionModel`` to 1.1e-6. There the
   sampling changes the spectrum by up to 12%.
 - With RM clouds and reflected light (float64, against
-  ``spectra.emission(slant_sampling=False)`` with the forward radii's gas
-  blend set to ``'log'``, the limb kernel's): the thermal disc agrees to
+  ``spectra.emission(slant_sampling=False)``): the thermal disc agrees to
   2e-15, the reflected light to 5.5e-9, the limb to 4e-8 of the peak and
-  ``fp_fs_ppm`` to 1.9e-7. The forward default blend is ``'state'``. With
-  it, the reflected light differs by 1.7e-6 on the test table. The reason is
-  that the radius where the chord optical depth is 2/3 moves with the blend.
-  How much depends on the table.
+  ``fp_fs_ppm`` to 1.9e-7. Both models blend the gas of the radius where
+  the chord optical depth is 2/3 in ln kappa. With the transmission
+  backend's ``'state'`` blend (the forward code's ``RADII_STATE_BLEND``) the
+  reflected light differs by 1.7e-6 on the test table, because that radius
+  moves with the blend. How much depends on the table.
 - An isothermal atmosphere gives ``fp_fs_ppm * B(t_star) / B(T)`` equal to
   the transit depth of ``Transit3D`` on the same crossings
   (``kappa_blend='log'``), to 1e-5.

@@ -350,7 +350,8 @@ def _emitting_geometry(atmosphere,
         atmosphere turns transparent).
 
     The optical depths are the fast transmission backend's (gas and clouds;
-    no Doppler shifts), in emission's dtype (float32 by default: the radius
+    no Doppler shifts; the gas blended as _limb_kappa_blend says), in
+    emission's dtype (float32 by default: the radius
     moves by ~1e-7 relative). Its cost is about a transmission
     spectrum per phase: in a phase curve at high vertical resolution it can
     dominate (emitting_radius='top' or an array of radii avoids it).
@@ -395,6 +396,10 @@ def _emitting_geometry(atmosphere,
         return (top, None) + (([None] * phases.size,) if return_rays else ())
     limb = method == 'limb'
     tkw = _limb_doppler(opacity, doppler_kw) if limb else {}
+    if method != 'transit':
+        # One model gives the limb sums and the radii. Its blend is the
+        # radii's: the sums blend ln kappa under 'state' and 'log' alike.
+        tkw = dict(tkw, kappa_blend=_limb_kappa_blend('tau=2/3'))
     radii_too = need_radii or not limb
     # This call's models: kept together in the cache (_cached_model).
     cache_kw = dict(call=next(_MODEL_CALLS),
@@ -686,27 +691,39 @@ def _hash_array(h, a, block_bytes=1 << 25):
         h.update(memoryview(np.ascontiguousarray(a[i:i + step])).cast('B'))
 
 
+# With the transmission backend's default blend ('state'), the 'tau=2/3' radii
+# (emitting_radius='tau=2/3', and the reflected light's with 'limb') blend the
+# gas as the limb sums do, in ln kappa ('log'): the radius is where the limb
+# rays' own optical depth reaches 2/3, as in retrieval.Emission3D. True keeps
+# 'state' for them, the opacity looked up at each crossing's own T and P: the
+# radius then differs by up to 1e-4 and Fp/Fs with starlight by up to 2e-6
+# (HAT-P-32b), and the limb kernels cannot give it. Read at each call.
+RADII_STATE_BLEND = False
+
+
 def _limb_kappa_blend(method):
     """The gas-opacity blend of the limb rays' optical depths (meta's
     kappa_blend), or None if the emitting radius uses none."""
     if not isinstance(method, str):
         return None
     blend = fast_transit.DEFAULT_KAPPA_BLEND
-    if method == 'limb' and blend == 'state':
+    if method == 'transit':
+        return blend
+    if method not in ('limb', 'tau=2/3'):
+        return None
+    if blend == 'state' and (method == 'limb' or not RADII_STATE_BLEND):
         # The limb kernel blends ln kappa under 'state' (see kappa_blend in
         # docs/method_transmission.rst): one lookup per pair serves every
-        # ray.
+        # ray. The radii follow it (RADII_STATE_BLEND).
         return 'log'
-    if method in ('limb', 'tau=2/3', 'transit'):
-        return blend
-    return None
+    return blend
 
 
 def _blend_meta(method, reflected):
     """meta's kappa_blend entries: kappa_blend (the limb sums' blend with
     'limb', else the radii's), and with 'limb' plus reflected light also
-    radii_kappa_blend (the 'tau=2/3' radii the reflected light is spread
-    over come from the transmission model, with its own blend)."""
+    radii_kappa_blend (the blend of the 'tau=2/3' radii the reflected light
+    is spread over: the limb sums' unless RADII_STATE_BLEND)."""
     out = dict(kappa_blend=_limb_kappa_blend(method))
     if reflected and isinstance(method, str) and method == 'limb':
         out['radii_kappa_blend'] = _limb_kappa_blend('tau=2/3')

@@ -1,4 +1,5 @@
 """Tests of the emission model cache and the meta it records."""
+import functools
 import hashlib
 import logging
 
@@ -10,7 +11,7 @@ import pytest
 from striker import spectra
 from striker.opacity import table
 from striker.rt import emission as emission_lib
-from striker.rt import transmission
+from striker.rt import fast_transit, transmission
 
 import analytic_emission as ae
 
@@ -178,14 +179,20 @@ def test_r_star_must_be_a_number(atm, bad):
 
 
 @pytest.mark.usefixtures('_fresh_cache')
-def test_meta_records_the_blend_and_the_limb_time(atm):
+def test_meta_records_the_blend_and_the_limb_time(atm, monkeypatch):
     opac = _opac()
     e = _emission(atm, opac, phase=90.0)
     # 'limb' (the default radius): the limb kernel blends ln kappa under
-    # the default 'state'.
+    # the default 'state'. The 'tau=2/3' radii follow it, unless
+    # RADII_STATE_BLEND keeps the transmission backend's blend for them.
     assert e.meta['kappa_blend'] == 'log'
     assert _emission(atm, opac, phase=90.0, emitting_radius='tau=2/3'
-                     ).meta['kappa_blend'] == 'state'
+                     ).meta['kappa_blend'] == 'log'
+    with monkeypatch.context() as patch:
+        patch.setattr(emission_lib, 'RADII_STATE_BLEND', True)
+        assert _emission(atm, opac, phase=90.0, emitting_radius='tau=2/3'
+                         ).meta['kappa_blend'] == 'state'
+        assert _emission(atm, opac, phase=90.0).meta['kappa_blend'] == 'log'
     assert _emission(atm, opac, phase=90.0,
                      emitting_radius='top').meta['kappa_blend'] is None
     for kw in (dict(), dict(slant_sampling=False)):
@@ -233,7 +240,7 @@ def test_a_table_edited_during_the_build_is_not_cached(small, monkeypatch):
     emission_lib.clear_model_cache()
 
 
-def test_meta_names_the_reflected_lights_radii_blend(small):
+def test_meta_names_the_reflected_lights_radii_blend(small, monkeypatch):
     atm, opac = small
     plain = spectra.emission(atm, opac, ae.R_STAR, 5000.0, verbose=False)
     assert plain.meta['kappa_blend'] == 'log'
@@ -241,7 +248,52 @@ def test_meta_names_the_reflected_lights_radii_blend(small):
     refl = spectra.emission(atm, opac, ae.R_STAR, 5000.0, verbose=False,
                             orbital_distance=0.04 * 1.496e11)
     assert refl.meta['kappa_blend'] == 'log'
-    assert refl.meta['radii_kappa_blend'] == 'state'
+    assert refl.meta['radii_kappa_blend'] == 'log'
+    monkeypatch.setattr(emission_lib, 'RADII_STATE_BLEND', True)
+    kept = spectra.emission(atm, opac, ae.R_STAR, 5000.0, verbose=False,
+                            orbital_distance=0.04 * 1.496e11)
+    assert kept.meta['kappa_blend'] == 'log'
+    assert kept.meta['radii_kappa_blend'] == 'state'
+
+
+@pytest.mark.usefixtures('_fresh_cache')
+def test_the_radii_blend_the_gas_as_the_limb_unless_set(atm, monkeypatch):
+    """The 'tau=2/3' radii are a 'log' transmission model's by default, and
+    the default ('state') model's under RADII_STATE_BLEND. The limb sums
+    are the same either way."""
+    opac = _opac()
+
+    def geometry(method):
+        # pylint: disable-next=protected-access
+        return emission_lib._emitting_geometry(atm, opac, ae.R_STAR, ae.R0,
+                                               [90.0], None, method)
+
+    def reference(blend):
+        model = transmission.TransmissionModel(atm, opac, ae.R_STAR,
+                                               r_planet=ae.R0, phase=[90.0],
+                                               dtype=np.float32,
+                                               kappa_blend=blend)
+        m = model.model
+        # pylint: disable-next=protected-access
+        args = model._inputs(atm, None)[0]
+        # pylint: disable-next=protected-access
+        radius = jax.jit(functools.partial(
+            emission_lib._chunk_radius, m=m, r_planet=ae.R0,
+            band=fast_transit.latitude_band_widths(m.lat)))
+        return np.asarray(radius(m.arrs, args[0], args[1], None, None, None,
+                                 ae.R0, 0))[:, :LAM.size]
+
+    radii, _ = geometry('tau=2/3')
+    limb_radii, limb = geometry('limb')
+    np.testing.assert_allclose(radii, reference('log'), rtol=1e-12)
+    np.testing.assert_array_equal(limb_radii, radii)
+    monkeypatch.setattr(emission_lib, 'RADII_STATE_BLEND', True)
+    kept, _ = geometry('tau=2/3')
+    np.testing.assert_allclose(kept, reference('state'), rtol=1e-12)
+    np.testing.assert_array_equal(geometry('limb')[1], limb)
+    # The test can fail: the two blends give different radii here (4e-8
+    # on this smooth atmosphere).
+    assert np.abs(kept / radii - 1.0).max() > 1e-8
 
 
 @pytest.mark.parametrize('blend', ['log', 'linear', 'state'])
