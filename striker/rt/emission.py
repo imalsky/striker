@@ -2796,7 +2796,9 @@ class _Early:
     def r_emit(self, atmosphere, *arguments, **keywords):
         """A function that returns _r_emit(atmosphere, *arguments,
         **keywords): it waits for the started one if it is that."""
-        started, self._limb = self._limb, None
+        # (The started one stays here for _drop: a call that fails before
+        # it waits for the function's result leaves it running.)
+        started = self._limb
         self._limb_arguments = (arguments, keywords)
         if started is not None:
             same = (started[0] is atmosphere and _same_arguments(
@@ -2864,8 +2866,8 @@ class _Early:
         return started[0]
 
     def _drop(self):
-        """Waits for and drops work started but not taken (a call that
-        failed after start())."""
+        """Waits for and drops the last call's limb, and its columns if
+        they were not taken (a call that failed after start())."""
         limb, columns = self._limb, self._columns
         self._limb = self._columns = self._sampled = None
         if limb is not None:

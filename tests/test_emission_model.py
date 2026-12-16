@@ -1,6 +1,7 @@
 """EmissionModel: emission() on a snapshot of its inputs, called per temperature."""
 import dataclasses
 import logging
+import time
 
 import numpy as np
 import pytest
@@ -111,47 +112,67 @@ def test_refuses_another_grid_and_unknown_keywords():
 def test_a_call_solves_its_columns_while_its_limb_runs(monkeypatch, caplog):
     """Checks that a model solves its columns with the limb's result still
     pending (Setup.pending: from the second call on the limb runs
-    meanwhile), and that such a call equals emission() bit for bit, warns of
-    a thick top and raises the limb's error; the call after an error is
-    exact again."""
+    meanwhile), and that such a call equals emission() bit for bit and
+    warns of a thick top; that it raises the limb's error; and that the
+    call after a setup that failed waits for that call's limb, which was
+    still running."""
     opac = ae.opacity_table(8.7e-30, np.geomspace(1e-6, 1e-5, 24))
     # A low top: the atmosphere above it is not transparent.
     atm = ae.atmosphere(4, 8, 12, _day_night, z_top=2.0e6)
-    scales = (1.0, 0.9, 0.8, 0.7)
-    wants = [
-        _fields(
+    scales = {1.0: None, 0.9: None, 0.8: 'the limb fails',
+              0.7: None, 0.6: 'the setup fails', 0.5: None}
+    wants = {
+        scale: _fields(
             spectra.emission(
                 dataclasses.replace(atm, temperature=atm.temperature * scale),
                 opac, ae.R_STAR, ae.T_STAR, verbose=False))
-        for scale in scales
-    ]
+        for scale, fails in scales.items() if fails is None
+    }
     model = spectra.EmissionModel(atm, opac, ae.R_STAR, ae.T_STAR,
                                   verbose=False)
-    solve, r_emit, pending = emission._solve, emission._r_emit, []
+    solve, r_emit, edge = (emission._solve, emission._r_emit,
+                           emission._doppler_edge)
+    pending, limbs, fails = [], dict(running=0, most=0), [None]
 
     def solve_spy(st, *args, **kwargs):
         pending.append(st.pending is not None)
         return solve(st, *args, **kwargs)
 
-    def broken_limb(*args, **kwargs):
-        raise ValueError('the limb failed')
+    def limb_spy(*args, **kwargs):
+        limbs['running'] += 1
+        limbs['most'] = max(limbs['most'], limbs['running'])
+        try:
+            if fails[0] == 'the limb fails':
+                raise ValueError(fails[0])
+            if fails[0] == 'the setup fails':
+                time.sleep(0.3)  # still running when the setup has failed
+            return r_emit(*args, **kwargs)
+        finally:
+            limbs['running'] -= 1
+
+    def edge_spy(*args, **kwargs):
+        if fails[0] == 'the setup fails':
+            raise ValueError(fails[0])
+        return edge(*args, **kwargs)
 
     monkeypatch.setattr(emission, '_solve', solve_spy)
-    for scale, want in zip(scales, wants):
-        if scale == 0.8:
-            monkeypatch.setattr(emission, '_r_emit', broken_limb)
-            with pytest.raises(ValueError, match='the limb failed'):
+    monkeypatch.setattr(emission, '_r_emit', limb_spy)
+    monkeypatch.setattr(emission, '_doppler_edge', edge_spy)
+    for scale, fails[0] in scales.items():
+        if fails[0] is not None:
+            with pytest.raises(ValueError, match=fails[0]):
                 model(atm.temperature * scale)
-            monkeypatch.setattr(emission, '_r_emit', r_emit)
             continue
         log.reset_once()
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger='striker'):
             got = _fields(model(atm.temperature * scale))
         assert 'above the grid' in caplog.text, scale
-        for name, value in want.items():
+        for name, value in wants[scale].items():
             assert value.tobytes() == got[name].tobytes(), (scale, name)
-    assert pending == [True, True, True, True]
+    # (The setup that failed never reached its solve.)
+    assert pending == [True] * 5
+    assert limbs == dict(running=0, most=1)
 
 
 def test_a_refused_temperature_leaves_later_calls_exact():
