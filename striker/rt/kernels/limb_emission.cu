@@ -9,6 +9,9 @@ constexpr int kSlots = 4 * kWidth;     // table nodes per crossing before mergin
 constexpr int kMaxSlots = 2 * kSlots;  // with Doppler shifts: each node at two pixels
 constexpr int kWave = 16;              // wavelengths per lane in limb_partial
 constexpr int kWarp = 32;
+// Rays a row of limb_block's partial sums holds. The sums' order is fixed by it, not by the block's size:
+// a block of blockDim.x rays writes blockDim.x / kSumRays rows.
+constexpr int kSumRays = 128;
 constexpr float kDtauMax = 1.0e30f;    // fast_transit's clip of dtau: keeps 0 x inf out of the products
 constexpr float kTempFloor = 1.0f;     // K, fast_transit's floor of the crossing temperature in B(T)
 constexpr double kLn10 = 2.302585092994045684;
@@ -204,8 +207,8 @@ struct CloudSlots {
   const float* table;  // [row, wavelength] extinction per unit field
 };
 
-// partial[blockIdx.y, lam] = sum over the block's rays of I area, in r_star^2 (the areas' unit) times
-// W m^-2 Hz^-1 sr^-1. Each block stages the used table rows for its wavelengths in shared memory; each lane
+// partial[row, lam] = sum over the row's kSumRays rays of I area, in r_star^2 (the areas' unit) times
+// W m^-2 Hz^-1 sr^-1; the block's rows are blockIdx.y * blockDim.x / kSumRays on. Each block stages the used table rows for its wavelengths in shared memory; each lane
 // walks one ray's crossings, the near side of the limb top-down and then the far side back up, carrying its optical
 // depth so far: its transmission is exp(-tau), as in _limb_kernel. (A running product of 1 + expm1(-dtau) is exactly 0
 // in float32 from dtau ~ 17 on, and one of exp(-dtau) drifts by its roundings.)
@@ -242,9 +245,11 @@ __device__ __forceinline__ void limb_block(const float* __restrict__ table, cons
   const int tid = threadIdx.x;
   const int lam0 = blockIdx.x * kWave;
   const int n_used = n_used_ptr[0];
+  const int rows = blockDim.x / kSumRays;  // rows of partial the block writes
+  double* mine = partial + (static_cast<long long>(blockIdx.y) * rows) * nw + lam0 + tid;  // [row] with stride nw
   if (n_used > max_rows) {  // the same for every thread of the block
     if (tid < kWave && lam0 + tid < nw) {
-      partial[static_cast<long long>(blockIdx.y) * nw + lam0 + tid] = __longlong_as_double(kQuietNan);
+      for (int s = 0; s < rows; ++s) mine[static_cast<long long>(s) * nw] = __longlong_as_double(kQuietNan);
     }
     return;
   }
@@ -371,14 +376,18 @@ __device__ __forceinline__ void limb_block(const float* __restrict__ table, cons
   }
   __syncthreads();
   if (tid < kWave && lam0 + tid < nw) {
-    double total = 0.0;
-    for (int w = 0; w < static_cast<int>(blockDim.x / kWarp); ++w) total += warp_sum[w * kWave + tid];
-    partial[static_cast<long long>(blockIdx.y) * nw + lam0 + tid] = total;
+    const int warps = kSumRays / kWarp;
+    for (int s = 0; s < rows; ++s) {
+      double total = 0.0;
+      for (int w = s * warps; w < (s + 1) * warps; ++w) total += warp_sum[w * kWave + tid];
+      mine[static_cast<long long>(s) * nw] = total;
+    }
   }
 }
 
 // The limb's sums without clouds: see limb_block.
-// Grid (ceil(nw / kWave), ceil(n_rays / blockDim.x)); blockDim.x a multiple of 32; dynamic shared memory
+// Grid (ceil(nw / kWave), ceil(n_rays / blockDim.x)); blockDim.x a multiple of kSumRays; partial has
+// ceil(n_rays / blockDim.x) * blockDim.x / kSumRays rows; dynamic shared memory
 // max(n_used * (kWave + 2 pad + 1) * 4, blockDim.x / 32 * kWave * 8) bytes, n_used[0] being the count of rows in
 // list. Pointer parameters come before the int ones, as the FFI launcher (rt/_ffi.py) passes them.
 extern "C" __global__ void limb_partial(const float* __restrict__ table, const int* __restrict__ list,

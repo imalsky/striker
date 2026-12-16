@@ -109,10 +109,10 @@ solve, and ``phase_curve`` adds a third:
    about 0.1 s of work without a pause). Such a call is bound by the GPU:
    the scattering kernel and the limb's run one after the other, and 2 ms
    of host work follow them. The time grows with the cloudy cells: 0.12 to
-   0.19 s with a haze in every layer, and 0.11 to 0.13 s with those clouds
+   0.19 s with a haze in every layer, and 0.10 to 0.12 s with those clouds
    and Doppler shifts. Those clouds with an opaque deck, without
    starlight, take 0.10 s. With reflected light a call takes 0.10 s
-   (0.14 s with Doppler shifts): the ``'tau=2/3'`` radius the reflected
+   (0.13 s with Doppler shifts): the ``'tau=2/3'`` radius the reflected
    light needs comes from the limb kernels' own walk (below).
 ``'phases'``
    When: ``phase_curve`` with ``slant_sampling=False`` and no clouds,
@@ -155,6 +155,15 @@ the clouds' table at the crossing's wavelengths (the clouds are not Doppler
 shifted, as on the XLA path). The kernels have no gradient for a call with
 clouds: ``sums_ffi`` raises ``TypeError`` under ``jax.grad``, also for a
 gradient in the cloud fields alone.
+
+A block of the sums' kernels holds 128 rays, and 256 with Doppler shifts.
+The partial sums are kept per 128 rays whatever the block's size, so the
+size changes no bit of the result. It was chosen by measurement on the
+production grid: with shifts, blocks of 256 rays take 5 to 13 ms less a
+call than blocks of 128 (clear 84 to 80 ms, Mg2SiO4 clouds 113 to 100 ms),
+384 gain nothing and 512 about half; without shifts 128 is as fast, and the
+adjoint kernel is 15 % slower with 256 and keeps 128. The cause was not
+found.
 
 The same walk gives the ``'tau=2/3'`` radii
 (``Transit3D.limb_emission(radius=True)``): the radius where a limb ray's

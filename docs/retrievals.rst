@@ -635,9 +635,9 @@ in turn in the same process. Four phases take 240 to 250 ms: the phases run
 one after another. A vmap or a ``lax.map`` over four states takes the same
 240 to 250 ms: the kernels run one after another. The JAX path took 1127 ms
 on the columns' own cells. With a gray deck at 0.1 bar a call takes 61 ms,
-and with Doppler shifts (winds and rotation, a ``pad`` of 4) 79 ms; the JAX
+and with Doppler shifts (winds and rotation, a ``pad`` of 4) 75 ms; the JAX
 path took 1402 ms and 2040 ms (medians of 5 calls). With Mg2SiO4 clouds a
-call takes 83 ms (106 ms with Doppler shifts as well), and 97 ms with
+call takes 83 ms (97 ms with Doppler shifts as well), and 97 ms with
 ``starlight`` (1.6 s with the radius on the JAX path); the JAX path took 9 s
 and 22 s.
 

@@ -599,6 +599,36 @@ def test_eager_kernels_count_the_static_shared_memory(limb_case, column_case, mo
         kernel.close()
 
 
+def test_the_limb_sums_do_not_depend_on_the_block_size(monkeypatch):
+    """With Doppler shifts a block of the sums' kernels holds limb_cuda._SHIFT_THREADS rays. A row of the partial
+    sums holds 128 rays whatever the block's size, so the sums of 540 rays keep their bits with blocks of 128, 256
+    and 384 rays (5, 3 and 2 blocks, the last part empty), with clouds and the radius walk too."""
+    rng = np.random.default_rng(11)
+    nt = 90
+    c = _limb_sample(rng, nt=nt)
+    assert c['area2'].size == 540  # one area a ray
+    pad = 2
+    shift = (jnp.asarray(rng.integers(-pad, pad, c['idx'].shape), jnp.int32),
+             jnp.asarray(rng.random(c['idx'].shape), jnp.float32), pad)
+    clouds = (jnp.asarray(rng.uniform(0.0, 3e-3, (2, LIMB_CELLS)), jnp.float32),
+              jnp.asarray(rng.integers(0, 5, (2, LIMB_CELLS)), jnp.int32),
+              jnp.asarray(rng.uniform(0.5, 1.5, (5, NW)), jnp.float32))
+    radius = (np.linspace(1.10e8, 1.00e8, nt), np.full(LIMB_NL, np.pi / LIMB_NL), 0.99e8, 0.99e8)
+    cases = (dict(shift=shift), dict(shift=shift, clouds=clouds), dict(shift=shift, clouds=clouds, radius=radius))
+    got = {}
+    for threads in (128, 256, 384):
+        monkeypatch.setattr(limb_cuda, '_SHIFT_THREADS', threads)
+        got[threads] = [np.asarray(x) for kw in cases for x in np.atleast_2d(_limb_ffi(c, c['tav'], c['wts'], **kw))]
+    for threads in (256, 384):
+        for a, b in zip(got[threads], got[128]):
+            assert _same(a, b), threads
+    # The test can fail: the sums are finite, and they change with one ray's area.
+    sums = got[128][0]
+    assert np.all(np.isfinite(sums)) and np.ptp(sums) > 0
+    less = _limb_ffi({**c, 'area2': c['area2'].at[-1, -1, -1, -1].set(0.0)}, c['tav'], c['wts'], shift=shift)
+    assert not _same(less, sums)
+
+
 @pytest.mark.parametrize('name', ROW_CASES)
 def test_ffi_launches_are_sized_by_the_rows_a_call_uses(name, limb_case):
     """Checks sums_ffi and flux_ffi against the eager kernels on calls that use 4, 722 and all 900 rows of the

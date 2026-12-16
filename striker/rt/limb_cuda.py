@@ -51,8 +51,18 @@ _SHARED_KERNELS = ('limb_partial', 'limb_partial_clouds', 'limb_partial_chord',
 # are summed in float64. More tiles: less memory (4 bytes per group, crossing
 # and row) and more rounding. Fewer than about 300 blocks leave the GPU idle.
 _GROUP_TILES = 128
-# Rays per block of limb_partial.
+# Rays per block of limb_partial and limb_adjoint, a multiple of _SUM_RAYS.
 _THREADS = 128
+# Rays per block of limb_partial with Doppler shifts, a multiple of
+# _SUM_RAYS. Measured (docs/gpu.rst): the sums then take 5 to 10 ms less of
+# 55 than with 128; 384 gains nothing and 512 half of it. Without shifts 128
+# is as fast, and limb_adjoint is 15 % slower with 256. The cause was not
+# found: a block's staged rows take 32 KB of shared memory with shifts
+# against 20 to 22 without.
+_SHIFT_THREADS = 256
+# The kernel file's kSumRays: the rays a row of limb_partial's sums holds,
+# whatever the block's size, so that size changes no sum's order.
+_SUM_RAYS = 128
 _STENCIL_THREADS = 256
 _REDUCE_THREADS = 256
 _INT32_MAX = 2**31 - 1  # the kernels index with int
@@ -465,18 +475,18 @@ class _Launch:
     has_surface: bool = False  # crossings that emit at a given temperature
     n_cloud_slots: int = 0  # cloud slots a crossing has room for
     radius: bool = False  # the call also returns the emitting radius
+    threads: int = _THREADS  # rays per block of the sums' kernels
 
     @property
     def n_slots(self):
         return _MAX_SLOTS if self.pad else _SLOTS
 
-    @property
-    def blocks(self):
-        return -(-self.plan.n_rays // _THREADS)
+    def blocks(self, threads):
+        return -(-self.plan.n_rays // threads)
 
-    def shared_count(self, n_used):
+    def shared_count(self, n_used, threads):
         return (n_used, _cuda.tile_row_bytes(_WAVE, self.pad),
-                _cuda.tile_bytes(0, _WAVE, _THREADS, self.pad))
+                _cuda.tile_bytes(0, _WAVE, threads, self.pad))
 
 
 def _packed(call, layout, cells, shifts, gray_depth, keep, surface_inv=None):
@@ -578,7 +588,10 @@ def _limb_sums(call):
             name = 'limb_partial_clouds'
             operands += (cloud_count, cloud_slot, cloud_table)
             scalars += (call.n_cloud_slots, cloud_table.shape[1])
-        results = (_f64(call.blocks, nw),)
+        threads = call.threads
+        blocks = call.blocks(threads)
+        sum_rows = blocks * (threads // _SUM_RAYS)
+        results = (_f64(sum_rows, nw),)
         nt, n_l2 = r_level.shape[0], 2 * band.shape[0]
         if call.radius:
             # Each ray's optical depth: 4 bytes a ray and wavelength. A
@@ -588,13 +601,13 @@ def _limb_sums(call):
             results += (_f32(n_l2 * nt, nw),)
             scalars += (nt, n_l2)
         partial, *chord = _ffi.launch(
-            mod.fn[name], (tiles, call.blocks), (_THREADS,), operands,
+            mod.fn[name], (tiles, blocks), (threads,), operands,
             results, scalars=scalars, shared_bytes=call.smem,
-            shared_count=call.shared_count(n_used))
+            shared_count=call.shared_count(n_used, threads))
         total, = _ffi.launch(
             mod.fn['limb_reduce'], (-(-nw // _REDUCE_THREADS),),
             (_REDUCE_THREADS,), (partial,), (_f64(nw),),
-            scalars=(call.blocks, nw))
+            scalars=(sum_rows, nw))
         if not call.radius:
             return total
         radius, = _ffi.launch(
@@ -638,13 +651,15 @@ def _limb_sums(call):
         groups = -(-tiles // _GROUP_TILES)
         per = _HEAD_ROWS + call.n_slots
         partial, by_ray = _ffi.launch(
-            mod.fn['limb_adjoint'], (groups, call.blocks), (_THREADS,),
+            mod.fn['limb_adjoint'], (groups, call.blocks(_THREADS)),
+            (_THREADS,),
             (tab, rows, heads, slots, plan.steps, area, pref, x0, b_max,
              jnp.asarray(cotangent, jnp.float64), n_used),
             (_f32(groups, n_steps, per, n_rays), _f64(groups, n_rays)),
             scalars=(n_rays, nw, call.nw_pad, call.max_rows, pad, n_steps,
                      _GROUP_TILES),
-            shared_bytes=call.smem, shared_count=call.shared_count(n_used),
+            shared_bytes=call.smem,
+            shared_count=call.shared_count(n_used, _THREADS),
             zero_outputs=True)
         per_cell = _f64(n_steps, n_rays, _WIDTH)
         (by_what, by_w_temp, by_w_pres, by_shift, by_temp, by_fraction,
@@ -862,9 +877,9 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             The walk then follows every ray to its end and keeps its optical
             depth: 4 bytes per ray and wavelength (nlat x 2 x nt x nw) for
             the call. With a surface the kept depth leaves the surface's
-            out, as tau_radius' does: r_floor is then the surface's radius
-            (gray cannot be given too). The sums' bits do not change. Such a
-            call has no reverse mode (TypeError).
+            out, as Transit3D.tau without a deck does: r_floor is then the
+            surface's radius (gray cannot be given too). The sums' bits do
+            not change. Such a call has no reverse mode (TypeError).
 
     Returns:
         (nw,) float64 sum over the limb rays of I * (projected area) /
@@ -902,7 +917,8 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
         raise ValueError(f'max_table_rows is {max_table_rows}, must be in '
                          f'[1, {n_nodes}] (the table\'s rows)')
     mod, room = _block_room(tab)
-    smem = _cuda.tile_bytes(max_rows, _WAVE, _THREADS, pad)
+    threads = _SHIFT_THREADS if pad else _THREADS
+    smem = _cuda.tile_bytes(max_rows, _WAVE, threads, pad)
     if smem > room:
         raise Unsupported(
             f'{max_rows} table rows need {smem} bytes of shared memory, over '
@@ -1001,7 +1017,8 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             jnp.broadcast_to(r_floor, (nl, 2)).reshape(-1), r_core[None]])
     call = _Launch(mod, plan, n_p, n_nodes, nw, nw_pad, max_rows,
                    gray is not None or surface is not None, pad, smem,
-                   surface is not None, n_cloud_slots, radius is not None)
+                   surface is not None, n_cloud_slots, radius is not None,
+                   threads)
     m, q, w_temp, w_pres, low_shift, temp = cells
     return _limb_sums(call)(what, wsum, w_temp, w_pres, low_shift, temp,
                             fraction, gray_depth, area, cell, m, q, pixel, tab,
