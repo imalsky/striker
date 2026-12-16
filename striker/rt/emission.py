@@ -193,6 +193,9 @@ class Setup:
             self.r_emit, self.limb, self.limb_rays = pending()
 
 
+# The optical depth of a scale height above the grid's top from which
+# emission warns that the top is not transparent.
+_THICK_TOP_TAU = 0.1
 # How Fp/Fs scales the disc-averaged flux (emission's emitting_radius).
 EMITTING_RADII = ('limb', 'tau=2/3', 'transit', 'top')
 # The limb optical depth that defines the 'tau=2/3' emitting radius.
@@ -1076,21 +1079,21 @@ def cell_widths(z):
     return edges[:-1] - edges[1:]
 
 
-def _warn_thick_top(opacity, T, P, z, cols, table):
+def _warn_thick_top(T, P, z, cols, tab):
     """Warns if the atmosphere above the grid's top would not be transparent.
 
     The columns stop at the top level; above it a real atmosphere continues
     for roughly a scale height H more of optical depth kappa(top) H, which
     is missing (emission then sees too little of the top). Checked on up to
-    256 of the visible columns' top cells, at every wavelength.
+    256 of the visible columns' top cells, at every wavelength, in the
+    table's precision.
 
     Args:
-        opacity: The opacity.OpacityTable.
         T: (nlat, nlon, ntau) temperature [K].
         P: (nlat, nlon, ntau) pressure [Pa].
         z: (ntau,) level altitudes [m].
         cols: Visible column indices.
-        table: The table's log10 kappa on the device (Setup.tab[3]).
+        tab: The opacity table on the device (Setup.tab).
     """
     if z.size < 2:
         return
@@ -1101,44 +1104,48 @@ def _warn_thick_top(opacity, T, P, z, cols, table):
     t0, p0, p1 = t0[pick], p0[pick], p1[pick]
     # Scale height at the top, from the top layer.
     h = (z[0] - z[1]) / np.log(np.maximum(p1 / p0, 1.0 + 1e-12))
-    tau = np.asarray(
-        _top_optical_depth(jnp.asarray(t0), jnp.asarray(np.log10(p0)),
-                           jnp.asarray(h),
-                           jnp.asarray(opacity.temperatures, jnp.float64),
-                           jnp.asarray(opacity.pressures_log10, jnp.float64),
-                           table))
-    thick = tau > 0.1
+    # (One copy to the device: each waits for the kernels running there.)
+    cells = jnp.asarray(np.stack([t0, np.log10(p0), np.log10(h)]),
+                        tab[3].dtype)
+    log_tau = np.asarray(
+        _top_log10_optical_depth(cells, tab[0], tab[1], tab[3]), float)
+    thick = log_tau > np.log10(_THICK_TOP_TAU)
     if thick.any():
-        worst = float(tau.max())
+        worst = 10.0**float(log_tau.max())
         log.warn_once(_logger,
                       'emission: above the grid\'s top the atmosphere would '
-                      'still have optical depth up to %.2g (more than 0.1 at '
+                      'still have optical depth up to %.2g (more than %g at '
                       '%d of %d wavelengths), which the columns leave out: '
                       'those wavelengths see too little of the top. Extend '
                       'it upward: atm.extend_top(scale_heights).',
                       worst,
+                      _THICK_TOP_TAU,
                       int(thick.sum()),
-                      tau.size,
+                      log_tau.size,
                       key=('emission thick top', log.magnitude(worst),
                            log.magnitude(int(thick.sum()), 4.0)))
 
 
 @jax.jit
-def _top_optical_depth(t0, log_p0, h, temps, lp_nodes, table):
-    """The largest kappa(top) H over the sampled top cells, per wavelength.
+def _top_log10_optical_depth(cells, temps, lp_nodes, table):
+    """log10 of the largest kappa(top) H over the sampled top cells, per
+    wavelength.
 
     On the device: the table is there already, and in NumPy this took
-    ~0.2 s per emission() call.
+    ~0.2 s per emission() call. In the table's precision and in log10,
+    which float32 holds at any size: in float64 it took 2 to 5 ms of every
+    call on a card with slow float64.
 
     Args:
-        t0, log_p0, h: (ncell,) top cells' temperature [K], log10 pressure
-            and scale height [m].
+        cells: (3, ncell) the top cells' temperature [K], log10 pressure
+            and log10 scale height [m].
         temps, lp_nodes: The table's temperatures [K] and log10 pressures.
         table: (nT, nP, nw) log10 kappa.
 
     Returns:
-        (nw,) optical depth.
+        (nw,) log10 optical depth.
     """
+    t0, log_p0, log_h = cells
 
     def bracket(nodes, x):
         i = jnp.clip(jnp.searchsorted(nodes, x) - 1, 0, nodes.size - 2)
@@ -1150,14 +1157,9 @@ def _top_optical_depth(t0, log_p0, h, temps, lp_nodes, table):
     # Below the table's lowest pressure kappa falls with P, as in the
     # lookups themselves.
     shift = opacity_lookup.low_pressure_log10_shift(lp_nodes, log_p0)
-
-    def corner(ti, pi):
-        return table[ti, pi].astype(jnp.float64)
-
-    lk = ((1 - f) * ((1 - g) * corner(i, k) + g * corner(i, k + 1)) + f *
-          ((1 - g) * corner(i + 1, k) + g * corner(i + 1, k + 1))) + shift[:,
-                                                                          None]
-    return (10.0**lk * h[:, None]).max(axis=0)
+    lk = ((1 - f) * ((1 - g) * table[i, k] + g * table[i, k + 1]) + f *
+          ((1 - g) * table[i + 1, k] + g * table[i + 1, k + 1]))
+    return (lk + (shift + log_h)[:, None]).max(axis=0)
 
 
 def _doppler_edge(opacity, u, v, r_top, rotation_period_days, doppler, wind,
@@ -1616,7 +1618,7 @@ def setup(atmosphere,
                          return_rays=return_columns,
                          table_key=table_key)
     if early is None:
-        _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
+        _warn_thick_top(T, P, z, vis[:nvis], tab)
         pending = None
         r_emit, limb, limb_rays = _r_emit(atmosphere, *limb_arguments,
                                           **limb_keywords)
@@ -1629,7 +1631,7 @@ def setup(atmosphere,
                                    **limb_keywords)
 
         def pending():
-            _warn_thick_top(opacity, T, P, z, vis[:nvis], tab[3])
+            _warn_thick_top(T, P, z, vis[:nvis], tab)
             return limb_result()
 
         r_emit = limb = limb_rays = None

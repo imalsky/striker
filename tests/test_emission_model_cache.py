@@ -146,6 +146,31 @@ def test_thick_top_warning_extrapolates_below_the_table(caplog):
 
 
 @pytest.mark.usefixtures('_fresh_cache')
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_thick_top_check_matches_the_gray_table(atm, dtype):
+    """Checks the optical depth of a scale height above the top against
+    kappa H of the gray table, sigma P / (k T) H, in each precision."""
+    sigma = 8.7e-30
+    opac = ae.opacity_table(sigma, LAM)
+    st = emission_lib.setup(atm, opac, ae.R_STAR, ae.T_STAR, verbose=False,
+                            dtype=dtype)
+    cols = st.vis[:st.nvis]
+    t0 = atm.temperature[:, cols, 0].reshape(-1)
+    p0 = atm.pressure[:, cols, 0].reshape(-1)
+    p1 = atm.pressure[:, cols, 1].reshape(-1)
+    h = (atm.z[0] - atm.z[1]) / np.log(p1 / p0)
+    cells = jnp.asarray(np.stack([t0, np.log10(p0), np.log10(h)]), dtype)
+    got = np.asarray(
+        emission_lib._top_log10_optical_depth(  # pylint: disable=protected-access
+            cells, st.tab[0], st.tab[1], st.tab[3]))
+    want = np.log10(sigma * p0 / (ae.K_B * t0) * h).max()
+    assert got.dtype == dtype and got.shape == LAM.shape
+    # (The table is bilinear in T between nodes 2 K apart: 1e-7.)
+    np.testing.assert_allclose(got, want, atol=2e-5 if dtype == np.float32
+                               else 1e-6, rtol=0)
+
+
+@pytest.mark.usefixtures('_fresh_cache')
 @pytest.mark.parametrize('bad', ['4.88e8', [4.88e8], True])
 def test_r_star_must_be_a_number(atm, bad):
     with pytest.raises(ValueError, match='r_star'):
