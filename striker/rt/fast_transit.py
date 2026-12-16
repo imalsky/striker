@@ -2251,11 +2251,11 @@ class Transit3D:
             reaches 2/3 (rt.emission.tau_radius of these crossings), from
             the CUDA kernels' own walk. The result is then (sums, (nphase,
             nw) float64 radius [m]), or None if the kernels cannot give it:
-            they need kappa_blend 'log' (the blend of their walk), no deck
-            (a hard surface bounds the radius, and the kernels count it as
-            optical depth) and room in the budget for the rays' depths
-            (_chord_fits), besides what limb_cuda.ffi_supported lists. The
-            caller then takes the sums without it.
+            they need kappa_blend 'log' (the blend of their walk) and room
+            in the budget for the rays' depths (_chord_fits), besides what
+            limb_cuda.ffi_supported lists. The caller then takes the sums
+            without it. A deck bounds the radius from below as a hard
+            surface (deck_radii), and its depth is not in the rays'.
 
         Returns:
           (nphase, nw) sum over the limb rays of I * (projected area) /
@@ -2283,8 +2283,7 @@ class Transit3D:
                limb_cuda.ffi_supported(self, return_rays,
                                        arrs['opac']['tab']) and
                not any(isinstance(x, jax.core.Tracer) for x in traced))
-        if radius and not (ffi and deck is None and
-                           self.kappa_blend == 'log'):
+        if radius and not (ffi and self.kappa_blend == 'log'):
             return None
         budget = self.max_memory_gb if max_memory_gb is None else max_memory_gb
         if radius and not self._chord_fits(budget):
@@ -2342,8 +2341,10 @@ class Transit3D:
         # (see __init__).
         table = self._table_backed(pre)
         if radius:
-            return self._limb_ffi_sums(arrs, pre, phases, None, None,
-                                       pref_all, x0_all, cp, radius=True)
+            floors = None if z_deck is None else self.deck_radii(z_deck)
+            return self._limb_ffi_sums(arrs, pre, phases, deck_rel, deck_geo,
+                                       pref_all, x0_all, cp, radius=True,
+                                       floors=floors)
         if table and limb_cuda.supported(self, clouds, deck, return_rays,
                                          arrs['opac']['tab']):
             # The CUDA kernels (limb_cuda), one call per phase.
@@ -2401,7 +2402,7 @@ class Transit3D:
         return total, np.concatenate(rays, axis=-1)[..., :self.nw], geo['area']
 
     def _limb_ffi_sums(self, arrs, pre, phases, deck_rel, deck_geo, pref, x0,
-                       cp=None, radius=False):
+                       cp=None, radius=False, floors=None):
         """limb_emission's sums by limb_cuda.sums_ffi, with Doppler shifts,
         an opaque deck's surface and the clouds' extinction.
 
@@ -2414,6 +2415,7 @@ class Transit3D:
           cp: None, or cloud_pairs of the call's clouds.
           radius: Also give the (nphase, nw) float64 radius where the
             rays' optical depth reaches 2/3 (limb_emission's radius).
+          floors: With radius and a deck, deck_radii() of the deck's top.
 
         Returns:
           (nphase, nw) float64 limb sums (with radius, a tuple of them and
@@ -2425,10 +2427,12 @@ class Transit3D:
         tab = arrs['opac']['tab']
         chord = None
         if radius:
-            # Without a deck the core bounds the radius from below.
+            # The core bounds the radius from below, or the deck's top.
+            core = jnp.asarray(self.r_planet, jnp.float64)
             chord = (jnp.asarray(self.r_planet + self.alt),
-                     jnp.asarray(latitude_band_widths(self.lat)),
-                     jnp.asarray(self.r_planet))
+                     jnp.asarray(latitude_band_widths(self.lat)), core,
+                     jnp.broadcast_to(core, (len(phases), self.nlat, 2))
+                     if floors is None else jnp.asarray(floors))
         try:
             rows = limb_cuda.row_limit(tab, self.pad)
             if self._limb_ffi_jit is None:
@@ -2522,6 +2526,24 @@ class Transit3D:
         self._limb_cuda = (layout, kernels)
         weakref.finalize(self, limb_cuda.release, kernels)
         return kernels
+
+    def deck_radii(self, z_deck):
+        """The radius of an opaque deck's top at each phase's limb centres.
+
+        Args:
+          z_deck: (nlat, nlon) deck_top_altitude().
+
+        Returns:
+          (nphase, nlat, 2 [east, west limb]) radius [m].
+        """
+        z_deck = np.asarray(z_deck, float)
+        out = np.zeros((len(self.phases), self.nlat, 2))
+        for q, ph in enumerate(self.phases):
+            for limb, centre in enumerate(limb_centers(ph)):
+                c0, c1, f = lon_bracket(self.lon, centre)
+                out[q, :, limb] = self.r_planet + (1 - f) * z_deck[:, c0] + (
+                    f * z_deck[:, c1])
+        return out
 
     def _limb_areas(self, P, deck, z_deck=None):
         """Each phase's limb-ray areas, split at an opaque deck.
@@ -3038,8 +3060,9 @@ def _limb_ffi_phases(tab, prep, tav, pref, x0, phases, deck_rel, deck_geo,
       cp: None, or Transit3D.cloud_pairs of the call's clouds: (fields
         (ncloud, nlat, A) [1/m], bins, ext (ncloud, nbin, >= nw)).
       chord: None, or (r_level (nt,) [m], band (nlat,) [rad], r_planet
-        [m]), to also return the radius where the rays' optical depth
-        reaches 2/3 (sums_ffi's radius, bounded below by r_planet).
+        [m], floors (nphase, nlat, 2) [m]), to also return the radius where
+        the rays' optical depth reaches 2/3 (sums_ffi's radius, taken as
+        r_planet where no ray reaches it and bounded below by the floors).
       first: (nf, nt + 1) bool numpy array, which crossings are ray r's.
       nl, nt: Latitudes and levels.
       pad: The table's Doppler padding [pixels].
@@ -3059,7 +3082,7 @@ def _limb_ffi_phases(tab, prep, tav, pref, x0, phases, deck_rel, deck_geo,
         clouds = (fields.astype(jnp.float32), first_row + bins,
                   ext.astype(jnp.float32).reshape(-1, ext.shape[2]))
     out = []
-    for idx, wts, area2, shift in phases:
+    for q, (idx, wts, area2, shift) in enumerate(phases):
         surface = None
         if deck_rel is not None:
             surface = limb_surface(deck_rel, deck_geo, idx, wts,
@@ -3072,7 +3095,7 @@ def _limb_ffi_phases(tab, prep, tav, pref, x0, phases, deck_rel, deck_geo,
                                first, max_table_rows=max_table_rows,
                                shift=shift, surface=surface, clouds=clouds,
                                radius=None if chord is None else
-                               (*chord, chord[2])))
+                               (*chord[:3], chord[3][q])))
     if chord is None:
         return jnp.stack(out)
     return jnp.stack([o[0] for o in out]), jnp.stack([o[1] for o in out])

@@ -219,10 +219,13 @@ struct CloudSlots {
 // complete then goes on to its end, adding optical depths only: the sums' bits are those without kChord. n_l2 is
 // the count of l2 and nt that of levels; with nt odd the middle pair's second ray is its first's copy (of weight
 // 0 in a model's layout) and writes nothing.
+// kBare (with kChord): the kept optical depth leaves out the heads' gray depths, which are then a hard surface's
+// (an opaque deck): rt.emission.tau_radius takes the gas's and the clouds' depths and bounds the radius by the
+// surface's own. The sums keep the gray depths.
 // chord is not written if n_used[0] is over max_rows.
 // Three ordered steps: stage the used table rows, walk each ray's crossings, then sum over the block.
 // size-limit-ok: one kernel's body; split, its steps would share the tile and the per-lane sums by pointer.
-template <bool kClouds, bool kChord>
+template <bool kClouds, bool kChord, bool kBare>
 __device__ __forceinline__ void limb_block(const float* __restrict__ table, const int* __restrict__ list,
                                            const int4* __restrict__ heads, const int2* __restrict__ slots,
                                            const int* __restrict__ steps, const double* __restrict__ area,
@@ -259,8 +262,9 @@ __device__ __forceinline__ void limb_block(const float* __restrict__ table, cons
   const int g = blockIdx.y * blockDim.x + tid;
   const bool live = g < n_rays;
   float sum[kWave], tau[kWave];
+  float bare[kWave];  // kBare: the ray's optical depth without the heads' gray depths
 #pragma unroll
-  for (int j = 0; j < kWave; ++j) sum[j] = tau[j] = 0.0f;
+  for (int j = 0; j < kWave; ++j) sum[j] = tau[j] = bare[j] = 0.0f;
   // The ray's later terms are each at most b_max x its transmission now (tau only grows; b_max bounds B over the
   // call's crossings, with margin). Once that is under a quarter of its sum's ulp (sum x 2^-26), or 0, at all of the
   // lane's wavelengths, adding them cannot change the float32 sum: the ray's remaining crossings are skipped. An
@@ -284,6 +288,11 @@ __device__ __forceinline__ void limb_block(const float* __restrict__ table, cons
     const float off = __int_as_float(head.x);
     const float inv_t = __int_as_float(head.y);
     const float gray = __int_as_float(head.w);  // 0 without a gray cloud: the sum below is then the gas's bits
+    float thin[kWave];  // kBare: the crossing's optical depth without the gray one
+    if (kBare) {
+#pragma unroll
+      for (int j = 0; j < kWave; ++j) thin[j] = expf(mix[j] + off);
+    }
     if (kClouds) {
       // mix becomes the crossing's optical depth: the gas's and the gray one, then each cloud slot's.
 #pragma unroll
@@ -296,9 +305,18 @@ __device__ __forceinline__ void limb_block(const float* __restrict__ table, cons
         const float* row = cloud.table + static_cast<long long>(slot.x) * nw_cloud;
 #pragma unroll
         for (int j = 0; j < kWave; ++j) mix[j] += w * row[min(lam0 + j, nw - 1)];
+        if (kBare) {
+#pragma unroll
+          for (int j = 0; j < kWave; ++j) thin[j] += w * row[min(lam0 + j, nw - 1)];
+        }
       }
     }
+    if (kBare) {
+#pragma unroll
+      for (int j = 0; j < kWave; ++j) bare[j] += thin[j] > kDtauMax ? kDtauMax : thin[j];
+    }
     if (kChord && emitted) {
+      if (kBare) continue;  // the kept depth is bare's: tau has no reader left
 #pragma unroll
       for (int j = 0; j < kWave; ++j) {
         const float raw = kClouds ? mix[j] : expf(mix[j] + off) + gray;
@@ -337,7 +355,7 @@ __device__ __forceinline__ void limb_block(const float* __restrict__ table, cons
       float* out = chord + (static_cast<long long>(l2) * nt + level) * nw + lam0;
 #pragma unroll
       for (int j = 0; j < kWave; ++j) {
-        if (lam0 + j < nw) out[j] = tau[j];
+        if (lam0 + j < nw) out[j] = kBare ? bare[j] : tau[j];
       }
     }
   }
@@ -372,9 +390,9 @@ extern "C" __global__ void limb_partial(const float* __restrict__ table, const i
                                         int pad) {
   extern __shared__ float smem[];
   __shared__ float pref[kWave], x0[kWave], b_max[kWave];
-  limb_block<false, false>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr,
-                           CloudSlots{}, partial, nullptr, n_rays, nw, nw_pad, max_rows, pad, 0, 0, 0, 0, smem, pref,
-                           x0, b_max);
+  limb_block<false, false, false>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr,
+                                  CloudSlots{}, partial, nullptr, n_rays, nw, nw_pad, max_rows, pad, 0, 0, 0, 0, smem,
+                                  pref, x0, b_max);
 }
 
 // As limb_partial, and chord keeps each ray's optical depth (limb_block's kChord): [n_l2 * nt, nw].
@@ -387,9 +405,9 @@ extern "C" __global__ void limb_partial_chord(const float* __restrict__ table, c
                                               int nw, int nw_pad, int max_rows, int pad, int nt, int n_l2) {
   extern __shared__ float smem[];
   __shared__ float pref[kWave], x0[kWave], b_max[kWave];
-  limb_block<false, true>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr,
-                          CloudSlots{}, partial, chord, n_rays, nw, nw_pad, max_rows, pad, 0, 0, nt, n_l2, smem, pref,
-                          x0, b_max);
+  limb_block<false, true, false>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr,
+                                 CloudSlots{}, partial, chord, n_rays, nw, nw_pad, max_rows, pad, 0, 0, nt, n_l2, smem,
+                                 pref, x0, b_max);
 }
 
 // The limb's sums with clouds: as limb_partial, and each crossing adds its cloud slots (see CloudSlots).
@@ -405,9 +423,9 @@ extern "C" __global__ void limb_partial_clouds(const float* __restrict__ table, 
                                                int max_rows, int pad, int n_cloud_slots, int nw_cloud) {
   extern __shared__ float smem[];
   __shared__ float pref[kWave], x0[kWave], b_max[kWave];
-  limb_block<true, false>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr, cloud,
-                          partial, nullptr, n_rays, nw, nw_pad, max_rows, pad, n_cloud_slots, nw_cloud, 0, 0, smem,
-                          pref, x0, b_max);
+  limb_block<true, false, false>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr,
+                                 cloud, partial, nullptr, n_rays, nw, nw_pad, max_rows, pad, n_cloud_slots, nw_cloud,
+                                 0, 0, smem, pref, x0, b_max);
 }
 
 // As limb_partial_clouds, and chord keeps each ray's optical depth (limb_block's kChord): [n_l2 * nt, nw].
@@ -423,9 +441,42 @@ extern "C" __global__ void limb_partial_clouds_chord(const float* __restrict__ t
                                                      int n_cloud_slots, int nw_cloud, int nt, int n_l2) {
   extern __shared__ float smem[];
   __shared__ float pref[kWave], x0[kWave], b_max[kWave];
-  limb_block<true, true>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr, cloud,
-                         partial, chord, n_rays, nw, nw_pad, max_rows, pad, n_cloud_slots, nw_cloud, nt, n_l2, smem,
-                         pref, x0, b_max);
+  limb_block<true, true, false>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr, cloud,
+                                partial, chord, n_rays, nw, nw_pad, max_rows, pad, n_cloud_slots, nw_cloud, nt, n_l2,
+                                smem, pref, x0, b_max);
+}
+
+// As limb_partial_chord, and chord leaves out the heads' gray depths (limb_block's kBare).
+extern "C" __global__ void limb_partial_bare(const float* __restrict__ table, const int* __restrict__ list,
+                                             const int4* __restrict__ heads, const int2* __restrict__ slots,
+                                             const int* __restrict__ steps, const double* __restrict__ area,
+                                             const float* __restrict__ pref_all, const float* __restrict__ x0_all,
+                                             const float* __restrict__ b_max_all, const int* __restrict__ n_used_ptr,
+                                             double* __restrict__ partial, float* __restrict__ chord, int n_rays,
+                                             int nw, int nw_pad, int max_rows, int pad, int nt, int n_l2) {
+  extern __shared__ float smem[];
+  __shared__ float pref[kWave], x0[kWave], b_max[kWave];
+  limb_block<false, true, true>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr,
+                                CloudSlots{}, partial, chord, n_rays, nw, nw_pad, max_rows, pad, 0, 0, nt, n_l2, smem,
+                                pref, x0, b_max);
+}
+
+// As limb_partial_clouds_chord, and chord leaves out the heads' gray depths (limb_block's kBare).
+extern "C" __global__ void limb_partial_clouds_bare(const float* __restrict__ table, const int* __restrict__ list,
+                                                    const int4* __restrict__ heads, const int2* __restrict__ slots,
+                                                    const int* __restrict__ steps, const double* __restrict__ area,
+                                                    const float* __restrict__ pref_all,
+                                                    const float* __restrict__ x0_all,
+                                                    const float* __restrict__ b_max_all,
+                                                    const int* __restrict__ n_used_ptr, CloudSlots cloud,
+                                                    double* __restrict__ partial, float* __restrict__ chord,
+                                                    int n_rays, int nw, int nw_pad, int max_rows, int pad,
+                                                    int n_cloud_slots, int nw_cloud, int nt, int n_l2) {
+  extern __shared__ float smem[];
+  __shared__ float pref[kWave], x0[kWave], b_max[kWave];
+  limb_block<true, true, true>(table, list, heads, slots, steps, area, pref_all, x0_all, b_max_all, n_used_ptr, cloud,
+                               partial, chord, n_rays, nw, nw_pad, max_rows, pad, n_cloud_slots, nw_cloud, nt, n_l2,
+                               smem, pref, x0, b_max);
 }
 
 // radius[lam] = the radius where the limb rays' optical depth reaches kTauEmit [m], as rt.emission.tau_radius forms

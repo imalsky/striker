@@ -904,14 +904,7 @@ def _radii_of_model(model, atmosphere, clouds, method, r_planet, r_star, nw,
     # below: its top at the limb centres, (q, l, limb).
     r_deck = r_planet
     if info.get('deck') is not None:
-        z_deck = np.asarray(m.deck_top_altitude(P, info['deck']))
-        r_deck = np.zeros((len(m.phases), m.nlat, 2))
-        for q, ph in enumerate(m.phases):
-            for limb, centre in enumerate(fast_transit.limb_centers(ph)):
-                c0, c1, f = fast_transit.lon_bracket(m.lon, centre)
-                r_deck[q, :, limb] = r_planet + (1 - f) * z_deck[:, c0] + (
-                    f * z_deck[:, c1])
-        r_deck = r_deck[..., None]
+        r_deck = m.deck_radii(m.deck_top_altitude(P, info['deck']))[..., None]
     winds = (args[2], args[3]) if m.doppler else (None, None)
     # Compiled once per model (kept on it; it refers to the Transit3D only
     # through a weak proxy, so it makes no reference cycle).

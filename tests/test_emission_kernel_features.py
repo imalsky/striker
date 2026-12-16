@@ -189,8 +189,13 @@ RADII_CASES = {
     'clouds': dict(clouds=CLOUDS),
     'doppler and clouds': dict(clouds=CLOUDS, doppler_kw=dict(
         rotation_period_days=PERIOD_DAYS, wind=True, rotation=True)),
-    # A deck high enough to bound the radii between the lines.
+    # A deck high enough to bound the radii between the lines. Its top's
+    # altitude changes from column to column, so rays above its top at the
+    # limb's centre cross it elsewhere.
     'deck': dict(clouds=[clouds.gray_deck(1e-3)]),
+    'deck, doppler and clouds': dict(
+        clouds=CLOUDS + [clouds.gray_deck(1e-3)], doppler_kw=dict(
+            rotation_period_days=PERIOD_DAYS, wind=True, rotation=True)),
 }
 
 
@@ -201,8 +206,8 @@ def test_the_limb_walk_gives_the_radii_of_optical_depth_two_thirds(
     """The 'tau=2/3' radii from the limb kernels' walk equal the
     transmission model's (tau_radius of Transit3D.tau), with clouds and
     with Doppler shifts, and the limb sums are those of a call without
-    the radii. With an opaque deck, a hard surface the walk counts as
-    optical depth, the transmission model gives them."""
+    the radii. An opaque deck is a hard surface: it bounds the radii, and
+    its depth is in the sums but not in the rays' kept depths."""
     atm, opac = _atmosphere(), _table()
     kw = dict(RADII_CASES[case])
     cloud_list = kw.pop('clouds', None)
@@ -220,12 +225,11 @@ def test_the_limb_walk_gives_the_radii_of_optical_depth_two_thirds(
 
     monkeypatch.setattr(emission, '_radii_of_model', spy)
     radii, limb = geometry()
-    assert bool(calls) == (case == 'deck')
     if method == 'limb':
         np.testing.assert_array_equal(limb, geometry(need_radii=False)[1])
     else:
         assert limb is None
-    assert not calls or case == 'deck'
+    assert not calls
     monkeypatch.setattr(limb_cuda, 'ffi_supported', lambda *args: False)
     want = geometry()[0]
     assert calls

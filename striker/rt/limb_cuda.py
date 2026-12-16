@@ -28,7 +28,8 @@ __all__ = ['supported', 'ffi_supported', 'LimbKernel', 'sums_ffi', 'row_limit',
 _SOURCE = _cuda.KERNELS / 'limb_emission.cu'
 _NAMES = ('limb_stencils', 'limb_compact', 'limb_pack', 'limb_partial',
           'limb_partial_clouds', 'limb_partial_chord',
-          'limb_partial_clouds_chord', 'limb_chord_radius', 'limb_reduce',
+          'limb_partial_clouds_chord', 'limb_partial_bare',
+          'limb_partial_clouds_bare', 'limb_chord_radius', 'limb_reduce',
           'limb_adjoint', 'limb_adjoint_cells')
 # The kernel file's kWidth, kSlots, kMaxSlots (the slots with Doppler shifts)
 # and kWave.
@@ -579,8 +580,10 @@ def _limb_sums(call):
         results = (_f64(call.blocks, nw),)
         nt, n_l2 = r_level.shape[0], 2 * band.shape[0]
         if call.radius:
-            # Each ray's optical depth: 4 bytes a ray and wavelength.
-            name += '_chord'
+            # Each ray's optical depth: 4 bytes a ray and wavelength. A
+            # surface's depth is left out of it: the radius' floor is the
+            # surface.
+            name += '_bare' if call.has_surface else '_chord'
             results += (_f32(n_l2 * nt, nw),)
             scalars += (nt, n_l2)
         partial, *chord = _ffi.launch(
@@ -857,8 +860,10 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
             bounds each latitude and limb from below [m] (tau_radius' r_deck).
             The walk then follows every ray to its end and keeps its optical
             depth: 4 bytes per ray and wavelength (nlat x 2 x nt x nw) for
-            the call. The sums' bits do not change. Such a call has no
-            reverse mode (TypeError).
+            the call. With a surface the kept depth leaves the surface's
+            out, as tau_radius' does: r_floor is then the surface's radius
+            (gray cannot be given too). The sums' bits do not change. Such a
+            call has no reverse mode (TypeError).
 
     Returns:
         (nw,) float64 sum over the limb rays of I * (projected area) /
@@ -976,6 +981,11 @@ def sums_ffi(tab, prep, tav, pref, x0, idx, wts, area2, first, *,
     # (Not read without radius.)
     r_level = band = floor = jnp.zeros(1, jnp.float64)
     if radius is not None:
+        if gray is not None and surface is not None:
+            raise ValueError(
+                'radius with both gray and surface: the kept optical depth '
+                'leaves out the crossings\' gray depths with a surface, and '
+                'would lose the gray cloud\'s; give one of the two')
         nt = first.shape[1] - 1
         r_level, band, r_core, r_floor = (jnp.asarray(x, jnp.float64)
                                           for x in radius)
