@@ -217,7 +217,8 @@ struct CloudSlots {
 // kChord: the ray's whole optical depth is kept too, chord[(l2 * nt + level), lam], l2 = latitude x 2 + limb and
 // level counted from the top (fast_transit.ray_sums' order), for limb_chord_radius. A ray whose emission is
 // complete then goes on to its end, adding optical depths only: the sums' bits are those without kChord. n_l2 is
-// the count of l2 and nt that of levels; with nt odd the middle pair's second ray is empty and writes nothing.
+// the count of l2 and nt that of levels; with nt odd the middle pair's second ray is its first's copy (of weight
+// 0 in a model's layout) and writes nothing.
 // chord is not written if n_used[0] is over max_rows.
 // Three ordered steps: stage the used table rows, walk each ray's crossings, then sum over the block.
 // size-limit-ok: one kernel's body; split, its steps would share the tile and the per-lane sums by pointer.

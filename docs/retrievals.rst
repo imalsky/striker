@@ -592,10 +592,16 @@ With ``starlight`` the radius of the reflected light (the chords' optical
 depth of 2/3) comes from the limb kernel's own walk. Each ray is then
 followed to its end, past the point where its emission is complete, and its
 optical depth is kept: 4 bytes per ray and wavelength of a phase (0.73 GB on
-a 48 x 96 x 60 grid with 31783 wavelengths), freed after each phase. A
-second kernel reduces them to the radius as ``rt.emission.tau_radius`` does.
-The limb's sums keep their bits. On the production grid the radius is within
-5e-9 of the JAX path's, with and without Doppler shifts.
+a 48 x 96 x 60 grid with 31783 wavelengths), freed after each phase. That is
+per state: a ``vmap`` over several states holds as many at once, and no
+memory budget of the model counts them. A second kernel reduces them to the
+radius as ``rt.emission.tau_radius`` does. The limb's sums keep their bits.
+On the production grid the reflected light is within 4e-9 of its peak of
+that with the JAX path's radius, with and without Doppler shifts; the radius
+this implies is within 5e-9 where the reflected light is over 1e-6 of its
+peak. The two paths can differ by more only where the ray above the 2/3
+level has an optical depth that underflows float32 (``tau_radius`` takes a
+depth of exactly 0 on its linear branch) or a crossing's depth overflows it.
 
 Every derivative stays on the JAX path. The kernels have none with clouds,
 so a gradient is the JAX path's, recomputed then: it costs what it does

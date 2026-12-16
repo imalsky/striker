@@ -299,22 +299,35 @@ def test_a_doppler_shift_reads_the_table_at_its_pixels(limb_case, column_case):
                     shift=(shift[0][..., :-1], shift[1][..., :-1], pad))
 
 
-def _chord_radius(c, r_level, band, r_core, r_floor, gray=None):
+def _chord_radius(c, r_level, band, r_core, r_floor, gray=None, clouds=None, shift=None):
     """rt.emission.tau_radius of the rays' optical depths, formed in float64 numpy from the case's crossings: a
     crossing's gas depth is its path length times the weighted geometric mean of its cells' kappa (the table's
-    bilinear log10 kappa and the cells' ln shifts), and a gray kappa adds its sum over the cells' paths."""
-    m, w_temp, q, w_pres, shift = (np.asarray(x) for x in c['prep'])
-    tab = np.asarray(c['tab'], float)[..., :NW]
+    bilinear log10 kappa and the cells' ln shifts; with shift, each cell's ln kappa blended between two pixels
+    of the padded table), a gray kappa adds its sum over the cells' paths, and clouds add field x their table's
+    row, unshifted."""
+    m, w_temp, q, w_pres, low = (np.asarray(x) for x in c['prep'])
+    tab = np.asarray(c['tab'], float)
     wt, wp = w_temp.astype(float)[:, None], w_pres.astype(float)[:, None]
     log_kappa = ((1 - wt) * (1 - wp) * tab[m, q] + wt * (1 - wp) * tab[m + 1, q] + (1 - wt) * wp * tab[m, q + 1] +
                  wt * wp * tab[m + 1, q + 1])
-    ln_kappa = np.log(10.0) * log_kappa + shift.astype(float)[:, None]
+    ln_kappa = np.log(10.0) * log_kappa + low.astype(float)[:, None]
     idx, wts = np.asarray(c['idx']), np.asarray(c['wts'], float)
+    if shift is None:
+        of_cells = ln_kappa[idx][..., :NW]
+    else:
+        pixel, fraction, pad = shift
+        at = np.arange(NW) + pad + np.asarray(pixel)[..., None]
+        weight = np.asarray(fraction, float)[..., None]
+        of_cells = (1 - weight) * ln_kappa[idx[..., None], at] + weight * ln_kappa[idx[..., None], at + 1]
     path = wts.sum(1)
-    mean = np.einsum('rc,rcn->rn', wts / np.where(path > 0, path, 1.0)[:, None], ln_kappa[idx])
+    mean = np.einsum('rc,rcn->rn', wts / np.where(path > 0, path, 1.0)[:, None], of_cells)
     dtau = np.where(path[:, None] > 0, np.exp(mean) * path[:, None], 0.0)
     if gray is not None:
         dtau = dtau + np.einsum('rc,rc->r', wts, np.asarray(gray, float)[idx])[:, None]
+    if clouds is not None:
+        field, row, table = (np.asarray(x) for x in clouds)
+        kappa = np.einsum('sc,scn->cn', field.astype(float), table.astype(float)[row][..., :NW])
+        dtau = dtau + np.einsum('rc,rcn->rn', wts, kappa[idx])
     nt = c['first'].shape[1] - 1
     tau = fast_transit.ray_sums(jnp.asarray(dtau), c['first'], LIMB_NL).reshape(1, LIMB_NL, 2, nt, NW)
     r_floor = jnp.broadcast_to(jnp.asarray(r_floor, jnp.float64), (LIMB_NL, 2))[None, :, :, None]
@@ -327,7 +340,8 @@ def test_the_limb_walk_gives_the_radius_of_optical_depth_two_thirds(nt):
     float64 numpy reference: with an even and an odd count of levels (the middle pair's second ray is then empty),
     a floor per latitude and limb, a gray kappa, opaque lower levels (the paths of each pair's second ray 1e3
     times longer: its emission is complete at its first crossings, its whole depth is still summed, and it is the
-    ray under the 2/3 level), a thin table (no ray reaches 2/3:
+    ray under the 2/3 level), those with clouds, with Doppler shifts and with both, a thin table (no ray reaches
+    2/3:
     the core, or the floor above it) and a table over the row budget (NaN). The sums keep the bits of a call
     without the radius, whose walk stops where a ray is opaque; such a call has no reverse mode."""
     rng = np.random.default_rng(3)
@@ -358,6 +372,23 @@ def test_the_limb_walk_gives_the_radius_of_optical_depth_two_thirds(nt):
     sums, got = _limb_ffi(deep, c['tav'], deep['wts'], radius=(*arguments, r_core))
     assert _same(sums, _limb_ffi(deep, c['tav'], deep['wts']))
     np.testing.assert_allclose(got, _chord_radius(deep, *arguments, r_core), rtol=rtol)
+    pad = 2
+    shift = (jnp.asarray(rng.integers(-pad, pad, c['idx'].shape), jnp.int32),
+             jnp.asarray(rng.random(c['idx'].shape), jnp.float32), pad)
+    # Clouds that are most of the lower rays' depth, on a gas 1e3 times thinner: lost after the emission is
+    # complete, they would move the radius.
+    clouds = (jnp.asarray(rng.uniform(0.0, 3e-3, (2, LIMB_CELLS)), jnp.float32),
+              jnp.asarray(rng.integers(0, 5, (2, LIMB_CELLS)), jnp.int32),
+              jnp.asarray(rng.uniform(0.5, 1.5, (5, NW)), jnp.float32))
+    cloudy = {**deep, 'tab': deep['tab'] - 3.0}
+    for case, extra in ((cloudy, dict(clouds=clouds)), (deep, dict(shift=shift)),
+                        (cloudy, dict(clouds=clouds, shift=shift))):
+        sums, got = _limb_ffi(case, c['tav'], deep['wts'], radius=(*arguments, r_core), **extra)
+        assert _same(sums, _limb_ffi(case, c['tav'], deep['wts'], **extra)), list(extra)
+        want = _chord_radius(case, *arguments, r_core, **extra)
+        np.testing.assert_allclose(got, want, rtol=rtol, err_msg=str(list(extra)))
+        # The test can fail: the clouds and the shifts each move the radius by far more than the tolerance.
+        assert np.abs(want / _chord_radius(case, *arguments, r_core) - 1).max() > 1e3 * rtol, list(extra)
     thin = {**c, 'tab': c['tab'] - 9.0}
     _, got = _limb_ffi(thin, c['tav'], c['wts'], radius=(*arguments, 0.0))
     np.testing.assert_allclose(got, r_core, rtol=1e-15)

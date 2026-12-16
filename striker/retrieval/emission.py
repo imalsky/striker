@@ -89,7 +89,8 @@ class Emission3D:
     scattering kernels, rt.scatter_cuda), not in solve_dtype, and the
     radius of the reflected light comes from the limb kernels' walk, which
     then keeps every ray's optical depth (4 bytes per ray and wavelength
-    of a phase). A call with abundances takes the JAX path. If a
+    of a phase, for each state of a vmap). A call with abundances takes
+    the JAX path. If a
     float32 TableOpacity on a GPU cannot use the kernels (no NVRTC, no C++
     compiler for the launcher, or a table-row budget that does not fit a
     block's shared memory), the model logs why once and runs the JAX path.
