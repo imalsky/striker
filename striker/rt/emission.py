@@ -2822,6 +2822,10 @@ class _Early:
         """
         started, last = self._columns, self._last
         self._columns = None
+        if (started is None and launch is not None and launch.has_clouds and
+                self._clouds_follow_temperature):
+            # start() starts no such columns: nothing to take or to keep.
+            return None
         objects = ('P', 'dl', 'tab', 'weight', 'vis', 'ray')
         values = ('nvis', 'solid', 'dtype')
         # (The same object first: solid is a device scalar, and comparing
