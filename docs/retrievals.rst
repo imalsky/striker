@@ -641,7 +641,7 @@ and with Doppler shifts (winds and rotation, a ``pad`` of 4) 75 ms; the JAX
 path took 1402 ms and 2040 ms (medians of 5 calls). With Mg2SiO4 clouds a
 call takes 83 ms (97 ms with Doppler shifts as well), and 97 ms with
 ``starlight`` (1.6 s with the radius on the JAX path); the JAX path took 11 s
-and 22 s.
+and 21 s.
 
 Agreement with the forward code
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
