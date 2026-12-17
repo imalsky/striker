@@ -198,9 +198,11 @@ def flux_ffi(bracket, dl, temperature, tab, weight, real, solid, clouds,
     raises.
 
     Args:
-        bracket, dl, temperature, tab, weight, real, solid, max_table_rows,
-            shift: As column_cuda.flux_ffi takes them (temperature is its
-            temperature_solve). The clouds are not Doppler shifted.
+        bracket, dl, temperature, tab, weight, real, solid: As
+            column_cuda.flux_ffi takes them (temperature is its
+            temperature_solve).
+        max_table_rows, shift: As column_cuda.flux_ffi takes them. The
+            clouds are not Doppler shifted.
         clouds: (fields, bins, albedo_scale, asymmetry_scale), each
             (ncloud, ..., ntau) on the cells: a CloudArrays' spatial arrays.
         tables: The clouds' CloudTables (cloud_tables).

@@ -20,6 +20,7 @@ opacity lookups and file readers (striker.opacity), and shared helpers
    column_cuda
    column_kernel
    limb_cuda
+   scatter_cuda
    _ffi
    _cuda
    lookup
