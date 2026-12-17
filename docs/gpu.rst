@@ -100,11 +100,12 @@ solve, and ``phase_curve`` adds a third:
    wavelengths, an RTX 6000 Ada, idle cores) a call takes 0.08 s with
    Doppler shifts, with or without an opaque deck, and 0.06 s with the deck
    alone, against 0.065 s clear. The ``'point'`` kernel and the XLA limb took
-   3.0 s and 8.0 s. The columns with clouds that scatter start the same
+   2.5 s with Doppler shifts and 7.3 s with the deck. The columns with
+   clouds that scatter start the same
    way, unless the clouds follow the temperature (a cloud given as a
    function of T): such columns start after the setup. With Mg2SiO4 clouds
    a call takes 0.08 s on the day side and 0.10 s on the night side, where
-   more columns are cloudy, against 9.5 s on the float64 ``'point'``
+   more columns are cloudy, against about 9 s on the float64 ``'point'``
    kernel (calls in a row, as a retrieval makes them: the card slows after
    about 0.1 s of work without a pause). Such a call is bound by the GPU:
    the scattering kernel and the limb's run one after the other, and 2 ms
@@ -222,8 +223,9 @@ Requirements
   ``Emission3D`` uses the JAX path.
 - ``g++`` on ``PATH``, only for the kernels that run inside ``jax.jit`` and
   ``jax.vmap`` as XLA custom calls. ``Emission3D`` uses them, and forward
-  ``emission()`` with Doppler shifts or clouds. A clear forward call does
-  not.
+  ``emission()`` with Doppler shifts, clouds, or the ``'tau=2/3'`` radii
+  (also those of the reflected light). A clear forward call without these
+  does not.
 
 At first use of those kernels, striker compiles a small launcher
 (``striker/rt/kernels/ffi_launch.cc``) against the FFI headers of the
@@ -258,7 +260,8 @@ Forward emission:
   hold at most 1488 rows without Doppler (the limb kernels 1487), 1011 with
   a padding of 4 pixels and 766 with 8. The padding grows with the
   resolution, so the limit falls: about 310 rows at R = 10⁶ with winds of
-  8 km/s (a padding of 32). A call that uses more, or a launcher that cannot be built, falls
+  8 km/s (a padding of 32). A call that uses more, or a launcher that
+  cannot be built, falls
   to the ``'point'`` kernel and the XLA limb with the same kind of warning,
   which names the padding. A table with many temperature nodes inside the
   atmosphere's range can reach that limit.

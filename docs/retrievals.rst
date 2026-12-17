@@ -388,7 +388,7 @@ sample's temperature. It calls the cloud functions of the forward code:
   ``dtype=np.float64`` for a float64 provider. Both models look the clouds up
   in the provider's precision, so they refuse clouds in another dtype, with an
   error that names both. The disc of ``Emission3D`` solves in float64 with
-  clouds, whatever ``dtype``.
+  clouds, whatever ``dtype``, on the JAX path (the kernels solve in float32).
 - Build it once with the Mie table directory, the native pressures [Pa],
   ``molef`` (finite and non-negative, not all 0), the settings ``mtlx``,
   ``aerosol_layers``, ``met_x_solar`` and ``gas_constant``, and the model's
@@ -474,7 +474,8 @@ memory of the compiled program. With Doppler shifts, the 2 ``pad`` padding
 pixels of a batch count against the budget. With clouds on a GPU, the arrays
 of the disc's float64 solve count too, so the batch is smaller (for a float32
 model on a 48 × 96 × 60 grid, 8 wavelengths in place of 18, and 5 with
-starlight). A value that you give is also replaced by an equal-sized split: with 49 wavelengths, ``chunk=47`` gives two
+starlight). A value that you give is also replaced by an equal-sized
+split: with 49 wavelengths, ``chunk=47`` gives two
 batches of 25, not one of 47 and one of 2. The results do not change.
 
 The grid's ``lat_weights`` set the limb rays' areas. The disc keeps the
@@ -630,15 +631,16 @@ or NaN. It can be nonzero without a NaN.
 On the HAT-P-32b clear case (48 x 96 x 60 cells, 31783 wavelengths, one
 phase, float32, RTX 6000 Ada, median of 10 calls) a call takes 60 ms on
 the kernel path, with the budget of 700-2800 K (644 rows) or with every row
-of the table (1372). The forward ``EmissionModel`` takes 72 to 80 ms, timed
-in turn in the same process. Four phases take 240 to 250 ms: the phases run
+of the table (1372). Timed in turn in one process, the forward
+``EmissionModel`` takes 68 to 74 ms and ``Emission3D`` 65 to 67 ms.
+Four phases take 240 to 250 ms: the phases run
 one after another. A vmap or a ``lax.map`` over four states takes the same
 240 to 250 ms: the kernels run one after another. The JAX path took 1127 ms
 on the columns' own cells. With a gray deck at 0.1 bar a call takes 61 ms,
 and with Doppler shifts (winds and rotation, a ``pad`` of 4) 75 ms; the JAX
 path took 1402 ms and 2040 ms (medians of 5 calls). With Mg2SiO4 clouds a
 call takes 83 ms (97 ms with Doppler shifts as well), and 97 ms with
-``starlight`` (1.6 s with the radius on the JAX path); the JAX path took 9 s
+``starlight`` (1.6 s with the radius on the JAX path); the JAX path took 11 s
 and 22 s.
 
 Agreement with the forward code
@@ -685,7 +687,8 @@ Gradients
 ``model`` is differentiable with ``jax.grad`` and ``jax.jacrev`` with respect
 to ``temperature``, ``pressure_pa`` and ``altitude`` of the state, and to
 ``abundances``. On the plain-JAX path (CPU, float64, with abundances, or
-with ``uses_kernels = False``) the only custom derivative is that of the number density
+with ``uses_kernels = False``) the only custom derivative is that of the
+number density
 P / (k T) in ``PCAOpacity`` and ``GridOpacity``: d ln n = dP / P - dT / T. It
 is written so that XLA cannot turn it into a division by P k T, which is 0 in
 float32 below about 1e-18 Pa.
@@ -751,7 +754,7 @@ a ``TableOpacity`` is bitwise the same.
 On ``Emission3D``'s kernel path the same gradient takes 0.34 s, against 61 ms
 for the call: 0.10 s for the disc and 0.24 s for the limb (medians of 5
 calls). With a gray deck it takes 0.32 s, and with Doppler shifts 0.49 s
-against a call of 80 ms. The gradient in every field of the state takes 0.01
+against a call of 75 ms. The gradient in every field of the state takes 0.01
 to 0.02 s more. The limb's adjoint kernel sums its cotangents in a work array
 of 4 bytes for each of the limb's crossings, each of a crossing's 19 sums (35
 with Doppler shifts) and each of the 16 groups of wavelength tiles: 0.84 GB

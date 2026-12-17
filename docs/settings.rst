@@ -132,7 +132,8 @@ Memory budgets and caches
    ``max_memory_gb``, as estimated. A call's first model is always kept.
    ``clear_model_cache()`` drops the models, the device copies of the
    opacity table, the table fingerprint memo, the last grid's geometry,
-   the last star flux, and the memos of the visible disc and of the
+   the last star flux, the last winds' line-of-sight speeds, the cloud
+   tables, and the memos of the visible disc and of the
    scalars read from device arrays (the longest path, the fastest wind).
 ``striker.rt.emission.RADII_STATE_BLEND``
    The gas blend of emission's ``'tau=2/3'`` radii
